@@ -9,7 +9,11 @@ constexpr uint32_t Threads=128,GridCap=65535;
 __device__ bool load_tile(PackedView v,uint64_t page,uint8_t* tile,TileAccess& a,int& ok){
     if(threadIdx.x==0)ok=access_tile(v,page,a)?1:0;
     __syncthreads();
-    if(!ok)return false;
+    // Capture the descriptor result in every lane before lane zero can
+    // overwrite the shared flag with the serial decoder's result.
+    const bool accessible=ok!=0;
+    __syncthreads();
+    if(!accessible)return false;
     if(a.meta.mode==kRaw||(a.type==kCoordinateModel&&!a.meta.size)){
         for(uint32_t i=threadIdx.x;i<a.length;i+=blockDim.x)
             tile[i]=a.meta.mode==kRaw?a.payload[i]:coordinate_predict(*a.model,a.address+i);

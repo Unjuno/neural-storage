@@ -33,6 +33,14 @@ void round(Fixture f,bool malformed){
         ck(nse::matvec_packed_cuda(v,x.p,f.rows,f.cols,y.p,rs.p,0));ck(cudaDeviceSynchronize());
         auto s=rs.download();auto out=y.download();
         check(s[2]==0&&s[3]==0&&s[4]==0&&s[0]==1&&out[2]==0&&out[3]==0&&out[4]==0,"bad row CRC");
+        // The serial rANS path must also fail uniformly across the CTA.
+        bad=p.pages;bad[1].crc^=1;pages.upload(bad);
+        ck(nse::matvec_packed_cuda(v,x.p,f.rows,f.cols,y.p,rs.p,0));ck(cudaDeviceSynchronize());
+        s=rs.download();out=y.download();
+        check(s[1]==0&&s[2]==0&&s[0]==1&&s[3]==1&&out[1]==0&&out[2]==0,"bad rANS row CRC");
+        bad=p.pages;bad[3].crc^=1;pages.upload(bad);
+        ck(nse::unpack_packed_cuda(v,f.rows,f.cols,dense.p,ps.p,0));ck(cudaDeviceSynchronize());
+        check(ps.download()[3]==0,"bad residual CRC");
         bad=p.pages;bad[2].offset=UINT64_MAX;pages.upload(bad);
         ck(nse::unpack_packed_cuda(v,f.rows,f.cols,dense.p,ps.p,0));ck(cudaDeviceSynchronize());
         check(ps.download()[2]==0,"bad page offset");
