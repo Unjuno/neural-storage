@@ -65,3 +65,7 @@ Research references (design context, not a reproduction or copied implementation
 - M. Goyal et al., *DeepZip: Lossless Data Compression Using Recurrent Neural Networks*, DCC 2019, https://doi.org/10.1109/DCC.2019.00087
 
 Repository visibility is public at initialization; no project license has been selected. Public visibility alone does not grant an open-source license.
+
+## Exact-byte model optimization
+
+`./build/nse pack-opt input.bin optimized.nse 16 16` selects integer model weights by actual archive payload size, including the raw fallback. The initial model is identical to the ordinary `pack` path. Every accepted proposal strictly reduces stored bytes; the v1 file format and decoder are unchanged. See [optimization objective, limitations and validation](docs/optimization.md).

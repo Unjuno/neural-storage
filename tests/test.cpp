@@ -1,5 +1,6 @@
 #include "nse/archive.h"
 #include "nse/train.h"
+#include "nse/optimize.h"
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -78,4 +79,27 @@ void archive_tests(){
     }
     std::cout<<"archive: full/partial/edge restore, corruption, bounds, deterministic output, overwrite guard PASS\n";
 }
-int main(){try{codec_tests();archive_tests();std::cout<<"PASS\n";return 0;}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}
+void optimization_tests(){
+    Temp tmp;std::mt19937 gen(15);
+    for(uint32_t kind=0;kind<4;++kind){
+        B data(kind==0?0:kind==1?17:8197);
+        for(size_t i=0;i<data.size();++i) data[i]=uint8_t(kind==3?gen():i%11);
+        auto prefix=std::to_string(kind);
+        auto in=tmp.p/(prefix+"in"),base=tmp.p/(prefix+"base"),zero=tmp.p/(prefix+"zero"),opt=tmp.p/(prefix+"opt"),again=tmp.p/(prefix+"again");
+        save(in,data); const auto b=nse::pack(in,base,1);
+        auto z=nse::pack_optimized(in,zero,1,0);check(z.evaluations==1&&load(base)==load(zero),"zero-trial equivalence");
+        auto r=nse::pack_optimized(in,opt,1,8);
+        check(r.evaluations==9&&r.accepted_moves<=8,"search accounting");
+        check(r.baseline_payload_bytes==b.payload_bytes&&r.selected_payload_bytes==r.archive.payload_bytes,"objective mismatch");
+        check(r.archive.archive_bytes<=b.archive_bytes&&r.selected_payload_bytes<=r.baseline_payload_bytes,"objective regression");
+        nse::ArchiveReader reader(opt);reader.verify();check(range(reader,0,data.size())==data,"optimized full restore");
+        if(data.size()>4096)check(range(reader,4095,2)==B(data.begin()+4095,data.begin()+4097),"optimized partial restore");
+        nse::pack_optimized(in,again,1,8);check(load(opt)==load(again),"optimized determinism");
+        reject([&]{nse::pack_optimized(in,opt,1,129);});
+    }
+    nse::Model m{};m.w[0][0]=1024;
+    auto r=nse::optimize_model(m,4,[](const nse::Model& v){return uint64_t(v.w[0][0]*v.w[0][0]);});
+    check(r.accepted_moves>0&&r.selected_bytes<r.baseline_bytes,"strict descent not exercised");
+    std::cout<<"optimization: exact byte objective, zero-trial parity, non-regression, restore, deterministic search PASS\n";
+}
+int main(){try{codec_tests();archive_tests();optimization_tests();std::cout<<"PASS\n";return 0;}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}

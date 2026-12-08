@@ -1,5 +1,6 @@
 #include "nse/archive.h"
 #include "nse/train.h"
+#include "nse/optimize.h"
 #include <algorithm>
 #include <array>
 #include <limits>
@@ -72,7 +73,9 @@ private:
     std::filesystem::path path; bool done=false;
 };
 }
-ArchiveInfo pack(const std::filesystem::path& input,const std::filesystem::path& output,uint32_t train_pages) {
+static ArchiveInfo pack_impl(const std::filesystem::path& input,const std::filesystem::path& output,uint32_t train_pages,
+                             uint32_t trials,OptimizationReport* report) {
+    if(report) require(trials<=kMaxOptimizationTrials,"optimization trial limit exceeded");
     std::ifstream in(input,std::ios::binary); require(bool(in),"cannot open input");
     const auto n=file_size(in), count=pages(n);
     require(count<=std::numeric_limits<size_t>::max()/E,"directory too large");
@@ -82,6 +85,24 @@ ArchiveInfo pack(const std::filesystem::path& input,const std::filesystem::path&
     std::array<uint8_t,kPageSize> plain{},coded{};
     for(uint64_t i=0;i<std::min<uint64_t>(count,train_pages);++i) {
         uint32_t len=page_len(n,i); read(in,plain.data(),len); train_page(model,plain.data(),len);
+    }
+    if(report) {
+        auto score=[&](const Model& candidate){
+            seek(in,0);
+            uint64_t total=0;
+            for(uint64_t i=0;i<count;++i) {
+                const auto len=page_len(n,i); read(in,plain.data(),len);
+                total+=encode_page(candidate,plain.data(),len,coded.data()).size;
+            }
+            require(in.peek()==std::char_traits<char>::eof()&&!in.bad(),"input grew or read failed");
+            return total;
+        };
+        const auto result=optimize_model(model,trials,score);
+        model=result.model;
+        report->baseline_payload_bytes=result.baseline_bytes;
+        report->selected_payload_bytes=result.selected_bytes;
+        report->evaluations=result.evaluations;
+        report->accepted_moves=result.accepted_moves;
     }
     seek(in,0);
     const auto mb=encode_model(model);
@@ -101,7 +122,17 @@ ArchiveInfo pack(const std::filesystem::path& input,const std::filesystem::path&
     h=header(n,count,crc_bytes(mb),crc_bytes(directory));
     out.seekp(0); require(bool(out),"header seek failed");
     write(out,h.data(),h.size()); write(out,mb.data(),mb.size()); write(out,directory.data(),directory.size());
+    if(report) require(info.payload_bytes==report->selected_payload_bytes,"input changed or objective mismatch");
     file.finish(); return info;
+}
+ArchiveInfo pack(const std::filesystem::path& input,const std::filesystem::path& output,uint32_t train_pages) {
+    return pack_impl(input,output,train_pages,0,nullptr);
+}
+OptimizationReport pack_optimized(const std::filesystem::path& input,const std::filesystem::path& output,
+                                  uint32_t train_pages,uint32_t trials) {
+    OptimizationReport report;
+    report.archive=pack_impl(input,output,train_pages,trials,&report);
+    return report;
 }
 ArchiveReader::ArchiveReader(const std::filesystem::path& path):input_(path,std::ios::binary) {
     require(bool(input_),"cannot open archive"); info_.archive_bytes=file_size(input_);

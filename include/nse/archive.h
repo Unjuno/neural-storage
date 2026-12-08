@@ -12,6 +12,15 @@ struct ArchiveInfo {
 // Refuses an existing output. Input must remain unchanged during packing.
 ArchiveInfo pack(const std::filesystem::path& input, const std::filesystem::path& output,
                  uint32_t train_pages=16);
+struct OptimizationReport {
+    ArchiveInfo archive;
+    uint64_t baseline_payload_bytes=0, selected_payload_bytes=0;
+    uint32_t evaluations=0, accepted_moves=0;
+};
+// Exact whole-input byte scoring; trials is a bounded search budget, not a global optimum.
+// The input must be immutable throughout every pass. v1 decoder compatibility is preserved.
+OptimizationReport pack_optimized(const std::filesystem::path& input, const std::filesystem::path& output,
+                                  uint32_t train_pages=16,uint32_t trials=16);
 class ArchiveReader {
 public:
     explicit ArchiveReader(const std::filesystem::path& path);
