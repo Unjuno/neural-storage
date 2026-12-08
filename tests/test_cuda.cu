@@ -6,6 +6,7 @@
 #include <stdexcept>
 #include <vector>
 #include <random>
+#include <array>
 void ck(cudaError_t e){if(e!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(e));}
 void check(bool v,const char* why){if(!v)throw std::runtime_error(why);}
 template<class T> struct Device {
@@ -40,6 +41,23 @@ int main(){
         ck(nse::decode_cuda(dm.p,de.p,dl.p,dmeta.p,dd.p,ds.p,count,0));ck(cudaDeviceSynchronize());dd.download(decoded.data());ds.download(status.data());
         for(uint32_t j=0;j<count;++j){auto at=size_t(j)*P;check(status[j]==1&&std::equal(in.begin()+at,in.begin()+at+lens[j],decoded.begin()+at),"GPU decode mismatch");}
         cm[0].crc^=1;dmeta.upload(cm.data());ck(nse::decode_cuda(dm.p,de.p,dl.p,dmeta.p,dd.p,ds.p,count,0));ck(cudaDeviceSynchronize());ds.download(status.data());check(status[0]==0,"GPU CRC rejection");
-        std::cout<<"CUDA/CPU bitstream parity and GPU round trip PASS\n";return 0;
+        // Score multiple frozen models against the same batch; compare actual CPU encoding.
+        constexpr uint32_t K=3;
+        std::array<nse::Model,K> models{};models[1]=m;
+        for(auto& row:models[2].w)for(auto& w:row)w=int16_t(int(gen()%65536)-32768);
+        Device<nse::Model> dmodels(K);Device<nse::ScoreTotal> dtotals(K);Device<uint32_t> dinvalid(1);
+        dmodels.upload(models.data());std::array<nse::ScoreTotal,K> expected{},actual{};uint32_t invalid=0;
+        for(uint32_t k=0;k<K;++k)for(uint32_t j=0;j<count;++j)
+            expected[k]+=nse::encode_page(models[k],in.data()+size_t(j)*P,lens[j],cpu.data()+size_t(j)*P).size;
+        ck(nse::score_cuda(dmodels.p,K,di.p,dl.p,count,dtotals.p,dinvalid.p,0));ck(cudaDeviceSynchronize());
+        dtotals.download(actual.data());dinvalid.download(&invalid);check(!invalid&&actual==expected,"GPU score parity");
+        // Repeated scoring resets totals, including a zero-page call.
+        ck(nse::score_cuda(dmodels.p,K,nullptr,nullptr,0,dtotals.p,dinvalid.p,0));ck(cudaDeviceSynchronize());
+        dtotals.download(actual.data());dinvalid.download(&invalid);check(!invalid&&actual==std::array<nse::ScoreTotal,K>{},"GPU empty score");
+        lens[0]=P+1;dl.upload(lens.data());
+        ck(nse::score_cuda(dmodels.p,K,di.p,dl.p,count,dtotals.p,dinvalid.p,0));ck(cudaDeviceSynchronize());
+        dinvalid.download(&invalid);check(invalid==1,"GPU invalid length rejection");
+        check(nse::score_cuda(dmodels.p,0,di.p,dl.p,count,dtotals.p,dinvalid.p,0)==cudaErrorInvalidValue,"GPU invalid model count");
+        std::cout<<"CUDA/CPU bitstream parity, GPU round trip, and candidate scores PASS\n";return 0;
     }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
 }

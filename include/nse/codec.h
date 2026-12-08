@@ -54,11 +54,11 @@ NSE_HD inline void raw_copy(const uint8_t* in, uint8_t* out, uint32_t n, PageMet
     for (uint32_t i=0;i<n;++i) out[i]=in[i];
     meta.size=n; meta.mode=kRaw;
 }
-// Caller provides disjoint input/output; out capacity >= n; 1 <= n <= kPageSize.
-// Zero dynamic allocation, no host services. Per-page raw fallback bounds output size.
-NSE_HD inline PageMeta encode_page(const Model& m, const uint8_t* in, uint32_t n, uint8_t* out) {
-    PageMeta meta{0,kRaw,crc32(in,n)};
-    if (n <= 4) { raw_copy(in,out,n,meta); return meta; }
+// Shared rANS state machine. With Write=false no output bytes or CRC are generated.
+// Returning n means raw fallback. Caller supplies 1 <= n <= kPageSize.
+template<bool Write>
+NSE_HD inline uint32_t encode_payload(const Model& m, const uint8_t* in, uint32_t n, uint8_t* out) {
+    if (n <= 4) return n;
     uint32_t pos=n, x=kRansL;
     for (uint32_t ii=n;ii>0;--ii) {
         const uint32_t i=ii-1;
@@ -70,17 +70,31 @@ NSE_HD inline PageMeta encode_page(const Model& m, const uint8_t* in, uint32_t n
             const uint32_t f=v?one:zero, start=v?zero:0;
             const uint32_t limit=((kRansL >> 12)<<8)*f;
             while (x>=limit) {
-                if (pos<=4) { raw_copy(in,out,n,meta); return meta; }
-                out[--pos]=uint8_t(x); x >>= 8;
+                if (pos<=4) return n;
+                --pos;
+                if constexpr (Write) out[pos]=uint8_t(x);
+                x >>= 8;
             }
             x=((x/f)<<12)+(x%f)+start;
         }
     }
-    if (pos<=4) { raw_copy(in,out,n,meta); return meta; }
+    if (pos<=4) return n;
     pos-=4;
-    for (uint32_t j=0;j<4;++j) out[pos+j]=uint8_t(x>>(8*j));
-    meta.size=n-pos; meta.mode=kNeural;
-    for (uint32_t i=0;i<meta.size;++i) out[i]=out[pos+i];
+    const uint32_t size=n-pos;
+    if constexpr (Write) {
+        for (uint32_t j=0;j<4;++j) out[pos+j]=uint8_t(x>>(8*j));
+        for (uint32_t i=0;i<size;++i) out[i]=out[pos+i];
+    }
+    return size;
+}
+// Exact serialized payload length, including raw fallback; no output buffer needed.
+NSE_HD inline uint32_t score_page(const Model& m, const uint8_t* in, uint32_t n) {
+    return encode_payload<false>(m,in,n,nullptr);
+}
+// Disjoint input/output; out capacity >= n; 1 <= n <= kPageSize.
+NSE_HD inline PageMeta encode_page(const Model& m, const uint8_t* in, uint32_t n, uint8_t* out) {
+    PageMeta meta{encode_payload<true>(m,in,n,out),kNeural,crc32(in,n)};
+    if (meta.size==n) raw_copy(in,out,n,meta);
     return meta;
 }
 // False on invalid state, descriptor, or checksum. Output invalid on failure.

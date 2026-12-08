@@ -1,6 +1,7 @@
 #include "nse/archive.h"
 #include "nse/train.h"
 #include "nse/optimize.h"
+#include "nse/score.h"
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -33,6 +34,7 @@ void codec_tests(){
         for(uint32_t len:lengths){
             auto meta=nse::encode_page(m,src.data(),len,enc.data());
             check(meta.size<=len,"page expansion");
+            check(nse::score_page(m,src.data(),len)==meta.size,"score differs from encoded bytes");
             check(nse::decode_page(m,enc.data(),meta,dst.data(),len),"decode failed");
             check(std::equal(src.begin(),src.begin()+len,dst.begin()),"byte mismatch");
             auto bad=meta;bad.crc^=1;check(!nse::decode_page(m,enc.data(),bad,dst.data(),len),"CRC failed to reject");
@@ -46,6 +48,7 @@ void codec_tests(){
         for(auto& head:m.w)for(auto& w:head)w=int16_t(int(gen()%65536)-32768);
         for(uint32_t i=0;i<len;++i)src[i]=uint8_t(gen());
         auto meta=nse::encode_page(m,src.data(),len,enc.data());
+        check(nse::score_page(m,src.data(),len)==meta.size,"random model score mismatch");
         check(nse::decode_page(m,enc.data(),meta,dst.data(),len),"random model decode");
         check(std::equal(src.begin(),src.begin()+len,dst.begin()),"random model mismatch");++trials;
     }
@@ -97,9 +100,33 @@ void optimization_tests(){
         nse::pack_optimized(in,again,1,8);check(load(opt)==load(again),"optimized determinism");
         reject([&]{nse::pack_optimized(in,opt,1,129);});
     }
+    // Exact baseline-inclusive work budget, including overflow boundary and empty input.
+    check(nse::budgeted_trials(100,16,100)==0,"baseline-only budget");
+    check(nse::budgeted_trials(100,16,299)==1,"budget rounding");
+    check(nse::budgeted_trials(100,16,1700)==16,"full budget");
+    check(nse::budgeted_trials(0,128,0)==128,"empty budget");
+    check(nse::budgeted_trials(UINT64_MAX,128,UINT64_MAX)==0,"budget overflow boundary");
+    reject([]{nse::budgeted_trials(1,1,0);});
+    auto in=tmp.p/"budget-in",out=tmp.p/"budget-out",ref=tmp.p/"budget-ref",bad=tmp.p/"budget-bad";
+    B data(8197,42);save(in,data);
+    auto budgeted=nse::pack_optimized(in,out,1,16,uint64_t(data.size())*3+1);
+    check(budgeted.evaluations==3&&budgeted.charged_score_bytes==uint64_t(data.size())*3,"charged budget");
+    nse::pack_optimized(in,ref,1,2);check(load(out)==load(ref),"budget vs trials");
+    reject([&]{nse::pack_optimized(in,bad,1,16,data.size()-1);});check(!fs::exists(bad),"infeasible budget output");
+    nse::ArchiveReader budget_reader(out);check(range(budget_reader,0,data.size())==data,"budgeted restore");
     nse::Model m{};m.w[0][0]=1024;
     auto r=nse::optimize_model(m,4,[](const nse::Model& v){return uint64_t(v.w[0][0]*v.w[0][0]);});
     check(r.accepted_moves>0&&r.selected_bytes<r.baseline_bytes,"strict descent not exercised");
     std::cout<<"optimization: exact byte objective, zero-trial parity, non-regression, restore, deterministic search PASS\n";
 }
-int main(){try{codec_tests();archive_tests();optimization_tests();std::cout<<"PASS\n";return 0;}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}
+void score_plan_tests(){
+    const uint64_t fixed=2*(400+8)+4, per=4096+4;
+    auto p=nse::plan_score_batch(2,100,fixed+7*per+1);check(p.pages==7&&p.device_buffer_bytes==fixed+7*per,"GPU score budget");
+    p=nse::plan_score_batch(2,3,UINT64_MAX);check(p.pages==3&&p.device_buffer_bytes==fixed+3*per,"GPU short batch");
+    p=nse::plan_score_batch(2,0,fixed);check(!p.pages&&p.device_buffer_bytes==fixed,"GPU empty batch");
+    reject([&]{nse::plan_score_batch(2,1,fixed+per-1);});reject([&]{nse::plan_score_batch(2,0,fixed-1);});
+    reject([]{nse::plan_score_batch(0,1,UINT64_MAX);});reject([]{nse::plan_score_batch(130,1,UINT64_MAX);});
+    p=nse::plan_score_batch(129,UINT32_MAX,UINT64_MAX);check(p.pages==UINT32_MAX&&p.device_buffer_bytes==uint64_t(129)*408+4+uint64_t(UINT32_MAX)*4100,"GPU planner overflow boundary");
+    std::cout<<"GPU score buffer planning PASS (CPU arithmetic only)\n";
+}
+int main(){try{codec_tests();archive_tests();optimization_tests();score_plan_tests();std::cout<<"PASS\n";return 0;}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}

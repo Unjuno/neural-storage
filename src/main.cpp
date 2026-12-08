@@ -17,7 +17,7 @@ void info(const nse::ArchiveInfo& i) {
     if(i.original_bytes) std::cout<<"archive_ratio="<<double(i.archive_bytes)/double(i.original_bytes)<<'\n';
 }
 void usage() {
-    std::cerr<<"nse pack INPUT OUTPUT [TRAIN_PAGES]\nnse pack-opt INPUT OUTPUT [TRAIN_PAGES [TRIALS]]\nnse unpack ARCHIVE OUTPUT\n"
+    std::cerr<<"nse pack INPUT OUTPUT [TRAIN_PAGES]\nnse pack-opt INPUT OUTPUT [TRAIN_PAGES [TRIALS [MAX_SCORE_BYTES]]]\nnse unpack ARCHIVE OUTPUT\n"
              <<"nse read ARCHIVE OFFSET LENGTH OUTPUT\nnse info ARCHIVE\nnse verify ARCHIVE\n";
 }
 }
@@ -29,13 +29,14 @@ int main(int argc,char** argv) {
             const uint64_t t=argc==5?number(argv[4]):16;
             if(t>std::numeric_limits<uint32_t>::max()) throw std::runtime_error("TRAIN_PAGES out of range");
             info(nse::pack(argv[2],argv[3],uint32_t(t)));
-        } else if(cmd=="pack-opt"&&argc>=4&&argc<=6) {
-            const uint64_t t=argc>=5?number(argv[4]):16, trials=argc==6?number(argv[5]):16;
+        } else if(cmd=="pack-opt"&&argc>=4&&argc<=7) {
+            const uint64_t t=argc>=5?number(argv[4]):16, trials=argc>=6?number(argv[5]):16;
+            const uint64_t budget=argc==7?number(argv[6]):UINT64_MAX;
             if(t>std::numeric_limits<uint32_t>::max()||trials>nse::kMaxOptimizationTrials) throw std::runtime_error("optimization argument out of range");
-            const auto r=nse::pack_optimized(argv[2],argv[3],uint32_t(t),uint32_t(trials));
+            const auto r=nse::pack_optimized(argv[2],argv[3],uint32_t(t),uint32_t(trials),budget);
             info(r.archive);
             std::cout<<"baseline_payload_bytes="<<r.baseline_payload_bytes<<"\nselected_payload_bytes="<<r.selected_payload_bytes
-                     <<"\noptimization_evaluations="<<r.evaluations<<"\naccepted_moves="<<r.accepted_moves<<'\n';
+                     <<"\noptimization_evaluations="<<r.evaluations<<"\ncharged_score_bytes="<<r.charged_score_bytes<<"\naccepted_moves="<<r.accepted_moves<<'\n';
         } else if(cmd=="unpack"&&argc==4) {
             nse::ArchiveReader r(argv[2]); nse::extract(argv[2],argv[3],0,r.info().original_bytes);
         } else if(cmd=="read"&&argc==6) {

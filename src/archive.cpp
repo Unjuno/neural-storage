@@ -74,10 +74,11 @@ private:
 };
 }
 static ArchiveInfo pack_impl(const std::filesystem::path& input,const std::filesystem::path& output,uint32_t train_pages,
-                             uint32_t trials,OptimizationReport* report) {
+                             uint32_t trials,uint64_t max_score_bytes,OptimizationReport* report) {
     if(report) require(trials<=kMaxOptimizationTrials,"optimization trial limit exceeded");
     std::ifstream in(input,std::ios::binary); require(bool(in),"cannot open input");
     const auto n=file_size(in), count=pages(n);
+    if(report) trials=budgeted_trials(n,trials,max_score_bytes);
     require(count<=std::numeric_limits<size_t>::max()/E,"directory too large");
     require(count<=(uint64_t(std::numeric_limits<std::streamoff>::max())-H-kModelBytes)/E,"archive offset too large");
     Bytes directory(static_cast<size_t>(count)*E,0);
@@ -92,7 +93,7 @@ static ArchiveInfo pack_impl(const std::filesystem::path& input,const std::files
             uint64_t total=0;
             for(uint64_t i=0;i<count;++i) {
                 const auto len=page_len(n,i); read(in,plain.data(),len);
-                total+=encode_page(candidate,plain.data(),len,coded.data()).size;
+                total+=score_page(candidate,plain.data(),len);
             }
             require(in.peek()==std::char_traits<char>::eof()&&!in.bad(),"input grew or read failed");
             return total;
@@ -103,6 +104,7 @@ static ArchiveInfo pack_impl(const std::filesystem::path& input,const std::files
         report->selected_payload_bytes=result.selected_bytes;
         report->evaluations=result.evaluations;
         report->accepted_moves=result.accepted_moves;
+        report->charged_score_bytes=n*result.evaluations;
     }
     seek(in,0);
     const auto mb=encode_model(model);
@@ -126,12 +128,12 @@ static ArchiveInfo pack_impl(const std::filesystem::path& input,const std::files
     file.finish(); return info;
 }
 ArchiveInfo pack(const std::filesystem::path& input,const std::filesystem::path& output,uint32_t train_pages) {
-    return pack_impl(input,output,train_pages,0,nullptr);
+    return pack_impl(input,output,train_pages,0,0,nullptr);
 }
 OptimizationReport pack_optimized(const std::filesystem::path& input,const std::filesystem::path& output,
-                                  uint32_t train_pages,uint32_t trials) {
+                                  uint32_t train_pages,uint32_t trials,uint64_t max_score_bytes) {
     OptimizationReport report;
-    report.archive=pack_impl(input,output,train_pages,trials,&report);
+    report.archive=pack_impl(input,output,train_pages,trials,max_score_bytes,&report);
     return report;
 }
 ArchiveReader::ArchiveReader(const std::filesystem::path& path):input_(path,std::ios::binary) {

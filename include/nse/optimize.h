@@ -3,6 +3,15 @@
 #include <stdexcept>
 namespace nse {
 constexpr uint32_t kMaxOptimizationTrials=128;
+// Count the full input size once per model evaluation, including the baseline.
+// Reject a budget too small for the baseline. Division before multiplication avoids overflow.
+inline uint32_t budgeted_trials(uint64_t input_bytes,uint32_t trials,uint64_t max_score_bytes) {
+    if(trials>kMaxOptimizationTrials) throw std::invalid_argument("optimization trial limit exceeded");
+    if(!input_bytes) return trials;
+    const uint64_t passes=max_score_bytes/input_bytes;
+    if(!passes) throw std::invalid_argument("score budget cannot cover baseline evaluation");
+    return passes-1<trials?uint32_t(passes-1):trials;
+}
 struct ModelSearchResult {
     Model model;
     uint64_t baseline_bytes, selected_bytes;
