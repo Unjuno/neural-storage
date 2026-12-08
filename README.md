@@ -99,3 +99,7 @@ The primary goal is GPU-native compressed memory and compute, with v1-v5 CPU arc
 ## Resident GPU runtime and measurement (experimental)
 
 `./build/nse plan-matvec matrix.nse ROWS COLS [MAX_DEVICE_BYTES]` prices explicitly requested device arrays for fused, expanded and dense matvec. `include/nse/runtime_cuda.h` adds synchronous RAII packed allocation/upload; `nse_gpu_bench` (CUDA build) compares the three resident paths with exact result checks, warmups and timing distributions. A budget can admit fused while skipping full expansion. This is not total VRAM accounting or actual GPU validation. See [GPU runtime and benchmark protocol](docs/gpu-runtime.md).
+
+## GPU-free execution simulation
+
+`./build/nse_sim_matvec --demo --profile reference` and `--profile improved` run a CPU discrete CTA scheduling/traffic model for dense, expand-then-dense and fused matvec. Actual archive metadata is supported with `nse_sim_matvec ARCHIVE ROWS COLS`. All rates are explicitly hypothetical and configurable. This models full-page reconstruction/CRC at every row intersection, including repeated decodes; it is not CUDA execution or a performance measurement. See [simulation protocol](docs/simulation.md).
