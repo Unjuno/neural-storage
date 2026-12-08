@@ -1,0 +1,5 @@
+case,original_bytes,nse_bytes,zstd3_bytes,neural_pages
+zeros,131072,992,26,32
+periodic-8,131072,1152,32,32
+repeated-text,131072,81399,97,32
+pseudorandom,131072,131904,131088,0

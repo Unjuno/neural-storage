@@ -1,0 +1,33 @@
+#pragma once
+#include "codec.h"
+#include <filesystem>
+#include <fstream>
+#include <ostream>
+#include <vector>
+namespace nse {
+struct ArchiveInfo {
+    uint64_t original_bytes=0, archive_bytes=0, pages=0, neural_pages=0, payload_bytes=0;
+};
+// Training uses the first train_pages pages of this input; 0 uses zero weights.
+// Refuses an existing output. Input must remain unchanged during packing.
+ArchiveInfo pack(const std::filesystem::path& input, const std::filesystem::path& output,
+                 uint32_t train_pages=16);
+class ArchiveReader {
+public:
+    explicit ArchiveReader(const std::filesystem::path& path);
+    const ArchiveInfo& info() const { return info_; }
+    // Only pages intersecting the requested range are decoded/checked.
+    void write_range(std::ostream& output, uint64_t offset, uint64_t length);
+    void verify();
+private:
+    struct Entry { uint64_t offset; PageMeta meta; };
+    std::ifstream input_;
+    ArchiveInfo info_;
+    Model model_{};
+    std::vector<Entry> entries_;
+    uint32_t page_length(uint64_t i) const;
+    void read_page(uint64_t i, uint8_t* output);
+};
+void extract(const std::filesystem::path& input, const std::filesystem::path& output,
+             uint64_t offset, uint64_t length);
+}

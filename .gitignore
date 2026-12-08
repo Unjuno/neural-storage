@@ -1,0 +1,4 @@
+/build*/
+*.nse
+*.o
+__pycache__/

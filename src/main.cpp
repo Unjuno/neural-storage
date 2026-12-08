@@ -1,0 +1,40 @@
+#include "nse/archive.h"
+#include <charconv>
+#include <iostream>
+#include <string_view>
+#include <stdexcept>
+#include <limits>
+namespace {
+uint64_t number(std::string_view s) {
+    uint64_t n=0; auto result=std::from_chars(s.data(),s.data()+s.size(),n);
+    if(result.ec!=std::errc{}||result.ptr!=s.data()+s.size()) throw std::runtime_error("invalid nonnegative integer");
+    return n;
+}
+void info(const nse::ArchiveInfo& i) {
+    std::cout<<"original_bytes="<<i.original_bytes<<"\narchive_bytes="<<i.archive_bytes
+             <<"\npayload_bytes="<<i.payload_bytes<<"\npages="<<i.pages<<"\nneural_pages="<<i.neural_pages<<'\n';
+    if(i.original_bytes) std::cout<<"archive_ratio="<<double(i.archive_bytes)/double(i.original_bytes)<<'\n';
+}
+void usage() {
+    std::cerr<<"nse pack INPUT OUTPUT [TRAIN_PAGES]\nnse unpack ARCHIVE OUTPUT\n"
+             <<"nse read ARCHIVE OFFSET LENGTH OUTPUT\nnse info ARCHIVE\nnse verify ARCHIVE\n";
+}
+}
+int main(int argc,char** argv) {
+    try {
+        if(argc<2) {usage();return 2;}
+        const std::string_view cmd=argv[1];
+        if(cmd=="pack"&&(argc==4||argc==5)) {
+            const uint64_t t=argc==5?number(argv[4]):16;
+            if(t>std::numeric_limits<uint32_t>::max()) throw std::runtime_error("TRAIN_PAGES out of range");
+            info(nse::pack(argv[2],argv[3],uint32_t(t)));
+        } else if(cmd=="unpack"&&argc==4) {
+            nse::ArchiveReader r(argv[2]); nse::extract(argv[2],argv[3],0,r.info().original_bytes);
+        } else if(cmd=="read"&&argc==6) {
+            nse::extract(argv[2],argv[5],number(argv[3]),number(argv[4]));
+        } else if(cmd=="info"&&argc==3) { nse::ArchiveReader r(argv[2]); info(r.info()); }
+        else if(cmd=="verify"&&argc==3) { nse::ArchiveReader r(argv[2]); r.verify(); std::cout<<"verified\n"; }
+        else {usage();return 2;}
+        return 0;
+    } catch(const std::exception& e) {std::cerr<<"nse: "<<e.what()<<'\n';return 1;}
+}

@@ -1,5 +1,67 @@
-# Neural Storage Engine (NSE)
+# Neural Storage Engine (NSE) v0.1.0
 
-Independent research project for GPU-oriented lossless learned compression and storage. The GPU-native OS repository is deliberately not a dependency.
+Independent research repository for GPU-oriented lossless learned compression and storage. No dependency on, or changes to, any existing GPU-native OS. The CPU reference is executable and tested; the optional CUDA page backend is experimental and **not yet compiled or run on a GPU**. This is not yet a filesystem, GPU-native storage manager, or a production storage service.
 
-Initial CPU reference and experimental CUDA backend are being imported. This repository is currently public; no license has been selected. No GPU performance or production reliability claims are made.
+## Build and run
+
+Requires C++17, CMake >= 3.18, and a standard C++ library. No Python or ML library required for the core.
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --parallel
+ctest --test-dir build --output-on-failure
+
+./build/nse pack input.bin archive.nse
+./build/nse info archive.nse
+./build/nse verify archive.nse
+./build/nse unpack archive.nse restored.bin
+cmp input.bin restored.bin
+# Extract exactly 1024 bytes starting at byte offset 4096 (input must be large enough).
+./build/nse read archive.nse 4096 1024 segment.bin
+```
+
+Outputs must not already exist. `pack INPUT OUTPUT [TRAIN_PAGES]` optionally changes the number of leading pages used for deterministic training (default 16; zero disables updates). The model is frozen and serialized before compression. Archive extraction decodes only intersecting pages, after loading and validating the header, model and directory. `verify` decodes every page. All CLI operations currently execute on the CPU.
+
+## Architecture
+
+```
+Input bytes -> 4 KiB independent pages -> fixed integer predictor -> binary rANS
+                   |                         |                      |
+                   |                     model (400 B)             raw fallback
+                   +--------------------- directory + CRC ----------+
+                                             |
+                                          .nse v1
+```
+
+- Model: eight clipped affine neural probability heads, one per bit position; 25 integer features (bias, preceding bytes, decoded prefix). 200 signed 16-bit parameters. This is a shallow single-layer neural model, **not** a deep network or a weight-only memory system.
+- Training: deterministic integer error-driven updates on leading input pages; no training state required at decoding. This deliberately simple training rule is not guaranteed to optimize cross entropy.
+- Coder: binary range asymmetric numeral systems (rANS); probabilities are integers in `[1,4095]` out of 4096. Raw page fallback if coding is not smaller. Total archive may expand because metadata and weights remain.
+- Random access: page-local contexts; no dependency between pages. Directory loaded once per `ArchiveReader` instance; an arbitrary byte range decodes at most its intersecting pages. CRC-32 detects accidental corruption, not malicious changes.
+- CPU/GPU compatibility design: shared integer codec in `include/nse/codec.h`, no floating-point divergence. GPU launches are asynchronous, device pointers and disjoint buffers are required. The format on disk is explicitly little endian, not a memory dump of C++ structs.
+
+## Optional CUDA backend
+
+Requires an NVIDIA CUDA-capable GPU, toolkit with C++17 support, compatible driver and host compiler. Choose the architecture for the actual GPU (e.g. `86` for SM 8.6, not a universal value):
+
+```sh
+cmake -S . -B build-cuda -DCMAKE_BUILD_TYPE=Release \
+  -DNSE_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86
+cmake --build build-cuda --parallel
+ctest --test-dir build-cuda --output-on-failure
+```
+
+`nse_cuda` exposes device-resident page encode/decode in `include/nse/cuda_backend.h`. Caller owns allocation, stream, synchronization and error handling. The CUDA test compares encoded bytes and metadata against CPU output, checks GPU decode of CPU-produced pages, and verifies CRC rejection. A skipped test is not a GPU pass. The initial kernel assigns one thread per page; this is a correctness baseline, not an optimized warp-cooperative implementation. Fixed-size device output slots do not themselves reduce allocated VRAM; compaction is future work. Host-side CLI archive assembly, training, and filesystem I/O are not GPU-native yet.
+
+## Validation
+
+Original CPU reference: Release and ASan/UBSan Debug builds passed. 155 page round trips, both raw and neural modes; full/partial restore, deterministic output, empty/tiny/boundary sizes, range checks, corruption rejection and output-overwrite guard. The tests are finite checks, not a proof of all inputs or production reliability. GPU build/runtime/parity: unverified (toolkit and device unavailable in the authoring environment).
+
+Size-only test (all bytes counted, including model and metadata): `python3 tools/benchmark.py ./build/nse`; optional `zstd` comparison. See `docs/size-results.csv`. This is synthetic data, not a throughput benchmark or evidence of competitive general-purpose compression. Zstandard uses its ordinary file format, without NSE's page indexing/checksums; the comparison is not equivalent in access features. No GPU or timing claims.
+
+See [format specification](docs/format-v1.md), [roadmap](docs/roadmap.md), and [validation protocol](docs/validation.md).
+
+Research references (design context, not a reproduction or copied implementation):
+- J. Duda, *Asymmetric numeral systems: entropy coding combining speed of Huffman coding with compression rate of arithmetic coding*, https://arxiv.org/abs/1311.2540
+- M. Goyal et al., *DeepZip: Lossless Data Compression Using Recurrent Neural Networks*, DCC 2019, https://doi.org/10.1109/DCC.2019.00087
+
+Repository visibility is public at initialization; no project license has been selected. Public visibility alone does not grant an open-source license.
