@@ -1,5 +1,6 @@
 #include "nse/archive.h"
 #include "nse/optimize.h"
+#include "nse/compute_plan.h"
 #include <charconv>
 #include <iostream>
 #include <string_view>
@@ -22,7 +23,7 @@ void info(const nse::ArchiveInfo& i) {
 }
 void usage() {
     std::cerr<<"nse pack INPUT OUTPUT [TRAIN_PAGES]\nnse pack-opt INPUT OUTPUT [TRAIN_PAGES [TRIALS [MAX_SCORE_BYTES]]]\nnse pack-multi INPUT OUTPUT [CANDIDATES [TRAIN_PAGES [MAX_SCORE_BYTES]]]\nnse pack-arch INPUT OUTPUT [CANDIDATES [TRAIN_PAGES [MAX_SCORE_BYTES]]]\nnse pack-memory INPUT OUTPUT [CANDIDATES [TRAIN_PAGES [MAX_SCORE_BYTES]]]\nnse pack-index INPUT OUTPUT [CANDIDATES [TRAIN_PAGES [MAX_SCORE_BYTES]]]\nnse unpack ARCHIVE OUTPUT\n"
-             <<"nse read ARCHIVE OFFSET LENGTH OUTPUT\nnse info ARCHIVE\nnse verify ARCHIVE\n";
+             <<"nse read ARCHIVE OFFSET LENGTH OUTPUT\nnse info ARCHIVE\nnse verify ARCHIVE\nnse plan-matvec ARCHIVE ROWS COLS [MAX_DEVICE_BYTES]\n";
 }
 }
 int main(int argc,char** argv) {
@@ -54,6 +55,17 @@ int main(int argc,char** argv) {
                      <<"\nmemory_alternative_bytes="<<r.memory_alternative_bytes
                      <<"\nentropy_alternative_bytes="<<r.entropy_alternative_bytes<<"\ndense_alternative_bytes="<<r.dense_alternative_bytes<<"\ncandidates="<<r.candidates<<"\nevaluated_subsets="<<r.evaluated_subsets
                      <<"\nselected_mask="<<r.selected_mask<<"\ncharged_score_bytes="<<r.charged_score_bytes<<'\n';
+        } else if(cmd=="plan-matvec"&&(argc==5||argc==6)){
+            const uint64_t rows=number(argv[3]),cols=number(argv[4]),budget=argc==6?number(argv[5]):UINT64_MAX;
+            if(!rows||!cols||rows>UINT32_MAX||cols>UINT32_MAX)throw std::runtime_error("invalid matrix shape");
+            nse::ArchiveReader reader(argv[2]);const auto& a=reader.info();
+            if(rows*cols!=a.original_bytes)throw std::runtime_error("matrix shape does not match archive bytes");
+            const auto p=nse::plan_matvec(uint32_t(rows),uint32_t(cols),a.payload_bytes,a.model_count);
+            std::cout<<"packed_bytes="<<p.packed_bytes<<"\ndescriptor_bytes="<<p.descriptor_bytes
+                     <<"\nfused_bytes="<<p.fused_bytes<<"\nexpanded_bytes="<<p.expanded_bytes
+                     <<"\ndense_bytes="<<p.dense_bytes<<"\nbudget_bytes="<<budget
+                     <<"\nfused_fits="<<(p.fused_bytes<=budget)<<"\nexpanded_fits="<<(p.expanded_bytes<=budget)
+                     <<"\ndense_fits="<<(p.dense_bytes<=budget)<<'\n';
         } else if(cmd=="unpack"&&argc==4) {
             nse::ArchiveReader r(argv[2]); nse::extract(argv[2],argv[3],0,r.info().original_bytes);
         } else if(cmd=="read"&&argc==6) {

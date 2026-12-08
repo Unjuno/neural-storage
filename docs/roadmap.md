@@ -21,3 +21,5 @@ V5 adds compact descriptor/CRC columns, exact whole-file fallback and bounded di
 ## GPU-first compute direction
 
 M2a adds a packed matrix view and fused signed-int8 matvec with exact int64 results, CPU oracle and CUDA dense/expand/fused paths. The primary target is compressed execution rather than further archive-format variants. CUDA correctness is still an acceptance gate. Next: actual device validation and measurements, packed allocation/compaction and GPU-resident index, cooperative/tensor-aware decoding and GEMM, async I/O/compute, then persistent storage and OS ABI. Do not claim a speedup or GPU-native completion before measurements.
+
+M2b adds explicit device-array planning, synchronous resident packed ownership, and a reproducible checked CUDA benchmark. This is an implementation step toward GPU runtime management, not a completed arena allocator or GPU-native I/O. Actual CUDA compile/run and profiling remain gates before performance claims.

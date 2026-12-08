@@ -1,5 +1,6 @@
 #include "compute_fixture.h"
 #include "nse/compute_cuda.h"
+#include "nse/runtime_cuda.h"
 #include <cuda_runtime.h>
 #include <iostream>
 using namespace compute_test;
@@ -48,11 +49,30 @@ void round(Fixture f,bool malformed){
     }
     check(nse::matvec_packed_cuda(v,x.p,0,f.cols,y.p,rs.p,0)==cudaErrorInvalidValue,"zero rows rejection");
 }
+void owner_test(Fixture f){
+    const auto p=nse::plan_upload(f.packed,f.rows,f.cols);
+    bool rejected=false;
+    try{nse::DevicePackedMatrix no(f.packed,f.rows,f.cols,p.packed_bytes-1);}
+    catch(const std::runtime_error&){rejected=true;}
+    check(rejected,"budget rejected before allocation");
+    nse::DevicePackedMatrix owner(f.packed,f.rows,f.cols,p.packed_bytes);
+    check(owner.bytes()==p.packed_bytes,"owner byte accounting");
+    nse::DeviceArray<uint8_t> x(f.cols),status(f.rows);
+    nse::DeviceArray<int64_t> y(f.rows);
+    x.upload(f.x.data(),f.x.size());
+    // Host staging may be released immediately after the synchronous upload.
+    f.packed=nse::PackedMatrix{};
+    ck(nse::matvec_packed_cuda(owner.view(),x.data(),f.rows,f.cols,y.data(),status.data(),0));
+    ck(cudaDeviceSynchronize());
+    std::vector<int64_t> out(f.rows);std::vector<uint8_t> s(f.rows);
+    y.download(out.data(),out.size());status.download(s.data(),s.size());
+    check(out==dense_oracle(f)&&s==std::vector<uint8_t>(f.rows,1),"owned packed fusion parity");
+}
 int main(){
     int count=0;auto e=cudaGetDeviceCount(&count);
     if(e==cudaErrorNoDevice||e==cudaErrorInsufficientDriver||(!count&&e==cudaSuccess))return 77;
     try{
-        ck(e);round(mixed(),true);round(weight_only(),false);
+        ck(e);round(mixed(),true);round(weight_only(),false);owner_test(mixed());owner_test(weight_only());
         std::cout<<"compute CUDA: dense, expand-then-matvec, fused packed matvec and error paths PASS\n";return 0;
     }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
 }

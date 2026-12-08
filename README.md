@@ -95,3 +95,7 @@ The v5 prototype bounds metadata expansion at 1,048,576 pages (up to 4 GiB input
 ## GPU computational storage (experimental)
 
 The primary goal is GPU-native compressed memory and compute, with v1-v5 CPU archives as a reference. `ArchiveReader::packed_matrix()` exports compressed payload and device-upload descriptors; `include/nse/compute_cuda.h` exposes signed-int8/int64 matvec with dense, expand-then-dense and fused packed paths. The fused path uses a shared page tile and does not allocate a whole plaintext matrix. Raw and zero-residual coordinate tiles are cooperative; other codecs use the reference serial tile decoder. GPU compilation, runtime parity and performance are not yet verified. No wire-format change, direct NVMe I/O, device allocator, general GEMM or GPU OS dependency. See [computational storage](docs/computational-storage.md).
+
+## Resident GPU runtime and measurement (experimental)
+
+`./build/nse plan-matvec matrix.nse ROWS COLS [MAX_DEVICE_BYTES]` prices explicitly requested device arrays for fused, expanded and dense matvec. `include/nse/runtime_cuda.h` adds synchronous RAII packed allocation/upload; `nse_gpu_bench` (CUDA build) compares the three resident paths with exact result checks, warmups and timing distributions. A budget can admit fused while skipping full expansion. This is not total VRAM accounting or actual GPU validation. See [GPU runtime and benchmark protocol](docs/gpu-runtime.md).
