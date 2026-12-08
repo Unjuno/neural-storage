@@ -1,0 +1,8 @@
+case,input_bytes,legacy_memory_bytes,index_bytes,format,header_bytes,model_bank_bytes,directory_bytes,directory_flags,payload_bytes
+empty,0,48,48,2,48,0,0,0,0
+zeros,65536,278,111,5,64,38,9,3,0
+address-ramp,65536,278,111,5,64,38,9,3,0
+sparse-edits,65553,504,404,5,64,38,88,1,214
+mixed,65536,33046,32923,5,64,38,53,3,32768
+random,65536,65776,65668,5,64,0,68,1,65536
+tiny,17,77,77,2,48,0,12,0,17

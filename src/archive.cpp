@@ -3,6 +3,7 @@
 #include "nse/optimize.h"
 #include "nse/model_record.h"
 #include "nse/coordinate.h"
+#include "nse/directory.h"
 #include <algorithm>
 #include <array>
 #include <limits>
@@ -11,11 +12,12 @@
 #include <system_error>
 namespace nse {
 namespace {
-constexpr size_t H=48, E=12;
+constexpr size_t H=48, H5=64, E=12;
 constexpr std::array<uint8_t,8> magic={'N','S','E','1','\r','\n',0x1a,'\n'};
 constexpr std::array<uint8_t,8> magic2={'N','S','E','2','\r','\n',0x1a,'\n'};
 constexpr std::array<uint8_t,8> magic3={'N','S','E','3','\r','\n',0x1a,'\n'};
 constexpr std::array<uint8_t,8> magic4={'N','S','E','4','\r','\n',0x1a,'\n'};
+constexpr std::array<uint8_t,8> magic5={'N','S','E','5','\r','\n',0x1a,'\n'};
 constexpr uint32_t kMaxTypedRecord=1+kMaxModelRecord;
 using Bytes=std::vector<uint8_t>;
 void require(bool b,const char* msg) { if(!b) throw std::runtime_error(msg); }
@@ -60,11 +62,20 @@ uint32_t crc_bytes(const Bytes& b) {
 }
 std::array<uint8_t,H> header(uint64_t n,uint64_t count,uint32_t model_crc,uint32_t dir_crc,
                              uint32_t version=1,uint32_t model_bytes=kModelBytes) {
-    std::array<uint8_t,H> b{}; const auto& tag=version==4?magic4:version==3?magic3:version==2?magic2:magic;
+    std::array<uint8_t,H> b{}; const auto& tag=version==5?magic5:version==4?magic4:version==3?magic3:version==2?magic2:magic;
     std::copy(tag.begin(),tag.end(),b.begin());
     put(b.data()+8,version,4); put(b.data()+12,kPageSize,4); put(b.data()+16,n,8); put(b.data()+24,count,8);
     put(b.data()+32,model_bytes,4); put(b.data()+36,model_crc,4); put(b.data()+40,dir_crc,4);
     put(b.data()+44,crc32(b.data(),44),4); return b;
+}
+std::array<uint8_t,H5> index_header(uint64_t n,uint64_t count,uint32_t model_crc,
+                                  uint32_t dir_crc,uint32_t model_bytes,
+                                  uint64_t directory_bytes,uint32_t flags) {
+    std::array<uint8_t,H5> b{};
+    const auto base=header(n,count,model_crc,dir_crc,5,model_bytes);
+    std::copy(base.begin(),base.end(),b.begin());
+    put(b.data()+48,directory_bytes,8); put(b.data()+56,flags,4);
+    put(b.data()+60,crc32(b.data(),60),4); return b;
 }
 // Prototype: single writer; does not claim atomic publish or fsync durability.
 // Existing targets are refused; partial files are removed on ordinary exceptions.
@@ -120,6 +131,7 @@ static ArchiveInfo pack_impl(const std::filesystem::path& input,const std::files
     auto h=header(n,count,crc_bytes(mb),0);
     write(out,h.data(),h.size()); write(out,mb.data(),mb.size()); write(out,directory.data(),directory.size());
     ArchiveInfo info{n,0,count,0,0};
+    info.directory_bytes=directory.size();
     for(uint64_t i=0;i<count;++i) {
         uint32_t len=page_len(n,i); read(in,plain.data(),len);
         PageMeta m=encode_page(model,plain.data(),len,coded.data());
@@ -145,7 +157,8 @@ OptimizationReport pack_optimized(const std::filesystem::path& input,const std::
     return report;
 }
 static MultiReport pack_bank(const std::filesystem::path& input,const std::filesystem::path& output,
-                       uint32_t requested,uint32_t train_pages,uint64_t max_score_bytes,bool architecture,bool memory=false) {
+                       uint32_t requested,uint32_t train_pages,uint64_t max_score_bytes,bool architecture,
+                       bool memory=false,bool index=false) {
     std::ifstream in(input,std::ios::binary); require(bool(in),"cannot open input");
     const uint64_t n=file_size(in), count=pages(n);
     const uint32_t k=budgeted_candidates(n,count,requested,max_score_bytes,architecture);
@@ -245,6 +258,7 @@ static MultiReport pack_bank(const std::filesystem::path& input,const std::files
         version=4;report.selected_mask=mixed_mask;best_cost=mixed.cost(mixed_mask);
     }
     report.selected_archive_bytes=fixed+best_cost;
+    if(memory) report.memory_alternative_bytes=report.selected_archive_bytes;
     const uint32_t active=model_popcount(report.selected_mask);
     std::vector<Model> bank; bank.reserve(active);
     std::vector<uint8_t> bank_types;bank_types.reserve(active);
@@ -255,12 +269,74 @@ static MultiReport pack_bank(const std::filesystem::path& input,const std::files
         auto b=version>=3?records[j]:encode_model(candidates[j]);
         mb.insert(mb.end(),b.begin(),b.end());
     }
+    std::vector<PageMeta> planned;
+    if(index&&count<=kMaxCompactPages) {
+        // Freeze the legacy optimum, including its deterministic page selectors.
+        // An additional metadata pass prices v5 without staging any payload file.
+        planned.reserve(size_t(count));
+        uint64_t payload_bytes=0;
+        seek(in,0);
+        for(uint64_t i=0;i<count;++i) {
+            const uint32_t len=page_len(n,i); read(in,plain.data(),len);
+            uint32_t best=len,selector=0;
+            for(uint32_t j=0;j<active;++j) {
+                const uint32_t cost=score(bank[j],bank_types[j],i*kPageSize,plain.data(),len);
+                if(cost<best) { best=cost; selector=j+1; }
+            }
+            planned.push_back({best,selector,crc32(plain.data(),len)});
+            payload_bytes+=best;
+        }
+        require(in.peek()==std::char_traits<char>::eof()&&!in.bad(),"input grew or read failed");
+        require(fixed+mb.size()+payload_bytes==report.selected_archive_bytes,
+                "input changed or metadata objective mismatch");
+        const auto packed=encode_directory(planned);
+        Bytes typed_bank;
+        for(uint32_t j=0;j<active;++j) {
+            typed_bank.push_back(bank_types[j]);
+            const auto record=encode_model_record(bank[j]);
+            typed_bank.insert(typed_bank.end(),record.begin(),record.end());
+        }
+        const uint64_t compact_bytes=H5+typed_bank.size()+packed.bytes.size()+payload_bytes;
+        if(compact_bytes<report.selected_archive_bytes) {
+            ArchiveInfo info{n,compact_bytes,count,0,payload_bytes,5,active,typed_bank.size()};
+            info.header_bytes=H5; info.directory_bytes=packed.bytes.size();
+            info.directory_encoding=packed.flags;
+            const auto h=index_header(n,count,crc_bytes(typed_bank),crc_bytes(packed.bytes),
+                                      uint32_t(typed_bank.size()),packed.bytes.size(),packed.flags);
+            NewFile file(output); auto& out=file.stream;
+            write(out,h.data(),h.size()); write(out,typed_bank.data(),typed_bank.size());
+            write(out,packed.bytes.data(),packed.bytes.size());
+            seek(in,0);
+            for(uint64_t i=0;i<count;++i) {
+                const uint32_t len=page_len(n,i); read(in,plain.data(),len);
+                const auto& expected=planned[size_t(i)];
+                const uint32_t selector=expected.mode;
+                PageMeta m{len,kRaw,0}; const uint8_t* payload=plain.data();
+                if(selector) {
+                    if(bank_types[selector-1]==kCoordinateModel) {
+                        m=encode_coordinate(bank[selector-1],i*kPageSize,plain.data(),len,coded.data());
+                        ++info.coordinate_pages; info.zero_residual_pages+=m.size==0;
+                    } else m=encode_page(bank[selector-1],plain.data(),len,coded.data());
+                    payload=coded.data();
+                } else m.crc=crc32(plain.data(),len);
+                require(m.size==expected.size&&m.crc==expected.crc&&
+                        m.mode==(selector?kNeural:kRaw),"input changed or index encode mismatch");
+                write(out,payload,m.size); info.neural_pages+=selector!=0;
+            }
+            require(in.peek()==std::char_traits<char>::eof()&&!in.bad(),"input grew or read failed");
+            const auto end=out.tellp();
+            require(end>=0&&static_cast<uint64_t>(end)==compact_bytes,"index size mismatch");
+            file.finish(); report.archive=info; report.selected_archive_bytes=compact_bytes;
+            return report;
+        }
+    }
     Bytes directory(size_t(count)*E,0);
     seek(in,0);
     NewFile file(output); auto& out=file.stream;
     auto h=header(n,count,crc_bytes(mb),0,version,uint32_t(mb.size()));
     write(out,h.data(),h.size()); write(out,mb.data(),mb.size()); write(out,directory.data(),directory.size());
     ArchiveInfo info{n,0,count,0,0,version,active,mb.size()};
+    info.directory_bytes=directory.size();
     for(uint64_t i=0;i<count;++i) {
         const uint32_t len=page_len(n,i); read(in,plain.data(),len);
         uint32_t best=len,selector=0;
@@ -278,6 +354,11 @@ static MultiReport pack_bank(const std::filesystem::path& input,const std::files
             require(m.mode==kNeural&&m.size==best,"model score/encode mismatch");
             payload=coded.data();
         } else m.crc=crc32(plain.data(),len);
+        if(!planned.empty()) {
+            const auto& expected=planned[size_t(i)];
+            require(m.size==expected.size&&selector==expected.mode&&m.crc==expected.crc,
+                    "input changed after metadata pass");
+        }
         uint8_t* entry=directory.data()+size_t(i)*E;
         put(entry,m.size,4); put(entry+4,selector,4); put(entry+8,m.crc,4);
         write(out,payload,m.size); info.payload_bytes+=m.size; info.neural_pages+=(selector!=0);
@@ -302,6 +383,10 @@ MultiReport pack_memory(const std::filesystem::path& input,const std::filesystem
                         uint32_t requested,uint32_t train_pages,uint64_t max_score_bytes) {
     return pack_bank(input,output,requested,train_pages,max_score_bytes,true,true);
 }
+MultiReport pack_index(const std::filesystem::path& input,const std::filesystem::path& output,
+                       uint32_t requested,uint32_t train_pages,uint64_t max_score_bytes) {
+    return pack_bank(input,output,requested,train_pages,max_score_bytes,true,true,true);
+}
 ArchiveReader::ArchiveReader(const std::filesystem::path& path):input_(path,std::ios::binary) {
     require(bool(input_),"cannot open archive"); info_.archive_bytes=file_size(input_);
     std::array<uint8_t,H> h{}; read(input_,h.data(),h.size());
@@ -309,28 +394,44 @@ ArchiveReader::ArchiveReader(const std::filesystem::path& path):input_(path,std:
     const bool v2=std::equal(magic2.begin(),magic2.end(),h.begin());
     const bool v3=std::equal(magic3.begin(),magic3.end(),h.begin());
     const bool v4=std::equal(magic4.begin(),magic4.end(),h.begin());
-    require(v1||v2||v3||v4,"bad magic");
+    const bool v5=std::equal(magic5.begin(),magic5.end(),h.begin());
+    require(v1||v2||v3||v4||v5,"bad magic");
     require(get(h.data()+44,4)==crc32(h.data(),44),"header CRC mismatch");
-    info_.format_version=v1?1:v2?2:v3?3:4;
+    info_.format_version=v1?1:v2?2:v3?3:v4?4:5;
     const uint64_t model_bytes=get(h.data()+32,4);
     require(get(h.data()+8,4)==info_.format_version&&get(h.data()+12,4)==kPageSize,"unsupported format");
-    require(v4?model_bytes<=kMaxMultiCandidates*kMaxTypedRecord:
+    require(v4||v5?model_bytes<=kMaxMultiCandidates*kMaxTypedRecord:
                 v3?model_bytes<=kMaxMultiCandidates*kMaxModelRecord:
                 v1?model_bytes==kModelBytes:(model_bytes%kModelBytes==0&&model_bytes<=kMaxMultiCandidates*kModelBytes),"invalid model bank size");
     info_.model_bank_bytes=model_bytes;
-    info_.model_count=v3||v4?0:uint32_t(model_bytes/kModelBytes);
+    info_.model_count=v3||v4||v5?0:uint32_t(model_bytes/kModelBytes);
     info_.original_bytes=get(h.data()+16,8); info_.pages=get(h.data()+24,8);
     require(info_.pages==pages(info_.original_bytes),"invalid page count");
-    require(info_.archive_bytes>=H+model_bytes,"truncated model");
-    require(info_.pages<=(info_.archive_bytes-H-model_bytes)/E,"truncated directory");
+    if(v5) {
+        std::array<uint8_t,H5> extended{};
+        std::copy(h.begin(),h.end(),extended.begin());
+        read(input_,extended.data()+H,H5-H);
+        require(get(extended.data()+60,4)==crc32(extended.data(),60),"extended header CRC mismatch");
+        // Fixed v5 limit bounds expansion independently of the tiny encoded size.
+        require(info_.pages<=kMaxCompactPages,"v5 page limit exceeded");
+        info_.header_bytes=H5; info_.directory_bytes=get(extended.data()+48,8);
+        info_.directory_encoding=uint32_t(get(extended.data()+56,4));
+        require(info_.directory_encoding<=3,"invalid directory flags");
+        require(info_.directory_bytes<=7*info_.pages,"encoded directory too large");
+    } else {
+        require(info_.pages<=UINT64_MAX/E,"directory size overflow");
+        info_.directory_bytes=info_.pages*E;
+    }
+    require(info_.archive_bytes>=info_.header_bytes+model_bytes,"truncated model");
+    require(info_.directory_bytes<=info_.archive_bytes-info_.header_bytes-model_bytes,"truncated directory");
     require(info_.pages<=std::numeric_limits<size_t>::max()/E&&info_.pages<=entries_.max_size(),"directory too large");
     Bytes mb(size_t(model_bytes),0); read(input_,mb.data(),mb.size());
     require(get(h.data()+36,4)==crc_bytes(mb),"model CRC mismatch");
-    if(v3||v4){
+    if(v3||v4||v5){
         size_t offset=0;
         while(offset<mb.size()){
             require(models_.size()<kMaxMultiCandidates,"too many model records");
-            const uint8_t type=v4?mb[offset++]:kEntropyModel;
+            const uint8_t type=v4||v5?mb[offset++]:kEntropyModel;
             require(type==kEntropyModel||type==kCoordinateModel,"invalid model type");
             require(offset<mb.size(),"missing model record");
             size_t consumed=0;
@@ -343,12 +444,19 @@ ArchiveReader::ArchiveReader(const std::filesystem::path& path):input_(path,std:
         models_.push_back(decode_model(Bytes(first,first+kModelBytes)));
         model_types_.push_back(kEntropyModel);
     }
-    Bytes directory(size_t(info_.pages)*E); read(input_,directory.data(),directory.size());
+    Bytes directory(size_t(info_.directory_bytes)); read(input_,directory.data(),directory.size());
     require(get(h.data()+40,4)==crc_bytes(directory),"directory CRC mismatch");
-    uint64_t pos=H+model_bytes+directory.size(); entries_.reserve(size_t(info_.pages));
+    std::vector<PageMeta> decoded;
+    if(v5) decoded=decode_directory(directory.data(),directory.size(),info_.pages,info_.directory_encoding);
+    uint64_t pos=info_.header_bytes+model_bytes+directory.size(); entries_.reserve(size_t(info_.pages));
     for(uint64_t i=0;i<info_.pages;++i) {
-        const auto* p=directory.data()+size_t(i)*E;
-        PageMeta m{uint32_t(get(p,4)),uint32_t(get(p+4,4)),uint32_t(get(p+8,4))}; const uint32_t len=page_length(i);
+        PageMeta m{};
+        if(v5) m=decoded[size_t(i)];
+        else {
+            const auto* p=directory.data()+size_t(i)*E;
+            m={uint32_t(get(p,4)),uint32_t(get(p+4,4)),uint32_t(get(p+8,4))};
+        }
+        const uint32_t len=page_length(i);
         require(m.mode<=info_.model_count,"invalid model selector");
         const bool coordinate=m.mode!=kRaw&&model_types_[m.mode-1]==kCoordinateModel;
         require(m.mode==kRaw?m.size==len:
@@ -387,3 +495,4 @@ void extract(const std::filesystem::path& input,const std::filesystem::path& out
     NewFile f(output); r.write_range(f.stream,offset,length); f.finish();
 }
 }
+

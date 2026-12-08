@@ -10,6 +10,8 @@ struct ArchiveInfo {
     uint32_t format_version=1, model_count=1;
     uint64_t model_bank_bytes=kModelBytes;
     uint64_t coordinate_pages=0, zero_residual_pages=0;
+    uint64_t header_bytes=48, directory_bytes=0;
+    uint32_t directory_encoding=0;
 };
 // Training uses the first train_pages pages of this input; 0 uses zero weights.
 // Refuses an existing output. Input must remain unchanged during packing.
@@ -32,6 +34,7 @@ struct MultiReport {
     uint64_t baseline_archive_bytes=0, selected_archive_bytes=0, charged_score_bytes=0;
     uint32_t candidates=0, evaluated_subsets=0, selected_mask=0;
     uint64_t dense_alternative_bytes=0, entropy_alternative_bytes=0;
+    uint64_t memory_alternative_bytes=0;
 };
 // v2: exact subset selection for a deterministic finite model bank; raw is always eligible.
 // Score budget counts N bytes per candidate; does not limit training, subset DP or final writes.
@@ -46,6 +49,11 @@ MultiReport pack_arch(const std::filesystem::path& input,const std::filesystem::
 // Auto-select v2/v3 entropy-only or v4 mixed coordinate/entropy model bank.
 MultiReport pack_memory(const std::filesystem::path& input,const std::filesystem::path& output,
                         uint32_t candidates=8,uint32_t train_pages=16,uint64_t max_score_bytes=UINT64_MAX);
+// Same model/page selection as pack_memory; compact the directory in v5 only
+// when the complete archive is strictly smaller. Above kMaxCompactPages use
+// the unchanged legacy format. This is not joint model/index optimization.
+MultiReport pack_index(const std::filesystem::path& input,const std::filesystem::path& output,
+                       uint32_t candidates=8,uint32_t train_pages=16,uint64_t max_score_bytes=UINT64_MAX);
 class ArchiveReader {
 public:
     explicit ArchiveReader(const std::filesystem::path& path);
@@ -66,3 +74,4 @@ private:
 void extract(const std::filesystem::path& input, const std::filesystem::path& output,
              uint64_t offset, uint64_t length);
 }
+

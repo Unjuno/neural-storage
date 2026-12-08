@@ -85,3 +85,10 @@ Repository visibility is public at initialization; no project license has been s
 ## Coordinate neural memory (v2-v4)
 
 `./build/nse pack-memory input.bin output.nse 8 16` fits deterministic coordinate-conditioned threshold networks and compares direct reconstruction plus lossless XOR residuals against the existing entropy codecs. A perfectly predicted page has zero payload bytes; the model and directory still count. Chooses v4 only if it beats the entropy-only optimum of the same candidate bank (otherwise v2/v3). Current readers support v1-v4; earlier readers cannot read v4. See [coordinate memory](docs/coordinate-memory.md) and [v4 wire format](docs/format-v4.md). CPU research baseline; no GPU runtime, deep INR, or persistent filesystem claims.
+
+## Compact page directory (v2-v5)
+
+`./build/nse pack-index input.bin output.nse 8 16` preserves the model and page choices of the same-parameter `pack-memory`, then compares a v5 directory using independently packed/RLE descriptor and CRC columns. It selects v5 only when the **complete file**, including its 64-byte header and typed model bank, is smaller. All per-page CRCs remain present, including for zero-residual pages. Empty/tiny inputs can retain their exact legacy output. The current reader supports v1-v5; existing packing commands keep their wire versions.
+
+The v5 prototype bounds metadata expansion at 1,048,576 pages (up to 4 GiB input); larger inputs use the legacy result. The reader still expands the directory in host memory. The extra metadata pass is outside the candidate-score budget. This is metadata compression, not a hierarchical disk index, global joint optimization or a GPU implementation. See [v5 format](docs/format-v5.md), [correctness and selection](docs/index-compression.md), and [complete synthetic file sizes](docs/index-size-results.csv). For the 65,536-byte zero/address-ramp fixtures with eight candidates and four training pages, the complete file decreases from 278 to 111 bytes; representative-data superiority and throughput have not been established.
+
