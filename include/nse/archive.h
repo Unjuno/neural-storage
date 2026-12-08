@@ -1,5 +1,5 @@
 #pragma once
-#include "codec.h"
+#include "multi.h"
 #include <filesystem>
 #include <fstream>
 #include <ostream>
@@ -7,6 +7,7 @@
 namespace nse {
 struct ArchiveInfo {
     uint64_t original_bytes=0, archive_bytes=0, pages=0, neural_pages=0, payload_bytes=0;
+    uint32_t format_version=1, model_count=1;
 };
 // Training uses the first train_pages pages of this input; 0 uses zero weights.
 // Refuses an existing output. Input must remain unchanged during packing.
@@ -24,6 +25,16 @@ struct OptimizationReport {
 // The input must be immutable throughout every pass. v1 decoder compatibility is preserved.
 OptimizationReport pack_optimized(const std::filesystem::path& input, const std::filesystem::path& output,
                                   uint32_t train_pages=16,uint32_t trials=16,uint64_t max_score_bytes=UINT64_MAX);
+struct MultiReport {
+    ArchiveInfo archive;
+    uint64_t baseline_archive_bytes=0, selected_archive_bytes=0, charged_score_bytes=0;
+    uint32_t candidates=0, evaluated_subsets=0, selected_mask=0;
+};
+// v2: exact subset selection for a deterministic finite model bank; raw is always eligible.
+// Score budget counts N bytes per candidate; does not limit training, subset DP or final writes.
+// Input must remain immutable. Reader below supports both v1 and v2.
+MultiReport pack_multi(const std::filesystem::path& input,const std::filesystem::path& output,
+                       uint32_t candidates=4,uint32_t train_pages=16,uint64_t max_score_bytes=UINT64_MAX);
 class ArchiveReader {
 public:
     explicit ArchiveReader(const std::filesystem::path& path);
@@ -35,7 +46,7 @@ private:
     struct Entry { uint64_t offset; PageMeta meta; };
     std::ifstream input_;
     ArchiveInfo info_;
-    Model model_{};
+    std::vector<Model> models_;
     std::vector<Entry> entries_;
     uint32_t page_length(uint64_t i) const;
     void read_page(uint64_t i, uint8_t* output);

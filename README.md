@@ -73,3 +73,7 @@ Repository visibility is public at initialization; no project license has been s
 ## Resource-bounded optimization
 
 `pack-opt INPUT OUTPUT [TRAIN_PAGES [TRIALS [MAX_SCORE_BYTES]]]` optionally caps total whole-input scoring bytes (baseline included). See [resource constraints, exact scoring, GPU batch API and validation](docs/resource-optimization.md). GPU execution and CLI integration of the batched CUDA score primitive remain unverified/not implemented, respectively.
+
+## Multi-model archives (v2)
+
+`./build/nse pack-multi input.bin multi.nse 4 16` selects an exact minimum-cost subset of up to eight trained integer models, counting 400 bytes per retained model and all actual page bytes. Zero retained models is valid. `unpack`, `read`, `verify`, and `info` support v1/v2; `pack` and `pack-opt` retain v1 output. Old v1 readers cannot read v2. Optional final argument caps candidate scoring bytes. This is a CPU finite-bank optimizer, not a GPU-native storage implementation. See [v2 wire format](docs/format-v2.md) and [exact model-bank optimization](docs/multi-model.md).
