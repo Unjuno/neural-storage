@@ -8,6 +8,7 @@ namespace nse {
 struct ArchiveInfo {
     uint64_t original_bytes=0, archive_bytes=0, pages=0, neural_pages=0, payload_bytes=0;
     uint32_t format_version=1, model_count=1;
+    uint64_t model_bank_bytes=kModelBytes;
 };
 // Training uses the first train_pages pages of this input; 0 uses zero weights.
 // Refuses an existing output. Input must remain unchanged during packing.
@@ -29,12 +30,18 @@ struct MultiReport {
     ArchiveInfo archive;
     uint64_t baseline_archive_bytes=0, selected_archive_bytes=0, charged_score_bytes=0;
     uint32_t candidates=0, evaluated_subsets=0, selected_mask=0;
+    uint64_t dense_alternative_bytes=0;
 };
 // v2: exact subset selection for a deterministic finite model bank; raw is always eligible.
 // Score budget counts N bytes per candidate; does not limit training, subset DP or final writes.
 // Input must remain immutable. Reader below supports both v1 and v2.
 MultiReport pack_multi(const std::filesystem::path& input,const std::filesystem::path& output,
                        uint32_t candidates=4,uint32_t train_pages=16,uint64_t max_score_bytes=UINT64_MAX);
+// v2/v3 auto: architecture variants and variable-cost model records.
+// Exact finite-bank subset optimization, no worse than dense v2 on this same bank.
+// Does not imply global architecture optimality or sparse GPU execution.
+MultiReport pack_arch(const std::filesystem::path& input,const std::filesystem::path& output,
+                      uint32_t candidates=8,uint32_t train_pages=16,uint64_t max_score_bytes=UINT64_MAX);
 class ArchiveReader {
 public:
     explicit ArchiveReader(const std::filesystem::path& path);

@@ -16,4 +16,4 @@ jobs:
       - uses: actions/checkout@v4
       - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=${{ matrix.build }} -DNSE_SANITIZE=${{ matrix.sanitize }}
       - run: cmake --build build --parallel 2
-      - run: ctest --test-dir build --output-on-failure
+      - run: ctest --test-dir build --output-on-failure -V
