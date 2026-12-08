@@ -81,3 +81,7 @@ Repository visibility is public at initialization; no project license has been s
 ## Architecture / precision search (v2-v3)
 
 `./build/nse pack-arch input.bin output.nse 8 16` tests a finite bank of global/regional, full/short-context and INT8-grid variants, and evaluates exact variable model costs (dense/sparse INT16/INT8 records). The output is v3 only when strictly smaller than the dense v2 optimum on the same bank; otherwise v2. The current reader supports v1/v2/v3. Old readers cannot read v3. `pack`, `pack-opt` and `pack-multi` retain their original wire versions. See [v3 format](docs/format-v3.md) and [architecture search](docs/architecture-search.md). Disk model compression does not yet change decoder compute or GPU memory allocation.
+
+## Coordinate neural memory (v2-v4)
+
+`./build/nse pack-memory input.bin output.nse 8 16` fits deterministic coordinate-conditioned threshold networks and compares direct reconstruction plus lossless XOR residuals against the existing entropy codecs. A perfectly predicted page has zero payload bytes; the model and directory still count. Chooses v4 only if it beats the entropy-only optimum of the same candidate bank (otherwise v2/v3). Current readers support v1-v4; earlier readers cannot read v4. See [coordinate memory](docs/coordinate-memory.md) and [v4 wire format](docs/format-v4.md). CPU research baseline; no GPU runtime, deep INR, or persistent filesystem claims.

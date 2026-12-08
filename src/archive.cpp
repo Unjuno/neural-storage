@@ -2,6 +2,7 @@
 #include "nse/train.h"
 #include "nse/optimize.h"
 #include "nse/model_record.h"
+#include "nse/coordinate.h"
 #include <algorithm>
 #include <array>
 #include <limits>
@@ -14,6 +15,8 @@ constexpr size_t H=48, E=12;
 constexpr std::array<uint8_t,8> magic={'N','S','E','1','\r','\n',0x1a,'\n'};
 constexpr std::array<uint8_t,8> magic2={'N','S','E','2','\r','\n',0x1a,'\n'};
 constexpr std::array<uint8_t,8> magic3={'N','S','E','3','\r','\n',0x1a,'\n'};
+constexpr std::array<uint8_t,8> magic4={'N','S','E','4','\r','\n',0x1a,'\n'};
+constexpr uint32_t kMaxTypedRecord=1+kMaxModelRecord;
 using Bytes=std::vector<uint8_t>;
 void require(bool b,const char* msg) { if(!b) throw std::runtime_error(msg); }
 void put(uint8_t* p,uint64_t v,size_t n) { for(size_t i=0;i<n;++i) p[i]=uint8_t(v>>(8*i)); }
@@ -57,7 +60,7 @@ uint32_t crc_bytes(const Bytes& b) {
 }
 std::array<uint8_t,H> header(uint64_t n,uint64_t count,uint32_t model_crc,uint32_t dir_crc,
                              uint32_t version=1,uint32_t model_bytes=kModelBytes) {
-    std::array<uint8_t,H> b{}; const auto& tag=version==3?magic3:version==2?magic2:magic;
+    std::array<uint8_t,H> b{}; const auto& tag=version==4?magic4:version==3?magic3:version==2?magic2:magic;
     std::copy(tag.begin(),tag.end(),b.begin());
     put(b.data()+8,version,4); put(b.data()+12,kPageSize,4); put(b.data()+16,n,8); put(b.data()+24,count,8);
     put(b.data()+32,model_bytes,4); put(b.data()+36,model_crc,4); put(b.data()+40,dir_crc,4);
@@ -142,13 +145,16 @@ OptimizationReport pack_optimized(const std::filesystem::path& input,const std::
     return report;
 }
 static MultiReport pack_bank(const std::filesystem::path& input,const std::filesystem::path& output,
-                       uint32_t requested,uint32_t train_pages,uint64_t max_score_bytes,bool architecture) {
+                       uint32_t requested,uint32_t train_pages,uint64_t max_score_bytes,bool architecture,bool memory=false) {
     std::ifstream in(input,std::ios::binary); require(bool(in),"cannot open input");
     const uint64_t n=file_size(in), count=pages(n);
     const uint32_t k=budgeted_candidates(n,count,requested,max_score_bytes,architecture);
     require(count<=std::numeric_limits<size_t>::max()/E,"directory too large");
-    require(count<=(uint64_t(std::numeric_limits<std::streamoff>::max())-H-kMaxModelRecord*k)/E,"archive offset too large");
+    require(count<=(uint64_t(std::numeric_limits<std::streamoff>::max())-H-kMaxTypedRecord*k)/E,"archive offset too large");
     std::array<Model,kMaxMultiCandidates> candidates{};
+    std::array<uint8_t,kMaxMultiCandidates> types{};
+    const uint32_t entropy_count=memory?k-k/2:k;
+    const uint32_t entropy_mask=(1u<<entropy_count)-1;
     std::array<uint8_t,kPageSize> plain{},coded{};
     auto train=[&](Model& model,uint64_t start,uint64_t len) {
         if(!len) return;
@@ -166,51 +172,87 @@ static MultiReport pack_bank(const std::filesystem::path& input,const std::files
         train(model,start+length-take,take);
     };
     if(!architecture){
-        for(uint32_t j=1;j<k;++j)train_segment(candidates[j],k-1,j-1);
+        for(uint32_t j=1;j<entropy_count;++j)train_segment(candidates[j],entropy_count-1,j-1);
     } else {
-        if(k>1)candidates[1]=quantized_model(candidates[0],6);
-        if(k>2)candidates[2]=short_context_model(candidates[0]);
-        if(k>3)candidates[3]=quantized_model(candidates[2],6);
-        for(uint32_t j=4;j<k;++j){
+        if(entropy_count>1)candidates[1]=quantized_model(candidates[0],6);
+        if(entropy_count>2)candidates[2]=short_context_model(candidates[0]);
+        if(entropy_count>3)candidates[3]=quantized_model(candidates[2],6);
+        for(uint32_t j=4;j<entropy_count;++j){
             if(j%2)candidates[j]=quantized_model(short_context_model(candidates[j-1]),6);
-            else train_segment(candidates[j],(k-3)/2,(j-4)/2);
+            else train_segment(candidates[j],(entropy_count-3)/2,(j-4)/2);
+        }
+    }
+    auto fit_coordinate=[&](uint64_t start,uint64_t take){
+        CoordinateTrainer trainer;
+        if(take){
+            seek(in,start*kPageSize);
+            for(uint64_t i=start;i<start+take;++i){
+                const uint32_t len=page_len(n,i);read(in,plain.data(),len);
+                trainer.add(i*kPageSize,plain.data(),len);
+            }
+        }
+        return trainer.fit();
+    };
+    for(uint32_t j=entropy_count;j<k;++j){
+        types[j]=kCoordinateModel;
+        if(j==entropy_count)candidates[j]=fit_coordinate(0,std::min<uint64_t>(count,train_pages));
+        else{
+            // Deterministic regional specialists. Regions can be empty for tiny files.
+            const uint64_t regions=k-entropy_count-1,s=j-entropy_count-1,base=count/regions,extra=count%regions;
+            const uint64_t start=base*s+std::min(s,extra),len=base+(s<extra);
+            const uint64_t take=std::min<uint64_t>(len,train_pages);
+            candidates[j]=fit_coordinate(start+len-take,take);
         }
     }
     std::array<ModelRecord,kMaxMultiCandidates> records;
-    auto record_costs=SubsetSearch::dense_costs();
+    auto record_costs=SubsetSearch::dense_costs(),typed_costs=record_costs;
     if(architecture)for(uint32_t j=0;j<k;++j){
         records[j]=encode_model_record(candidates[j]);
         record_costs[j]=uint32_t(records[j].size());
+        typed_costs[j]=record_costs[j]+1;
     }
-    // Score once per candidate/page; reuse scores for both wire-format objectives.
-    SubsetSearch search(k),compact(k,record_costs);
+    // All three format objectives share one streaming scoring pass.
+    SubsetSearch search(k),compact(k,record_costs),mixed(k,typed_costs);
+    auto score=[&](const Model& model,uint8_t type,uint64_t address,const uint8_t* data,uint32_t len){
+        return type==kCoordinateModel?score_coordinate(model,address,data,len):score_page(model,data,len);
+    };
     std::array<uint32_t,kMaxMultiCandidates> scores{};
     seek(in,0);
     for(uint64_t i=0;i<count;++i) {
         const uint32_t len=page_len(n,i); read(in,plain.data(),len);
-        for(uint32_t j=0;j<k;++j) scores[j]=score_page(candidates[j],plain.data(),len);
+        for(uint32_t j=0;j<k;++j) scores[j]=score(candidates[j],types[j],i*kPageSize,plain.data(),len);
         search.add_page(len,scores);
         if(architecture)compact.add_page(len,scores);
+        if(memory)mixed.add_page(len,scores);
     }
     require(in.peek()==std::char_traits<char>::eof()&&!in.bad(),"input grew or read failed");
     MultiReport report;
     report.candidates=k; report.evaluated_subsets=search.subsets();
-    report.selected_mask=search.best_mask(); report.charged_score_bytes=n*k;
+    report.selected_mask=search.best_mask(entropy_mask); report.charged_score_bytes=n*k;
     const uint64_t fixed=H+count*E;
-    require(search.cost(report.selected_mask)<=UINT64_MAX-fixed,"archive size overflow");
+    require((k?search.cost(1):kModelBytes)<=UINT64_MAX-fixed,"archive size overflow");
     report.baseline_archive_bytes=fixed+(k?search.cost(1):kModelBytes);
     report.dense_alternative_bytes=fixed+search.cost(report.selected_mask);
-    const uint32_t compact_mask=compact.best_mask();
-    const bool use_compact=architecture&&compact.cost(compact_mask)<search.cost(report.selected_mask);
-    const uint32_t version=use_compact?3:2;
-    if(use_compact)report.selected_mask=compact_mask;
-    report.selected_archive_bytes=use_compact?fixed+compact.cost(compact_mask):report.dense_alternative_bytes;
+    uint32_t version=2;
+    uint64_t best_cost=search.cost(report.selected_mask);
+    const uint32_t compact_mask=compact.best_mask(entropy_mask);
+    if(architecture&&compact.cost(compact_mask)<best_cost){
+        version=3;report.selected_mask=compact_mask;best_cost=compact.cost(compact_mask);
+    }
+    report.entropy_alternative_bytes=fixed+best_cost;
+    const uint32_t mixed_mask=mixed.best_mask();
+    if(memory&&mixed.cost(mixed_mask)<best_cost){
+        version=4;report.selected_mask=mixed_mask;best_cost=mixed.cost(mixed_mask);
+    }
+    report.selected_archive_bytes=fixed+best_cost;
     const uint32_t active=model_popcount(report.selected_mask);
     std::vector<Model> bank; bank.reserve(active);
-    Bytes mb; mb.reserve(active*kMaxModelRecord);
+    std::vector<uint8_t> bank_types;bank_types.reserve(active);
+    Bytes mb; mb.reserve(active*kMaxTypedRecord);
     for(uint32_t j=0;j<k;++j) if(report.selected_mask&(1u<<j)) {
-        bank.push_back(candidates[j]);
-        auto b=use_compact?records[j]:encode_model(candidates[j]);
+        bank.push_back(candidates[j]);bank_types.push_back(types[j]);
+        if(version==4)mb.push_back(types[j]);
+        auto b=version>=3?records[j]:encode_model(candidates[j]);
         mb.insert(mb.end(),b.begin(),b.end());
     }
     Bytes directory(size_t(count)*E,0);
@@ -223,13 +265,16 @@ static MultiReport pack_bank(const std::filesystem::path& input,const std::files
         const uint32_t len=page_len(n,i); read(in,plain.data(),len);
         uint32_t best=len,selector=0;
         for(uint32_t j=0;j<active;++j) {
-            const uint32_t cost=score_page(bank[j],plain.data(),len);
+            const uint32_t cost=score(bank[j],bank_types[j],i*kPageSize,plain.data(),len);
             if(cost<best) { best=cost; selector=j+1; }
         }
         PageMeta m{len,kRaw,0};
         const uint8_t* payload=plain.data();
         if(selector) {
-            m=encode_page(bank[selector-1],plain.data(),len,coded.data());
+            if(bank_types[selector-1]==kCoordinateModel){
+                m=encode_coordinate(bank[selector-1],i*kPageSize,plain.data(),len,coded.data());
+                ++info.coordinate_pages;info.zero_residual_pages+=m.size==0;
+            }else m=encode_page(bank[selector-1],plain.data(),len,coded.data());
             require(m.mode==kNeural&&m.size==best,"model score/encode mismatch");
             payload=coded.data();
         } else m.crc=crc32(plain.data(),len);
@@ -253,21 +298,27 @@ MultiReport pack_arch(const std::filesystem::path& input,const std::filesystem::
                        uint32_t requested,uint32_t train_pages,uint64_t max_score_bytes) {
     return pack_bank(input,output,requested,train_pages,max_score_bytes,true);
 }
+MultiReport pack_memory(const std::filesystem::path& input,const std::filesystem::path& output,
+                        uint32_t requested,uint32_t train_pages,uint64_t max_score_bytes) {
+    return pack_bank(input,output,requested,train_pages,max_score_bytes,true,true);
+}
 ArchiveReader::ArchiveReader(const std::filesystem::path& path):input_(path,std::ios::binary) {
     require(bool(input_),"cannot open archive"); info_.archive_bytes=file_size(input_);
     std::array<uint8_t,H> h{}; read(input_,h.data(),h.size());
     const bool v1=std::equal(magic.begin(),magic.end(),h.begin());
     const bool v2=std::equal(magic2.begin(),magic2.end(),h.begin());
     const bool v3=std::equal(magic3.begin(),magic3.end(),h.begin());
-    require(v1||v2||v3,"bad magic");
+    const bool v4=std::equal(magic4.begin(),magic4.end(),h.begin());
+    require(v1||v2||v3||v4,"bad magic");
     require(get(h.data()+44,4)==crc32(h.data(),44),"header CRC mismatch");
-    info_.format_version=v1?1:v2?2:3;
+    info_.format_version=v1?1:v2?2:v3?3:4;
     const uint64_t model_bytes=get(h.data()+32,4);
     require(get(h.data()+8,4)==info_.format_version&&get(h.data()+12,4)==kPageSize,"unsupported format");
-    require(v3?model_bytes<=kMaxMultiCandidates*kMaxModelRecord:
+    require(v4?model_bytes<=kMaxMultiCandidates*kMaxTypedRecord:
+                v3?model_bytes<=kMaxMultiCandidates*kMaxModelRecord:
                 v1?model_bytes==kModelBytes:(model_bytes%kModelBytes==0&&model_bytes<=kMaxMultiCandidates*kModelBytes),"invalid model bank size");
     info_.model_bank_bytes=model_bytes;
-    info_.model_count=v3?0:uint32_t(model_bytes/kModelBytes);
+    info_.model_count=v3||v4?0:uint32_t(model_bytes/kModelBytes);
     info_.original_bytes=get(h.data()+16,8); info_.pages=get(h.data()+24,8);
     require(info_.pages==pages(info_.original_bytes),"invalid page count");
     require(info_.archive_bytes>=H+model_bytes,"truncated model");
@@ -275,18 +326,22 @@ ArchiveReader::ArchiveReader(const std::filesystem::path& path):input_(path,std:
     require(info_.pages<=std::numeric_limits<size_t>::max()/E&&info_.pages<=entries_.max_size(),"directory too large");
     Bytes mb(size_t(model_bytes),0); read(input_,mb.data(),mb.size());
     require(get(h.data()+36,4)==crc_bytes(mb),"model CRC mismatch");
-    if(v3){
+    if(v3||v4){
         size_t offset=0;
         while(offset<mb.size()){
             require(models_.size()<kMaxMultiCandidates,"too many model records");
+            const uint8_t type=v4?mb[offset++]:kEntropyModel;
+            require(type==kEntropyModel||type==kCoordinateModel,"invalid model type");
+            require(offset<mb.size(),"missing model record");
             size_t consumed=0;
             models_.push_back(decode_model_record(mb.data()+offset,mb.size()-offset,consumed));
-            offset+=consumed;
+            model_types_.push_back(type);offset+=consumed;
         }
         info_.model_count=uint32_t(models_.size());
     }else for(uint32_t j=0;j<info_.model_count;++j) {
         auto first=mb.begin()+j*kModelBytes;
         models_.push_back(decode_model(Bytes(first,first+kModelBytes)));
+        model_types_.push_back(kEntropyModel);
     }
     Bytes directory(size_t(info_.pages)*E); read(input_,directory.data(),directory.size());
     require(get(h.data()+40,4)==crc_bytes(directory),"directory CRC mismatch");
@@ -294,7 +349,11 @@ ArchiveReader::ArchiveReader(const std::filesystem::path& path):input_(path,std:
     for(uint64_t i=0;i<info_.pages;++i) {
         const auto* p=directory.data()+size_t(i)*E;
         PageMeta m{uint32_t(get(p,4)),uint32_t(get(p+4,4)),uint32_t(get(p+8,4))}; const uint32_t len=page_length(i);
-        require((m.mode==kRaw&&m.size==len)||(m.mode>0&&m.mode<=info_.model_count&&m.size>=4&&m.size<len),"invalid page descriptor");
+        require(m.mode<=info_.model_count,"invalid model selector");
+        const bool coordinate=m.mode!=kRaw&&model_types_[m.mode-1]==kCoordinateModel;
+        require(m.mode==kRaw?m.size==len:
+                coordinate?(m.size<len&&(m.size==0||m.size>=3)):(m.size>=4&&m.size<len),"invalid page descriptor");
+        info_.coordinate_pages+=coordinate;info_.zero_residual_pages+=coordinate&&m.size==0;
         require(m.size<=info_.archive_bytes-pos,"truncated payload");
         entries_.push_back({pos,m}); pos+=m.size; info_.payload_bytes+=m.size; info_.neural_pages+=(m.mode!=kRaw);
     }
@@ -307,8 +366,11 @@ void ArchiveReader::read_page(uint64_t i,uint8_t* out) {
     static const Model raw_model{};
     PageMeta meta=entry.meta;
     const Model& model=meta.mode==kRaw?raw_model:models_.at(meta.mode-1);
+    const bool coordinate=meta.mode!=kRaw&&model_types_.at(meta.mode-1)==kCoordinateModel;
     if(meta.mode!=kRaw) meta.mode=kNeural;
-    if(!decode_page(model,data.data(),meta,out,page_length(i))) throw std::runtime_error("page decode/CRC failure: "+std::to_string(i));
+    const bool ok=coordinate?decode_coordinate(model,i*kPageSize,data.data(),meta,out,page_length(i)):
+                             decode_page(model,data.data(),meta,out,page_length(i));
+    if(!ok)throw std::runtime_error("page decode/CRC failure: "+std::to_string(i));
 }
 void ArchiveReader::verify() { std::array<uint8_t,kPageSize> p{}; for(uint64_t i=0;i<info_.pages;++i) read_page(i,p.data()); }
 void ArchiveReader::write_range(std::ostream& out,uint64_t offset,uint64_t len) {

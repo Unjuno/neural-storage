@@ -9,6 +9,7 @@ struct ArchiveInfo {
     uint64_t original_bytes=0, archive_bytes=0, pages=0, neural_pages=0, payload_bytes=0;
     uint32_t format_version=1, model_count=1;
     uint64_t model_bank_bytes=kModelBytes;
+    uint64_t coordinate_pages=0, zero_residual_pages=0;
 };
 // Training uses the first train_pages pages of this input; 0 uses zero weights.
 // Refuses an existing output. Input must remain unchanged during packing.
@@ -30,7 +31,7 @@ struct MultiReport {
     ArchiveInfo archive;
     uint64_t baseline_archive_bytes=0, selected_archive_bytes=0, charged_score_bytes=0;
     uint32_t candidates=0, evaluated_subsets=0, selected_mask=0;
-    uint64_t dense_alternative_bytes=0;
+    uint64_t dense_alternative_bytes=0, entropy_alternative_bytes=0;
 };
 // v2: exact subset selection for a deterministic finite model bank; raw is always eligible.
 // Score budget counts N bytes per candidate; does not limit training, subset DP or final writes.
@@ -42,6 +43,9 @@ MultiReport pack_multi(const std::filesystem::path& input,const std::filesystem:
 // Does not imply global architecture optimality or sparse GPU execution.
 MultiReport pack_arch(const std::filesystem::path& input,const std::filesystem::path& output,
                       uint32_t candidates=8,uint32_t train_pages=16,uint64_t max_score_bytes=UINT64_MAX);
+// Auto-select v2/v3 entropy-only or v4 mixed coordinate/entropy model bank.
+MultiReport pack_memory(const std::filesystem::path& input,const std::filesystem::path& output,
+                        uint32_t candidates=8,uint32_t train_pages=16,uint64_t max_score_bytes=UINT64_MAX);
 class ArchiveReader {
 public:
     explicit ArchiveReader(const std::filesystem::path& path);
@@ -54,6 +58,7 @@ private:
     std::ifstream input_;
     ArchiveInfo info_;
     std::vector<Model> models_;
+    std::vector<uint8_t> model_types_;
     std::vector<Entry> entries_;
     uint32_t page_length(uint64_t i) const;
     void read_page(uint64_t i, uint8_t* output);

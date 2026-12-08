@@ -28,7 +28,7 @@ public:
     void add_page(uint32_t raw,const std::array<uint32_t,kMaxMultiCandidates>& scores) {
         if(!raw || raw>kPageSize) throw std::invalid_argument("invalid page length");
         for(uint32_t k=0;k<k_;++k)
-            if(!scores[k] || scores[k]>raw) throw std::invalid_argument("invalid candidate score");
+            if(scores[k]>raw) throw std::invalid_argument("invalid candidate score");
         // Preflight overflow using the largest possible increment for every subset.
         for(uint32_t mask=0;mask<subsets();++mask)
             if(costs_[mask]>UINT64_MAX-raw) throw std::overflow_error("subset cost overflow");
@@ -44,11 +44,11 @@ public:
         if(mask>=subsets()) throw std::out_of_range("invalid subset mask");
         return costs_[mask];
     }
-    uint32_t best_mask() const {
+    uint32_t best_mask(uint32_t allowed=UINT32_MAX) const {
         uint32_t best=0;
         for(uint32_t mask=1;mask<subsets();++mask)
-            if(costs_[mask]<costs_[best] ||
-               (costs_[mask]==costs_[best] && model_popcount(mask)<model_popcount(best))) best=mask;
+            if(!(mask&~allowed) && (costs_[mask]<costs_[best] ||
+               (costs_[mask]==costs_[best] && model_popcount(mask)<model_popcount(best)))) best=mask;
         return best; // identical costs/counts retain lowest mask
     }
 private:
