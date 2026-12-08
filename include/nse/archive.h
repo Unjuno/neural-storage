@@ -1,5 +1,6 @@
 #pragma once
 #include "multi.h"
+#include "compute.h"
 #include <filesystem>
 #include <fstream>
 #include <ostream>
@@ -61,6 +62,9 @@ public:
     // Only pages intersecting the requested range are decoded/checked.
     void write_range(std::ostream& output, uint64_t offset, uint64_t length);
     void verify();
+    // Stage packed payload and expanded metadata/model bank without plaintext decoding.
+    // Shape is provided separately by the caller; archive format is unchanged.
+    PackedMatrix packed_matrix();
 private:
     struct Entry { uint64_t offset; PageMeta meta; };
     std::ifstream input_;

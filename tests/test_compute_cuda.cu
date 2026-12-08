@@ -1,0 +1,50 @@
+#include "compute_fixture.h"
+#include "nse/compute_cuda.h"
+#include <cuda_runtime.h>
+#include <iostream>
+using namespace compute_test;
+void ck(cudaError_t e){if(e!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(e));}
+template<class T>struct Device{
+    T* p=nullptr;size_t n;
+    explicit Device(size_t size):n(size){if(n)ck(cudaMalloc(reinterpret_cast<void**>(&p),n*sizeof(T)));}
+    ~Device(){if(p)cudaFree(p);}
+    Device(const Device&)=delete;Device& operator=(const Device&)=delete;
+    void upload(const std::vector<T>& v){check(v.size()==n,"upload length");if(n)ck(cudaMemcpy(p,v.data(),n*sizeof(T),cudaMemcpyHostToDevice));}
+    std::vector<T> download(){std::vector<T> v(n);if(n)ck(cudaMemcpy(v.data(),p,n*sizeof(T),cudaMemcpyDeviceToHost));return v;}
+};
+void round(Fixture f,bool malformed){
+    auto& p=f.packed;
+    Device<uint8_t> payload(p.payload.size()),types(p.types.size()),x(f.x.size()),dense(f.plain.size()),ps(p.pages.size()),rs(f.rows);
+    Device<nse::PackedPage> pages(p.pages.size());Device<nse::Model> models(p.models.size());
+    Device<int64_t> y(f.rows);
+    payload.upload(p.payload);types.upload(p.types);pages.upload(p.pages);models.upload(p.models);x.upload(f.x);
+    nse::PackedView v{payload.p,pages.p,models.p,types.p,p.payload.size(),p.logical_bytes,p.pages.size(),uint32_t(p.models.size())};
+    auto expected=dense_oracle(f);dense.upload(f.plain);
+    ck(nse::matvec_dense_cuda(dense.p,x.p,f.rows,f.cols,y.p,0));ck(cudaDeviceSynchronize());
+    check(y.download()==expected,"dense CUDA parity");
+    ck(nse::unpack_packed_cuda(v,f.rows,f.cols,dense.p,ps.p,0));ck(cudaDeviceSynchronize());
+    check(ps.download()==std::vector<uint8_t>(p.pages.size(),1)&&dense.download()==f.plain,"unpack CUDA parity");
+    ck(nse::matvec_dense_cuda(dense.p,x.p,f.rows,f.cols,y.p,0));ck(cudaDeviceSynchronize());
+    check(y.download()==expected,"unpacked matvec parity");
+    ck(nse::matvec_packed_cuda(v,x.p,f.rows,f.cols,y.p,rs.p,0));ck(cudaDeviceSynchronize());
+    check(rs.download()==std::vector<uint8_t>(f.rows,1)&&y.download()==expected,"fused CUDA parity");
+    if(malformed){
+        auto bad=p.pages;bad[2].crc^=1;pages.upload(bad);
+        ck(nse::matvec_packed_cuda(v,x.p,f.rows,f.cols,y.p,rs.p,0));ck(cudaDeviceSynchronize());
+        auto s=rs.download();auto out=y.download();
+        check(s[2]==0&&s[3]==0&&s[4]==0&&s[0]==1&&out[2]==0&&out[3]==0&&out[4]==0,"bad row CRC");
+        bad=p.pages;bad[2].offset=UINT64_MAX;pages.upload(bad);
+        ck(nse::unpack_packed_cuda(v,f.rows,f.cols,dense.p,ps.p,0));ck(cudaDeviceSynchronize());
+        check(ps.download()[2]==0,"bad page offset");
+        pages.upload(p.pages);
+    }
+    check(nse::matvec_packed_cuda(v,x.p,0,f.cols,y.p,rs.p,0)==cudaErrorInvalidValue,"zero rows rejection");
+}
+int main(){
+    int count=0;auto e=cudaGetDeviceCount(&count);
+    if(e==cudaErrorNoDevice||e==cudaErrorInsufficientDriver||(!count&&e==cudaSuccess))return 77;
+    try{
+        ck(e);round(mixed(),true);round(weight_only(),false);
+        std::cout<<"compute CUDA: dense, expand-then-matvec, fused packed matvec and error paths PASS\n";return 0;
+    }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
+}

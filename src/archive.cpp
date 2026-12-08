@@ -480,6 +480,19 @@ void ArchiveReader::read_page(uint64_t i,uint8_t* out) {
                              decode_page(model,data.data(),meta,out,page_length(i));
     if(!ok)throw std::runtime_error("page decode/CRC failure: "+std::to_string(i));
 }
+PackedMatrix ArchiveReader::packed_matrix() {
+    PackedMatrix out;
+    out.logical_bytes=info_.original_bytes;
+    out.models=models_;out.types=model_types_;
+    const uint64_t base=info_.header_bytes+info_.model_bank_bytes+info_.directory_bytes;
+    require(info_.payload_bytes<=out.payload.max_size(),"packed payload too large");
+    require(info_.pages<=out.pages.max_size(),"packed page table too large");
+    out.pages.reserve(size_t(info_.pages));
+    for(const auto& e:entries_)out.pages.push_back({e.offset-base,e.meta.size,e.meta.mode,e.meta.crc,0});
+    out.payload.resize(size_t(info_.payload_bytes));
+    seek(input_,base);read(input_,out.payload.data(),out.payload.size());
+    return out;
+}
 void ArchiveReader::verify() { std::array<uint8_t,kPageSize> p{}; for(uint64_t i=0;i<info_.pages;++i) read_page(i,p.data()); }
 void ArchiveReader::write_range(std::ostream& out,uint64_t offset,uint64_t len) {
     require(offset<=info_.original_bytes&&len<=info_.original_bytes-offset,"range outside archive");

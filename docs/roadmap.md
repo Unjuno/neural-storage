@@ -18,3 +18,6 @@ Do not label the project GPU-native storage until compression, compaction, index
 
 V5 adds compact descriptor/CRC columns, exact whole-file fallback and bounded directory expansion through `pack-index`. This is progress on representation overhead, not completion of M2 or a hierarchical neural memory system: decoding still expands the host directory, and no GPU index or I/O path is added. Next decisions should be driven by representative input bytes, directory memory and random-access latency before adding a block hierarchy or joint model/index search. See [selection and limitations](index-compression.md).
 
+## GPU-first compute direction
+
+M2a adds a packed matrix view and fused signed-int8 matvec with exact int64 results, CPU oracle and CUDA dense/expand/fused paths. The primary target is compressed execution rather than further archive-format variants. CUDA correctness is still an acceptance gate. Next: actual device validation and measurements, packed allocation/compaction and GPU-resident index, cooperative/tensor-aware decoding and GEMM, async I/O/compute, then persistent storage and OS ABI. Do not claim a speedup or GPU-native completion before measurements.
