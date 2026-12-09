@@ -157,3 +157,12 @@ See [algorithm, full derivation, bounds and validation](docs/direct-compute.md),
 ## Practical workload validation
 
 `./build/nse_workload_bench .` measures CPU service operations on checked-in source/docs and synthetic matrices, checks exact results, and reports timing ranges and encoded sizes. `python3 tools/cli_real_data.py ./build/nse_store .` verifies independent CLI processes and compares size against independently framed 4 KiB DEFLATE pages. Snapshot writer omits never-used trailing slot records; optional `StorageOptions::max_prepared_cache_bytes` retains one immutable prepared plan within a conservative logical charge. See [practical validation](docs/practical-validation.md). No GPU performance claim.
+
+## Phase A/B/C/D optimizations (hybrid multi-codec, direct batched GEMM, page-granular CoW/dedup)
+
+- **Page-granular CoW & deduplication (`include/nse/page_pool.h`)**: Opt-in `StorageOptions::enable_page_cow_dedup = true` backs immutable compressed pages in a content-addressed `PagePool` (hash + exact `memcmp` verification, 0 B arena footprint for zero-residual pages). Pinned 1-page updates reduce arena usage by 47%–99.8% and deduplicate identical compressed pages across versions and objects.
+- **Hybrid multi-codec subset selector (`src/storage.cpp`)**: Evaluates Raw + leading-page `CoordinateTrainer` + interior-sampled `CoordinateTrainer` (+ opt-in `StorageOptions::enable_entropy_codec = false`) with exact $2^M$ byte minimization and zero wire-format change. Reduces mixed workloads with incompressible leading pages by 71.9%–92.5% while guaranteeing $\le$ v0.2 and $\le$ Raw size.
+- **Exact direct batched GEMM (`include/nse/direct_compute.h`, `include/nse/dispatch.h`, `StorageService::submit_gemm`)**: Extends exact signed INT8×INT8→INT64 direct computation to $Y = AX$ ($K \ge 1$ batch columns), amortizing fallback-page decode by $1/K$, adding $K$-aware dispatch routing (`DispatchOptions::batch_cols`), and avoiding dense buffer allocation when `direct` or `dictionary` wins.
+- **Hypothetical GPU GEMM simulation (`include/nse/simulate.h`, `tools/rd_benchmark.py`)**: `simulate_gemm` models Dense, Expand+Dense, Page-Fused, and Direct GEMM across batch widths and HBM bandwidths (explicitly hypothetical; no physical GPU claims).
+
+See [Phase A/B/C/D optimization report, H/T/D/C/U records, and multi-dataset results](docs/phase-abc-optimization.md) and [raw JSON benchmark output](docs/phase-abc-results.json).

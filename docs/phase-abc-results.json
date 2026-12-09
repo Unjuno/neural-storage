@@ -1,0 +1,1093 @@
+{
+  "environment": {
+    "platform": "Linux-6.12.105+-x86_64-with-glibc2.36",
+    "machine": "x86_64",
+    "python": "3.11.2",
+    "eval_bin": "build-rel/nse_rd_eval",
+    "note": "CPU measurements are real; gpu_sim_hypothetical entries are analytical simulations, NOT physical GPU measurements."
+  },
+  "datasets": [
+    {
+      "name": "real_cpp_archive",
+      "category": "source_doc",
+      "logical_B": 29299,
+      "rows": 1,
+      "cols": 29299,
+      "sizes_B": {
+        "raw": 29299,
+        "zstd_3": 7677,
+        "lz4": 11519,
+        "deflate_whole": 6920,
+        "deflate_4k_page": 9696,
+        "row_dict": 29319,
+        "csr_int8": 146503,
+        "nse_default": 29555,
+        "nse_entropy": 29555
+      },
+      "nse_default": {
+        "logical_B": 29299,
+        "rows": 1,
+        "cols": 29299,
+        "stored_B": 29555,
+        "ratio": 1.0087,
+        "create_ms": 11.947,
+        "mono_pinned_arena_B": 59110,
+        "paged_pinned_arena_B": 33395,
+        "dedup_saved_B": 29299,
+        "mono_write_ms": 1.134,
+        "paged_write_ms": 0.111
+      },
+      "nse_entropy": {
+        "logical_B": 29299,
+        "rows": 1,
+        "cols": 29299,
+        "stored_B": 29555,
+        "ratio": 1.0087,
+        "create_ms": 39.756,
+        "mono_pinned_arena_B": 0,
+        "paged_pinned_arena_B": 0,
+        "dedup_saved_B": 0,
+        "mono_write_ms": 0.0,
+        "paged_write_ms": 0.0
+      },
+      "gemm_cpu": []
+    },
+    {
+      "name": "real_doc_direct_compute",
+      "category": "source_doc",
+      "logical_B": 30879,
+      "rows": 1,
+      "cols": 30879,
+      "sizes_B": {
+        "raw": 30879,
+        "zstd_3": 12560,
+        "lz4": 18033,
+        "deflate_whole": 12007,
+        "deflate_4k_page": 14690,
+        "row_dict": 30899,
+        "csr_int8": 154403,
+        "nse_default": 31135,
+        "nse_entropy": 30308
+      },
+      "nse_default": {
+        "logical_B": 30879,
+        "rows": 1,
+        "cols": 30879,
+        "stored_B": 31135,
+        "ratio": 1.0083,
+        "create_ms": 9.72,
+        "mono_pinned_arena_B": 62270,
+        "paged_pinned_arena_B": 34975,
+        "dedup_saved_B": 30879,
+        "mono_write_ms": 1.187,
+        "paged_write_ms": 0.115
+      },
+      "nse_entropy": {
+        "logical_B": 30879,
+        "rows": 1,
+        "cols": 30879,
+        "stored_B": 30308,
+        "ratio": 0.9815,
+        "create_ms": 73.797,
+        "mono_pinned_arena_B": 0,
+        "paged_pinned_arena_B": 0,
+        "dedup_saved_B": 0,
+        "mono_write_ms": 0.0,
+        "paged_write_ms": 0.0
+      },
+      "gemm_cpu": []
+    },
+    {
+      "name": "os_page_metadata_64k",
+      "category": "os_pages_meta",
+      "logical_B": 65536,
+      "rows": 256,
+      "cols": 256,
+      "sizes_B": {
+        "raw": 65536,
+        "zstd_3": 3475,
+        "lz4": 14305,
+        "deflate_whole": 5907,
+        "deflate_4k_page": 7554,
+        "row_dict": 66576,
+        "csr_int8": 38903,
+        "nse_default": 16632,
+        "nse_entropy": 16288
+      },
+      "nse_default": {
+        "logical_B": 65536,
+        "rows": 256,
+        "cols": 256,
+        "stored_B": 16632,
+        "ratio": 0.2538,
+        "create_ms": 35.477,
+        "mono_pinned_arena_B": 33264,
+        "paged_pinned_arena_B": 16701,
+        "dedup_saved_B": 15783,
+        "mono_write_ms": 4.028,
+        "paged_write_ms": 1.564
+      },
+      "nse_entropy": {
+        "logical_B": 65536,
+        "rows": 256,
+        "cols": 256,
+        "stored_B": 16288,
+        "ratio": 0.2485,
+        "create_ms": 129.211,
+        "mono_pinned_arena_B": 0,
+        "paged_pinned_arena_B": 0,
+        "dedup_saved_B": 0,
+        "mono_write_ms": 0.0,
+        "paged_write_ms": 0.0
+      },
+      "gemm_cpu": [
+        {
+          "K": 1,
+          "route": "direct",
+          "reused": 1,
+          "cold_ms": 2.42,
+          "hot_ms": 0.008,
+          "hot_ms_per_col": 0.008
+        },
+        {
+          "K": 4,
+          "route": "direct",
+          "reused": 1,
+          "cold_ms": 2.475,
+          "hot_ms": 0.025,
+          "hot_ms_per_col": 0.006
+        },
+        {
+          "K": 16,
+          "route": "direct",
+          "reused": 1,
+          "cold_ms": 2.488,
+          "hot_ms": 0.062,
+          "hot_ms_per_col": 0.004
+        },
+        {
+          "K": 32,
+          "route": "direct",
+          "reused": 1,
+          "cold_ms": 2.538,
+          "hot_ms": 0.114,
+          "hot_ms_per_col": 0.004
+        }
+      ]
+    },
+    {
+      "name": "nn_weights_int8_64k",
+      "category": "nn_weights_int8",
+      "logical_B": 65536,
+      "rows": 256,
+      "cols": 256,
+      "sizes_B": {
+        "raw": 65536,
+        "zstd_3": 45179,
+        "lz4": 65555,
+        "deflate_whole": 47036,
+        "deflate_4k_page": 47148,
+        "row_dict": 66576,
+        "csr_int8": 309138,
+        "nse_default": 65984,
+        "nse_entropy": 62800
+      },
+      "nse_default": {
+        "logical_B": 65536,
+        "rows": 256,
+        "cols": 256,
+        "stored_B": 65984,
+        "ratio": 1.0068,
+        "create_ms": 38.504,
+        "mono_pinned_arena_B": 131968,
+        "paged_pinned_arena_B": 69632,
+        "dedup_saved_B": 65536,
+        "mono_write_ms": 4.336,
+        "paged_write_ms": 0.132
+      },
+      "nse_entropy": {
+        "logical_B": 65536,
+        "rows": 256,
+        "cols": 256,
+        "stored_B": 62800,
+        "ratio": 0.9583,
+        "create_ms": 296.315,
+        "mono_pinned_arena_B": 0,
+        "paged_pinned_arena_B": 0,
+        "dedup_saved_B": 0,
+        "mono_write_ms": 0.0,
+        "paged_write_ms": 0.0
+      },
+      "gemm_cpu": [
+        {
+          "K": 1,
+          "route": "dense",
+          "reused": 1,
+          "cold_ms": 1.402,
+          "hot_ms": 0.05,
+          "hot_ms_per_col": 0.05
+        },
+        {
+          "K": 4,
+          "route": "dense",
+          "reused": 1,
+          "cold_ms": 1.536,
+          "hot_ms": 0.171,
+          "hot_ms_per_col": 0.043
+        },
+        {
+          "K": 16,
+          "route": "dense",
+          "reused": 1,
+          "cold_ms": 1.855,
+          "hot_ms": 0.482,
+          "hot_ms_per_col": 0.03
+        },
+        {
+          "K": 32,
+          "route": "dense",
+          "reused": 1,
+          "cold_ms": 2.237,
+          "hot_ms": 0.956,
+          "hot_ms_per_col": 0.03
+        }
+      ]
+    },
+    {
+      "name": "tensor_fp16_64k",
+      "category": "tensor_fp16",
+      "logical_B": 65536,
+      "rows": 256,
+      "cols": 256,
+      "sizes_B": {
+        "raw": 65536,
+        "zstd_3": 36871,
+        "lz4": 46385,
+        "deflate_whole": 34295,
+        "deflate_4k_page": 31435,
+        "row_dict": 66576,
+        "csr_int8": 328108,
+        "nse_default": 64436,
+        "nse_entropy": 64436
+      },
+      "nse_default": {
+        "logical_B": 65536,
+        "rows": 256,
+        "cols": 256,
+        "stored_B": 64436,
+        "ratio": 0.9832,
+        "create_ms": 47.195,
+        "mono_pinned_arena_B": 128872,
+        "paged_pinned_arena_B": 66784,
+        "dedup_saved_B": 59588,
+        "mono_write_ms": 4.81,
+        "paged_write_ms": 2.325
+      },
+      "nse_entropy": {
+        "logical_B": 65536,
+        "rows": 256,
+        "cols": 256,
+        "stored_B": 64436,
+        "ratio": 0.9832,
+        "create_ms": 148.547,
+        "mono_pinned_arena_B": 0,
+        "paged_pinned_arena_B": 0,
+        "dedup_saved_B": 0,
+        "mono_write_ms": 0.0,
+        "paged_write_ms": 0.0
+      },
+      "gemm_cpu": [
+        {
+          "K": 1,
+          "route": "dense",
+          "reused": 1,
+          "cold_ms": 3.742,
+          "hot_ms": 0.06,
+          "hot_ms_per_col": 0.06
+        },
+        {
+          "K": 4,
+          "route": "dense",
+          "reused": 1,
+          "cold_ms": 3.909,
+          "hot_ms": 0.18,
+          "hot_ms_per_col": 0.045
+        },
+        {
+          "K": 16,
+          "route": "dense",
+          "reused": 1,
+          "cold_ms": 4.18,
+          "hot_ms": 0.52,
+          "hot_ms_per_col": 0.032
+        },
+        {
+          "K": 32,
+          "route": "dense",
+          "reused": 1,
+          "cold_ms": 6.716,
+          "hot_ms": 3.106,
+          "hot_ms_per_col": 0.097
+        }
+      ]
+    },
+    {
+      "name": "tensor_bf16_64k",
+      "category": "tensor_bf16",
+      "logical_B": 65536,
+      "rows": 256,
+      "cols": 256,
+      "sizes_B": {
+        "raw": 65536,
+        "zstd_3": 10441,
+        "lz4": 16794,
+        "deflate_whole": 10132,
+        "deflate_4k_page": 9290,
+        "row_dict": 65296,
+        "csr_int8": 327523,
+        "nse_default": 58833,
+        "nse_entropy": 58833
+      },
+      "nse_default": {
+        "logical_B": 65536,
+        "rows": 256,
+        "cols": 256,
+        "stored_B": 58833,
+        "ratio": 0.8977,
+        "create_ms": 109.438,
+        "mono_pinned_arena_B": 117666,
+        "paged_pinned_arena_B": 60363,
+        "dedup_saved_B": 43818,
+        "mono_write_ms": 11.907,
+        "paged_write_ms": 3.132
+      },
+      "nse_entropy": {
+        "logical_B": 65536,
+        "rows": 256,
+        "cols": 256,
+        "stored_B": 58833,
+        "ratio": 0.8977,
+        "create_ms": 148.824,
+        "mono_pinned_arena_B": 0,
+        "paged_pinned_arena_B": 0,
+        "dedup_saved_B": 0,
+        "mono_write_ms": 0.0,
+        "paged_write_ms": 0.0
+      },
+      "gemm_cpu": [
+        {
+          "K": 1,
+          "route": "dictionary",
+          "reused": 1,
+          "cold_ms": 2.168,
+          "hot_ms": 1.059,
+          "hot_ms_per_col": 1.059
+        },
+        {
+          "K": 4,
+          "route": "dictionary",
+          "reused": 1,
+          "cold_ms": 4.254,
+          "hot_ms": 0.169,
+          "hot_ms_per_col": 0.042
+        },
+        {
+          "K": 16,
+          "route": "direct",
+          "reused": 1,
+          "cold_ms": 4.482,
+          "hot_ms": 0.433,
+          "hot_ms_per_col": 0.027
+        },
+        {
+          "K": 32,
+          "route": "direct",
+          "reused": 1,
+          "cold_ms": 6.906,
+          "hot_ms": 0.825,
+          "hot_ms_per_col": 0.026
+        }
+      ]
+    },
+    {
+      "name": "sparse_95_int8_64k",
+      "category": "sparse",
+      "logical_B": 65536,
+      "rows": 256,
+      "cols": 256,
+      "sizes_B": {
+        "raw": 65536,
+        "zstd_3": 8062,
+        "lz4": 14015,
+        "deflate_whole": 8235,
+        "deflate_4k_page": 9683,
+        "row_dict": 66576,
+        "csr_int8": 17273,
+        "nse_default": 10612,
+        "nse_entropy": 10413
+      },
+      "nse_default": {
+        "logical_B": 65536,
+        "rows": 256,
+        "cols": 256,
+        "stored_B": 10612,
+        "ratio": 0.1619,
+        "create_ms": 37.66,
+        "mono_pinned_arena_B": 21227,
+        "paged_pinned_arena_B": 10409,
+        "dedup_saved_B": 9766,
+        "mono_write_ms": 3.875,
+        "paged_write_ms": 1.692
+      },
+      "nse_entropy": {
+        "logical_B": 65536,
+        "rows": 256,
+        "cols": 256,
+        "stored_B": 10413,
+        "ratio": 0.1589,
+        "create_ms": 169.319,
+        "mono_pinned_arena_B": 0,
+        "paged_pinned_arena_B": 0,
+        "dedup_saved_B": 0,
+        "mono_write_ms": 0.0,
+        "paged_write_ms": 0.0
+      },
+      "gemm_cpu": [
+        {
+          "K": 1,
+          "route": "direct",
+          "reused": 1,
+          "cold_ms": 6.419,
+          "hot_ms": 0.004,
+          "hot_ms_per_col": 0.004
+        },
+        {
+          "K": 4,
+          "route": "direct",
+          "reused": 1,
+          "cold_ms": 4.423,
+          "hot_ms": 0.013,
+          "hot_ms_per_col": 0.003
+        },
+        {
+          "K": 16,
+          "route": "direct",
+          "reused": 1,
+          "cold_ms": 4.39,
+          "hot_ms": 0.03,
+          "hot_ms_per_col": 0.002
+        },
+        {
+          "K": 32,
+          "route": "direct",
+          "reused": 1,
+          "cold_ms": 4.468,
+          "hot_ms": 0.053,
+          "hot_ms_per_col": 0.002
+        }
+      ]
+    },
+    {
+      "name": "lowrank_r4_int8_64k",
+      "category": "lowrank",
+      "logical_B": 65536,
+      "rows": 256,
+      "cols": 256,
+      "sizes_B": {
+        "raw": 65536,
+        "zstd_3": 54958,
+        "lz4": 65555,
+        "deflate_whole": 54849,
+        "deflate_4k_page": 55927,
+        "row_dict": 66320,
+        "csr_int8": 323028,
+        "nse_default": 65984,
+        "nse_entropy": 65984
+      },
+      "nse_default": {
+        "logical_B": 65536,
+        "rows": 256,
+        "cols": 256,
+        "stored_B": 65984,
+        "ratio": 1.0068,
+        "create_ms": 40.219,
+        "mono_pinned_arena_B": 131968,
+        "paged_pinned_arena_B": 69632,
+        "dedup_saved_B": 65536,
+        "mono_write_ms": 5.605,
+        "paged_write_ms": 0.132
+      },
+      "nse_entropy": {
+        "logical_B": 65536,
+        "rows": 256,
+        "cols": 256,
+        "stored_B": 65984,
+        "ratio": 1.0068,
+        "create_ms": 93.804,
+        "mono_pinned_arena_B": 0,
+        "paged_pinned_arena_B": 0,
+        "dedup_saved_B": 0,
+        "mono_write_ms": 0.0,
+        "paged_write_ms": 0.0
+      },
+      "gemm_cpu": [
+        {
+          "K": 1,
+          "route": "dictionary",
+          "reused": 1,
+          "cold_ms": 3.388,
+          "hot_ms": 0.05,
+          "hot_ms_per_col": 0.05
+        },
+        {
+          "K": 4,
+          "route": "dictionary",
+          "reused": 1,
+          "cold_ms": 3.521,
+          "hot_ms": 0.171,
+          "hot_ms_per_col": 0.043
+        },
+        {
+          "K": 16,
+          "route": "dictionary",
+          "reused": 1,
+          "cold_ms": 3.837,
+          "hot_ms": 0.498,
+          "hot_ms_per_col": 0.031
+        },
+        {
+          "K": 32,
+          "route": "dictionary",
+          "reused": 1,
+          "cold_ms": 4.265,
+          "hot_ms": 2.96,
+          "hot_ms_per_col": 0.092
+        }
+      ]
+    },
+    {
+      "name": "structured_ramp_64k",
+      "category": "structured",
+      "logical_B": 65536,
+      "rows": 256,
+      "cols": 256,
+      "sizes_B": {
+        "raw": 65536,
+        "zstd_3": 280,
+        "lz4": 541,
+        "deflate_whole": 585,
+        "deflate_4k_page": 5296,
+        "row_dict": 1296,
+        "csr_int8": 327428,
+        "nse_default": 849,
+        "nse_entropy": 849
+      },
+      "nse_default": {
+        "logical_B": 65536,
+        "rows": 256,
+        "cols": 256,
+        "stored_B": 849,
+        "ratio": 0.013,
+        "create_ms": 23.405,
+        "mono_pinned_arena_B": 1702,
+        "paged_pinned_arena_B": 4,
+        "dedup_saved_B": 4,
+        "mono_write_ms": 4.11,
+        "paged_write_ms": 1.627
+      },
+      "nse_entropy": {
+        "logical_B": 65536,
+        "rows": 256,
+        "cols": 256,
+        "stored_B": 849,
+        "ratio": 0.013,
+        "create_ms": 166.349,
+        "mono_pinned_arena_B": 0,
+        "paged_pinned_arena_B": 0,
+        "dedup_saved_B": 0,
+        "mono_write_ms": 0.0,
+        "paged_write_ms": 0.0
+      },
+      "gemm_cpu": [
+        {
+          "K": 1,
+          "route": "dictionary",
+          "reused": 1,
+          "cold_ms": 2.568,
+          "hot_ms": 0.0,
+          "hot_ms_per_col": 0.0
+        },
+        {
+          "K": 4,
+          "route": "dictionary",
+          "reused": 1,
+          "cold_ms": 2.574,
+          "hot_ms": 0.001,
+          "hot_ms_per_col": 0.0
+        },
+        {
+          "K": 16,
+          "route": "dictionary",
+          "reused": 1,
+          "cold_ms": 2.594,
+          "hot_ms": 0.003,
+          "hot_ms_per_col": 0.0
+        },
+        {
+          "K": 32,
+          "route": "dictionary",
+          "reused": 1,
+          "cold_ms": 2.599,
+          "hot_ms": 0.006,
+          "hot_ms_per_col": 0.0
+        }
+      ]
+    },
+    {
+      "name": "mixed_1rand_15ramp_64k",
+      "category": "structured_mixed",
+      "logical_B": 65536,
+      "rows": 256,
+      "cols": 256,
+      "sizes_B": {
+        "raw": 65536,
+        "zstd_3": 4377,
+        "lz4": 4638,
+        "deflate_whole": 4791,
+        "deflate_4k_page": 9077,
+        "row_dict": 5392,
+        "csr_int8": 327413,
+        "nse_default": 4945,
+        "nse_entropy": 4945
+      },
+      "nse_default": {
+        "logical_B": 65536,
+        "rows": 256,
+        "cols": 256,
+        "stored_B": 4945,
+        "ratio": 0.0755,
+        "create_ms": 55.258,
+        "mono_pinned_arena_B": 9890,
+        "paged_pinned_arena_B": 8192,
+        "dedup_saved_B": 4096,
+        "mono_write_ms": 3.238,
+        "paged_write_ms": 0.862
+      },
+      "nse_entropy": {
+        "logical_B": 65536,
+        "rows": 256,
+        "cols": 256,
+        "stored_B": 4945,
+        "ratio": 0.0755,
+        "create_ms": 126.392,
+        "mono_pinned_arena_B": 0,
+        "paged_pinned_arena_B": 0,
+        "dedup_saved_B": 0,
+        "mono_write_ms": 0.0,
+        "paged_write_ms": 0.0
+      },
+      "gemm_cpu": [
+        {
+          "K": 1,
+          "route": "dictionary",
+          "reused": 1,
+          "cold_ms": 2.627,
+          "hot_ms": 0.004,
+          "hot_ms_per_col": 0.004
+        },
+        {
+          "K": 4,
+          "route": "dictionary",
+          "reused": 1,
+          "cold_ms": 2.59,
+          "hot_ms": 0.012,
+          "hot_ms_per_col": 0.003
+        },
+        {
+          "K": 16,
+          "route": "dictionary",
+          "reused": 1,
+          "cold_ms": 2.646,
+          "hot_ms": 0.035,
+          "hot_ms_per_col": 0.002
+        },
+        {
+          "K": 32,
+          "route": "dictionary",
+          "reused": 1,
+          "cold_ms": 2.707,
+          "hot_ms": 0.068,
+          "hot_ms_per_col": 0.002
+        }
+      ]
+    },
+    {
+      "name": "random_incompressible_64k",
+      "category": "random",
+      "logical_B": 65536,
+      "rows": 256,
+      "cols": 256,
+      "sizes_B": {
+        "raw": 65536,
+        "zstd_3": 65549,
+        "lz4": 65555,
+        "deflate_whole": 65562,
+        "deflate_4k_page": 65792,
+        "row_dict": 66576,
+        "csr_int8": 327298,
+        "nse_default": 65984,
+        "nse_entropy": 65984
+      },
+      "nse_default": {
+        "logical_B": 65536,
+        "rows": 256,
+        "cols": 256,
+        "stored_B": 65984,
+        "ratio": 1.0068,
+        "create_ms": 39.26,
+        "mono_pinned_arena_B": 131968,
+        "paged_pinned_arena_B": 69632,
+        "dedup_saved_B": 65536,
+        "mono_write_ms": 6.396,
+        "paged_write_ms": 0.129
+      },
+      "nse_entropy": {
+        "logical_B": 65536,
+        "rows": 256,
+        "cols": 256,
+        "stored_B": 65984,
+        "ratio": 1.0068,
+        "create_ms": 83.204,
+        "mono_pinned_arena_B": 0,
+        "paged_pinned_arena_B": 0,
+        "dedup_saved_B": 0,
+        "mono_write_ms": 0.0,
+        "paged_write_ms": 0.0
+      },
+      "gemm_cpu": [
+        {
+          "K": 1,
+          "route": "dense",
+          "reused": 1,
+          "cold_ms": 3.44,
+          "hot_ms": 0.05,
+          "hot_ms_per_col": 0.05
+        },
+        {
+          "K": 4,
+          "route": "dense",
+          "reused": 1,
+          "cold_ms": 1.529,
+          "hot_ms": 0.171,
+          "hot_ms_per_col": 0.043
+        },
+        {
+          "K": 16,
+          "route": "dense",
+          "reused": 1,
+          "cold_ms": 1.828,
+          "hot_ms": 0.493,
+          "hot_ms_per_col": 0.031
+        },
+        {
+          "K": 32,
+          "route": "dense",
+          "reused": 1,
+          "cold_ms": 2.26,
+          "hot_ms": 0.953,
+          "hot_ms_per_col": 0.03
+        }
+      ]
+    }
+  ],
+  "gpu_sim_hypothetical": [
+    {
+      "name": "ramp_256k",
+      "bw_GBs": 500.0,
+      "K": 1,
+      "dense_ns": 4664.0,
+      "expanded_ns": 8810.0,
+      "page_fused_ns": 8428.0,
+      "direct_ns": 6274.69,
+      "dense_B": 401408,
+      "page_fused_B": 182912,
+      "direct_B": 13533
+    },
+    {
+      "name": "ramp_256k",
+      "bw_GBs": 500.0,
+      "K": 4,
+      "dense_ns": 4638.4,
+      "expanded_ns": 8784.4,
+      "page_fused_ns": 8376.0,
+      "direct_ns": 6348.75,
+      "dense_B": 819200,
+      "page_fused_B": 649856,
+      "direct_B": 45069
+    },
+    {
+      "name": "ramp_256k",
+      "bw_GBs": 500.0,
+      "K": 16,
+      "dense_ns": 7980.74,
+      "expanded_ns": 12126.7,
+      "page_fused_ns": 11185.3,
+      "direct_ns": 6805.19,
+      "dense_B": 2490368,
+      "page_fused_B": 2517632,
+      "direct_B": 171213
+    },
+    {
+      "name": "ramp_256k",
+      "bw_GBs": 500.0,
+      "K": 64,
+      "dense_ns": 21350.1,
+      "expanded_ns": 25496.1,
+      "page_fused_ns": 26127.5,
+      "direct_ns": 8752.62,
+      "dense_B": 9175040,
+      "page_fused_B": 9988736,
+      "direct_B": 675789
+    },
+    {
+      "name": "ramp_256k",
+      "bw_GBs": 1000.0,
+      "K": 1,
+      "dense_ns": 4664.0,
+      "expanded_ns": 8810.0,
+      "page_fused_ns": 8428.0,
+      "direct_ns": 6274.69,
+      "dense_B": 401408,
+      "page_fused_B": 182912,
+      "direct_B": 13533
+    },
+    {
+      "name": "ramp_256k",
+      "bw_GBs": 1000.0,
+      "K": 4,
+      "dense_ns": 4632.0,
+      "expanded_ns": 8778.0,
+      "page_fused_ns": 8376.0,
+      "direct_ns": 6348.75,
+      "dense_B": 819200,
+      "page_fused_B": 649856,
+      "direct_B": 45069
+    },
+    {
+      "name": "ramp_256k",
+      "bw_GBs": 1000.0,
+      "K": 16,
+      "dense_ns": 5490.37,
+      "expanded_ns": 9636.37,
+      "page_fused_ns": 8669.49,
+      "direct_ns": 6671.09,
+      "dense_B": 2490368,
+      "page_fused_B": 2517632,
+      "direct_B": 171213
+    },
+    {
+      "name": "ramp_256k",
+      "bw_GBs": 1000.0,
+      "K": 64,
+      "dense_ns": 12175.0,
+      "expanded_ns": 16321.0,
+      "page_fused_ns": 16138.7,
+      "direct_ns": 8225.31,
+      "dense_B": 9175040,
+      "page_fused_B": 9988736,
+      "direct_B": 675789
+    },
+    {
+      "name": "ramp_256k",
+      "bw_GBs": 3000.0,
+      "K": 1,
+      "dense_ns": 4664.0,
+      "expanded_ns": 8810.0,
+      "page_fused_ns": 8428.0,
+      "direct_ns": 6274.69,
+      "dense_B": 401408,
+      "page_fused_B": 182912,
+      "direct_B": 13533
+    },
+    {
+      "name": "ramp_256k",
+      "bw_GBs": 3000.0,
+      "K": 4,
+      "dense_ns": 4632.0,
+      "expanded_ns": 8778.0,
+      "page_fused_ns": 8376.0,
+      "direct_ns": 6348.75,
+      "dense_B": 819200,
+      "page_fused_B": 649856,
+      "direct_B": 45069
+    },
+    {
+      "name": "ramp_256k",
+      "bw_GBs": 3000.0,
+      "K": 16,
+      "dense_ns": 4728.0,
+      "expanded_ns": 8874.0,
+      "page_fused_ns": 8616.0,
+      "direct_ns": 6645.0,
+      "dense_B": 2490368,
+      "page_fused_B": 2517632,
+      "direct_B": 171213
+    },
+    {
+      "name": "ramp_256k",
+      "bw_GBs": 3000.0,
+      "K": 64,
+      "dense_ns": 6058.35,
+      "expanded_ns": 10204.3,
+      "page_fused_ns": 9586.05,
+      "direct_ns": 7873.77,
+      "dense_B": 9175040,
+      "page_fused_B": 9988736,
+      "direct_B": 675789
+    },
+    {
+      "name": "mixed_256k",
+      "bw_GBs": 500.0,
+      "K": 1,
+      "dense_ns": 4664.0,
+      "expanded_ns": 8810.0,
+      "page_fused_ns": 8428.0,
+      "direct_ns": 12682.7,
+      "dense_B": 401408,
+      "page_fused_B": 197692,
+      "direct_B": 38125
+    },
+    {
+      "name": "mixed_256k",
+      "bw_GBs": 500.0,
+      "K": 4,
+      "dense_ns": 4638.4,
+      "expanded_ns": 8784.4,
+      "page_fused_ns": 8376.0,
+      "direct_ns": 12752.8,
+      "dense_B": 819200,
+      "page_fused_B": 664636,
+      "direct_B": 94237
+    },
+    {
+      "name": "mixed_256k",
+      "bw_GBs": 500.0,
+      "K": 16,
+      "dense_ns": 7980.74,
+      "expanded_ns": 12126.7,
+      "page_fused_ns": 11214.8,
+      "direct_ns": 13061.0,
+      "dense_B": 2490368,
+      "page_fused_B": 2532412,
+      "direct_B": 318685
+    },
+    {
+      "name": "mixed_256k",
+      "bw_GBs": 500.0,
+      "K": 64,
+      "dense_ns": 21350.1,
+      "expanded_ns": 25496.1,
+      "page_fused_ns": 26157.0,
+      "direct_ns": 14294.0,
+      "dense_B": 9175040,
+      "page_fused_B": 10003516,
+      "direct_B": 1216477
+    },
+    {
+      "name": "mixed_256k",
+      "bw_GBs": 1000.0,
+      "K": 1,
+      "dense_ns": 4664.0,
+      "expanded_ns": 8810.0,
+      "page_fused_ns": 8428.0,
+      "direct_ns": 12682.7,
+      "dense_B": 401408,
+      "page_fused_B": 197692,
+      "direct_B": 38125
+    },
+    {
+      "name": "mixed_256k",
+      "bw_GBs": 1000.0,
+      "K": 4,
+      "dense_ns": 4632.0,
+      "expanded_ns": 8778.0,
+      "page_fused_ns": 8376.0,
+      "direct_ns": 12752.8,
+      "dense_B": 819200,
+      "page_fused_B": 664636,
+      "direct_B": 94237
+    },
+    {
+      "name": "mixed_256k",
+      "bw_GBs": 1000.0,
+      "K": 16,
+      "dense_ns": 5490.37,
+      "expanded_ns": 9636.37,
+      "page_fused_ns": 8684.27,
+      "direct_ns": 13061.0,
+      "dense_B": 2490368,
+      "page_fused_B": 2532412,
+      "direct_B": 318685
+    },
+    {
+      "name": "mixed_256k",
+      "bw_GBs": 1000.0,
+      "K": 64,
+      "dense_ns": 12175.0,
+      "expanded_ns": 16321.0,
+      "page_fused_ns": 16153.5,
+      "direct_ns": 14294.0,
+      "dense_B": 9175040,
+      "page_fused_B": 10003516,
+      "direct_B": 1216477
+    },
+    {
+      "name": "mixed_256k",
+      "bw_GBs": 3000.0,
+      "K": 1,
+      "dense_ns": 4664.0,
+      "expanded_ns": 8810.0,
+      "page_fused_ns": 8428.0,
+      "direct_ns": 12682.7,
+      "dense_B": 401408,
+      "page_fused_B": 197692,
+      "direct_B": 38125
+    },
+    {
+      "name": "mixed_256k",
+      "bw_GBs": 3000.0,
+      "K": 4,
+      "dense_ns": 4632.0,
+      "expanded_ns": 8778.0,
+      "page_fused_ns": 8376.0,
+      "direct_ns": 12752.8,
+      "dense_B": 819200,
+      "page_fused_B": 664636,
+      "direct_B": 94237
+    },
+    {
+      "name": "mixed_256k",
+      "bw_GBs": 3000.0,
+      "K": 16,
+      "dense_ns": 4728.0,
+      "expanded_ns": 8874.0,
+      "page_fused_ns": 8616.0,
+      "direct_ns": 13061.0,
+      "dense_B": 2490368,
+      "page_fused_B": 2532412,
+      "direct_B": 318685
+    },
+    {
+      "name": "mixed_256k",
+      "bw_GBs": 3000.0,
+      "K": 64,
+      "dense_ns": 6058.35,
+      "expanded_ns": 10204.3,
+      "page_fused_ns": 9590.98,
+      "direct_ns": 14294.0,
+      "dense_B": 9175040,
+      "page_fused_B": 10003516,
+      "direct_B": 1216477
+    }
+  ]
+}
