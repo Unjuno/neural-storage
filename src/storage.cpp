@@ -173,7 +173,10 @@ State deserialize(Control& c,const std::vector<uint8_t>& bytes){
 void commit(Control& c,State&& next){
     if(c.journal){
         const auto bytes=serialize(next);
-        try{c.journal->append(bytes);}catch(...){if(c.journal->poisoned())c.poisoned=true;throw;}
+        try{
+            if(c.options.journal_delta)c.journal->append_delta(bytes);
+            else c.journal->append(bytes);
+        }catch(...){if(c.journal->poisoned())c.poisoned=true;throw;}
     }
     c.state=std::move(next); // no allocation or fallible operation after fsync
     // Conservative invalidation on every successful mutation. In-flight

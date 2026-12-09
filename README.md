@@ -157,3 +157,14 @@ See [algorithm, full derivation, bounds and validation](docs/direct-compute.md),
 ## Practical workload validation
 
 `./build/nse_workload_bench .` measures CPU service operations on checked-in source/docs and synthetic matrices, checks exact results, and reports timing ranges and encoded sizes. `python3 tools/cli_real_data.py ./build/nse_store .` verifies independent CLI processes and compares size against independently framed 4 KiB DEFLATE pages. Snapshot writer omits never-used trailing slot records; optional `StorageOptions::max_prepared_cache_bytes` retains one immutable prepared plan within a conservative logical charge. See [practical validation](docs/practical-validation.md). No GPU performance claim.
+
+## Adaptive journal delta records (Phase A)
+
+Opt in with `StorageOptions::journal_delta=true` or `nse_store --delta write ...`
+(and other mutating CLI commands). The writer compares the entire replacement-run
+delta against the full snapshot, choosing a delta only when strictly smaller.
+The reader reconstructs exact prior-state-relative records, checks CRC and
+preserves the existing fsync / failure-recovery boundary. Default full-only
+writes remain compatible; old readers cannot open logs containing delta records.
+Full-state serialization and append-only historical replay still remain.
+See [wire format, proof, validation protocol and limitations](docs/adaptive-journal-delta.md).

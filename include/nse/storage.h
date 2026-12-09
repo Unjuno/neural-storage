@@ -31,6 +31,8 @@ struct StorageOptions {
     // selected logical working-set estimate (including input/output/scratch).
     // Zero disables retention. This is not a total process/VRAM memory cap.
     uint64_t max_prepared_cache_bytes=0;
+    // Opt in to journal record v2 deltas. Default writes remain v1-compatible.
+    bool journal_delta=false;
 };
 enum class JobStatus { Queued, Prepared, Computed, Completed, Cancelled, Failed };
 namespace storage_detail { struct Control;struct Job; }

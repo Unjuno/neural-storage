@@ -265,7 +265,8 @@ void demo(){
              <<"STORAGE_SIMULATION_PASS: single-thread CPU/POSIX reference; GPU execution and live OS integration unverified\n";
 }
 void usage(){
-    std::cerr<<"nse_store --demo\n"
+    std::cerr<<"nse_store [--delta] COMMAND ...  (opt-in journal v2 deltas)\n"
+             <<"nse_store --demo\n"
              <<"nse_store init JOURNAL\n"
              <<"nse_store put JOURNAL ASID ROWS COLS INPUT\n"
              <<"nse_store import JOURNAL ASID ROWS COLS ARCHIVE\n"
@@ -283,6 +284,8 @@ int main(int argc,char** argv){
     try{
         if(argc==2&&std::string_view(argv[1])=="--demo"){demo();return 0;}
         if(argc==2&&std::string_view(argv[1])=="--help"){usage();return 0;}
+        const bool delta=argc>1&&std::string_view(argv[1])=="--delta";
+        if(delta){--argc;++argv;}
         if(argc<3){usage();return 2;}
         const std::string_view command=argv[1];const fs::path path=argv[2];
         if(command=="init"){
@@ -295,7 +298,7 @@ int main(int argc,char** argv){
             (command=="revoke"&&argc==6)||((command=="erase"||command=="optimize")&&argc==5);
         if(!valid){usage();return 2;}
         const uint32_t asid=u32(argv[3]);require_journal(path);
-        nse::StorageOptions options;nse::StorageService store(options,path);
+        nse::StorageOptions options;options.journal_delta=delta;nse::StorageService store(options,path);
         if(command=="put"||command=="import"){
             const uint32_t rows=u32(argv[4],true),cols=u32(argv[5],true);
             const uint64_t length=uint64_t(rows)*cols;

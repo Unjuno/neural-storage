@@ -32,11 +32,17 @@ public:
     // A complete record may survive even if the append did not return success.
     void append(const std::vector<uint8_t>& payload);
 
+    // Opt-in format extension: write a checked replacement-run delta only
+    // when its entire wire payload is strictly smaller than a full snapshot.
+    // The first record is always full. Older readers cannot read delta records.
+    void append_delta(const std::vector<uint8_t>& payload);
+
 private:
     int fd_=-1;
     uint64_t max_record_bytes_=0,sequence_=0,valid_end_=0;
     bool repaired_tail_=false,poisoned_=false;
     std::vector<uint8_t> latest_;
+    void append_impl(const std::vector<uint8_t>& payload,bool adaptive);
     void scan();
     void require_healthy() const;
 };
