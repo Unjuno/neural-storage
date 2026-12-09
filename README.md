@@ -1,6 +1,25 @@
-# Neural Storage Engine (NSE) v0.1.0
+# Neural Storage Engine (NSE) v0.2.0
 
 Research engine for neural storage intended for [GPU-Native OS](https://github.com/Unjuno/gpu-native-os): compressed representations, exact computation on those representations, and explicit page ownership. The current deliverable is a standalone CPU functional reference and simulation, with an [OS integration contract](docs/gpu-native-os-contract.md) grounded in that OS's source. The optional CUDA backend is experimental and **not yet compiled or run on a GPU**. Live OS integration, device-native persistence and production filesystem behavior remain future work.
+
+## Complete storage workflow in simulation
+
+The v0.2 simulator connects the algorithms into a usable object service: create/import, compressed allocation, range reads, copy-on-write updates, bounded model refitting, access grants/revocation, version pinning, exact computation, automatic route selection, deletion/reuse, persistent commits and recovery. It has a bounded four-priority CPU phase scheduler and an executable CLI.
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --parallel 2
+ctest --test-dir build --output-on-failure
+./build/nse_store --demo
+```
+
+The service backend is Linux/POSIX and is enabled by default on Linux. Set `-DNSE_ENABLE_STORAGE_SIM=OFF` to build the original portable codec/compute reference without the persistent service. The demo uses real encoded bytes and a real temporary journal, checks complete outputs, changes content while an old version is pinned, revokes queued work, and reopens the journal.
+
+**Completion boundary:** this is an end-to-end functional storage simulator for nonempty contiguous INT8 matrix objects. It is not an installed GPU OS filesystem or a device-executed storage service. The three compute routes (direct program, exact row dictionary, dense) are selected by a documented deterministic work proxy subject to a logical-array budget; the selector does not predict calibrated GPU time. CPU job phases are synchronous and cancellation is checked between phases, not inside a preemptible GPU page kernel.
+
+The compressed arena has a fixed byte capacity; copy-on-write may require both versions to fit while old work is pinned. The journal acknowledges a commit after file `fsync`, recovers the last complete verified record, and repairs only a canonical incomplete final record. Complete corruption fails closed. It logs full snapshots, so write amplification and append-only growth remain explicit costs. The simulated crash model and actual hardware durability are separate validation boundaries.
+
+See [service and lifetime contract](docs/storage-service.md), [CLI commands](docs/storage-cli.md), [route-selection policy](docs/dispatch.md), [arena/image primitives](docs/storage-primitives.md), and [journal/recovery format](docs/journal.md).
 
 ## Build and run
 
@@ -53,6 +72,14 @@ ctest --test-dir build-cuda --output-on-failure
 `nse_cuda` exposes device-resident page encode/decode in `include/nse/cuda_backend.h`. Caller owns allocation, stream, synchronization and error handling. The CUDA test compares encoded bytes and metadata against CPU output, checks GPU decode of CPU-produced pages, and verifies CRC rejection. A skipped test is not a GPU pass. The initial kernel assigns one thread per page; this is a correctness baseline, not an optimized warp-cooperative implementation. Fixed-size device output slots do not themselves reduce allocated VRAM; compaction is future work. Host-side CLI archive assembly, training, and filesystem I/O are not GPU-native yet.
 
 ## Validation
+
+The v0.2 Linux CPU suite contains 21 test/demo commands, including the complete
+persistent-service demo. All passed in the local Release-equivalent build; new
+component suites also passed ASan/UBSan. The existing CI runs the complete suite
+with CMake in both Release and sanitizer-enabled Debug. The service checks 256
+seeded lifecycle traces, old-version pinning, revoked-result suppression, failed
+mutation atomicity, journal recovery and strict CLI behavior. See the
+[dated validation record](docs/validation.md) for exact conditions and limitations.
 
 Original CPU reference: Release and ASan/UBSan Debug builds passed. 155 page round trips, both raw and neural modes; full/partial restore, deterministic output, empty/tiny/boundary sizes, range checks, corruption rejection and output-overwrite guard. The tests are finite checks, not a proof of all inputs or production reliability. GPU build/runtime/parity: unverified (toolkit and device unavailable in the authoring environment).
 

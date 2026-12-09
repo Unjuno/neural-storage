@@ -1,5 +1,53 @@
 # Validation record and next acceptance gates
 
+## v0.2 complete storage workflow, 2026-12-09
+
+The completed scope is a single-thread CPU/POSIX functional storage simulator for
+nonempty contiguous signed-INT8 matrix objects. It connects compressed allocation,
+range reads, copy-on-write updates, bounded model refitting, permissions, immutable
+version pinning, automatic exact compute dispatch, scheduling, durable commits,
+recovery and an executable CLI. The integration contract is documented; live
+GPU-native OS integration and physical GPU execution remain unverified.
+
+Local validation used Linux x86_64, Intel Xeon Platinum 8573C, nine visible logical
+CPUs, GCC 14.2.0 and C++17. All 21 CPU test/demo commands registered by the Linux
+CMake configuration passed after a direct `-O2 -Wall -Wextra -Wpedantic` build.
+CMake is unavailable in the authoring environment; the repository's existing CI
+uses CMake/CTest for both Release and ASan/UBSan Debug. The new dispatch, image/arena,
+journal and service unit suites also passed local `-O1 -g` ASan/UBSan builds with
+local leak detection disabled for the execution environment. Frequency was not
+controlled, no GPU was used, and these are correctness checks, not timing or
+throughput measurements.
+
+| Evidence | Executed check |
+|---|---|
+| Exact compute dispatch | Direct, full-byte row dictionary and dense routes; independent INT8/INT64 oracle; budget edges, ownership, changed vectors and invalid admission |
+| Portable object image | Independent 89-byte wire fixture; every truncation and single-byte flip; all codecs, zero payload, INT16 extrema and canonical fields |
+| Arena | 2,048 deterministic allocation/release steps against an independent occupancy and payload oracle; fragmentation, coalescing and stale/foreign extent rejection |
+| Storage service | 256 deterministic lifecycle traces with 2,048 top-level steps; exact bytes, object lists and arena accounting; no early-success stop |
+| Version and access boundaries | Old work pinned across updates; stale generation/content rejection; revocation after computation prevents publication; capacity failure preserves published state |
+| Journal | 237 valid-prefix cut/recover/append/reopen cases; 32 incomplete initial headers rejected; 268 complete-record single-byte corruptions rejected without rewriting |
+| Actual write error | Isolated POSIX file-size limit produces partial `pwrite` failure; instance is poisoned and recovery permits a subsequent append |
+| Recovery exhaustion | CRC-valid noncanonical exhausted slot rejects; canonical retired slot remains retired and another slot can be allocated without wrapping |
+| Integrated CLI demo | All eight create/update/compute/access/reopen/partial-record recovery stages passed |
+| CLI commands | Explicit init and all operational commands exercised across processes; binary output matched a separate Python oracle; invalid arguments, missing journals, stale handles and overwrite attempts rejected |
+
+The CLI demo uses 32-by-256 matrices, vector length 256, one CPU execution thread,
+a 1 MiB arena, a 64 KiB logical-object limit, 16 slots, eight access entries per
+object and fixed random seed 82019. Each individual command executes one operation;
+the demo also queues multiple jobs to check the four priority levels. The journal
+tests use private temporary files and injected truncations or write failures, not
+physical power removal. Test counts are exact coverage counts, not statistical
+reliability estimates. No Gaussian uncertainty, combined timing uncertainty or
+coverage factor is assigned to these Boolean outcomes.
+
+PASS requires every expected byte/result/state comparison and every required
+rejection to succeed. A reproducible mismatch is FAIL; unexecuted GPU concurrency,
+physical durability, performance and live OS behavior remain UNCERTAIN. See the
+[service contract](storage-service.md), [CLI procedure](storage-cli.md),
+[dispatch policy](dispatch.md), [primitive checks](storage-primitives.md) and
+[journal failure model](journal.md) for assumptions, limits and H/T/D/C/U criteria.
+
 ## V5 compact directory, 2026-12-08
 
 Authoring environment: Linux x86_64, Intel Xeon Platinum 8573C, nine visible logical CPUs, GCC 14.2.0. `/proc/cpuinfo` reported approximately 2.300 GHz; frequency was not controlled or sampled during the tests. CMake was unavailable locally, so the equivalent six CPU executables were compiled directly with C++17. Release used `-O2`; Debug used `-O0 -g -fsanitize=address,undefined -fno-omit-frame-pointer`. All six targets passed. Local LeakSanitizer startup failed with its ptrace-environment diagnostic; the successful local sanitizer executions used `ASAN_OPTIONS=detect_leaks=0:halt_on_error=1` and `UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1`. This local result does not certify leak detection. The existing GitHub Actions workflow retains normal sanitizer settings and runs all six CTest targets in Release and Debug.

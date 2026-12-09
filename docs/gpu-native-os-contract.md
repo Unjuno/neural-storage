@@ -1,5 +1,19 @@
 # Neural storage contract for GPU-Native OS
 
+## v0.2 implementation status
+
+The CPU service now implements the functional ownership protocol through
+`StorageService`, `ComputeJob`, `StorageScheduler`, a compressed byte arena,
+portable object images and a recoverable journal. Read/create/update/delete,
+rights epochs, pinned old content, cancellation before output publication,
+automatic compute selection and reopen recovery are executable. See the
+[implemented service contract](storage-service.md) and [CLI](storage-cli.md).
+
+The original design discussion below still defines the **future device/OS
+integration boundary**. The simulator advances synchronous prepare/compute/publish
+phases; it does not implement page-kernel preemption, device acquire/release,
+native GPU allocation or a live syscall inside the external OS repository.
+
 ## Status and scope
 
 NSE is being developed as compressed storage that a GPU-native OS can use for

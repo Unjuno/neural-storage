@@ -1,0 +1,392 @@
+#include "nse/storage.h"
+#include "nse/storage_arena.h"
+#include "nse/storage_image.h"
+#include "nse/journal.h"
+#include <atomic>
+#include <cstring>
+#include <map>
+#include <set>
+
+namespace nse { namespace storage_detail {
+struct Version {
+    std::shared_ptr<StorageArena> arena;
+    StorageArena::Extent extent{};
+    PackedMatrix metadata; // payload is kept only in the arena image
+    uint64_t payload_offset=0,payload_bytes=0,number=0;
+    uint32_t rows=0,cols=0;
+    ~Version(){if(extent.token)arena->release(extent);}
+    PackedView view() const {
+        const auto* base=arena->data(extent);
+        return {payload_bytes?base+payload_offset:nullptr,metadata.pages.data(),metadata.models.data(),
+                metadata.types.data(),payload_bytes,metadata.logical_bytes,metadata.pages.size(),
+                uint32_t(metadata.models.size())};
+    }
+    PackedMatrix packed() const {
+        PackedMatrix out=metadata;
+        const auto v=view();
+        if(payload_bytes)out.payload.assign(v.payload,v.payload+payload_bytes);
+        return out;
+    }
+};
+struct Access { uint64_t epoch=1;uint32_t rights=0; };
+struct Slot {
+    uint32_t generation=0,owner=0;
+    bool live=false,retired=false;
+    std::map<uint32_t,Access> access;
+    std::shared_ptr<const Version> current;
+};
+struct State { std::vector<Slot> slots;uint64_t next_content=1; };
+struct Control {
+    StorageOptions options;
+    std::shared_ptr<StorageArena> arena;
+    std::unique_ptr<SnapshotJournal> journal;
+    State state;
+    uint64_t session=0;
+    bool alive=true,poisoned=false;
+};
+struct Job {
+    std::weak_ptr<Control> control;
+    std::shared_ptr<const Version> version;
+    StorageCapability cap{};
+    uint32_t caller=0;
+    DispatchOptions options;
+    std::vector<uint8_t> input;
+    std::unique_ptr<PreparedDispatch> prepared;
+    std::vector<int64_t> staged,result;
+    JobStatus status=JobStatus::Queued;
+    ComputeRoute route=ComputeRoute::Dense;
+    bool has_route=false;
+    std::string error;
+    void release() noexcept {version.reset();prepared.reset();std::vector<uint8_t>().swap(input);std::vector<int64_t>().swap(staged);}
+};
+uint64_t fresh_session(){
+    static std::atomic<uint64_t> next{1};
+    uint64_t n=next.load(std::memory_order_relaxed);
+    for(;;){
+        if(n==UINT64_MAX)throw std::overflow_error("storage session space exhausted");
+        if(next.compare_exchange_weak(n,n+1,std::memory_order_relaxed))return n;
+    }
+}
+Control& healthy(const std::shared_ptr<Control>& c){
+    if(!c||!c->alive||c->poisoned)throw std::runtime_error("storage closed or requires journal recovery");
+    return *c;
+}
+uint64_t handle(size_t index,const Slot& slot){return (uint64_t(slot.generation)<<32)|uint32_t(index);}
+const Slot& resolve(const Control& c,uint64_t h){
+    const auto index=uint32_t(h),generation=uint32_t(h>>32);
+    if(!generation||index>=c.state.slots.size())throw std::invalid_argument("invalid object handle");
+    const auto& slot=c.state.slots[index];
+    if(!slot.live||slot.generation!=generation)throw std::invalid_argument("expired object handle");
+    return slot;
+}
+StorageCapability issue(const Control& c,uint64_t h,uint32_t asid){
+    const auto& s=resolve(c,h);const auto found=s.access.find(asid);
+    if(found==s.access.end()||!found->second.rights)throw std::invalid_argument("ASID has no object access");
+    return {c.session,h,s.current->number,found->second.epoch,asid,found->second.rights};
+}
+const Slot& authorize(Control& c,const StorageCapability& cap,uint32_t caller,uint32_t required,bool pinned=false){
+    if(cap.session!=c.session||cap.asid!=caller)throw std::invalid_argument("foreign session or caller ASID");
+    const auto& s=resolve(c,cap.handle);const auto found=s.access.find(caller);
+    if(found==s.access.end()||found->second.epoch!=cap.access_epoch||!cap.rights||
+       (cap.rights&~found->second.rights)||(cap.rights&required)!=required||
+       (!pinned&&cap.content_version!=s.current->number))
+        throw std::invalid_argument("stale content or revoked object rights");
+    return s;
+}
+
+struct Writer {
+    std::vector<uint8_t> bytes;
+    void put(uint64_t value,unsigned n){for(unsigned i=0;i<n;++i)bytes.push_back(uint8_t(value>>(8*i)));}
+    void add(const std::vector<uint8_t>& v){bytes.insert(bytes.end(),v.begin(),v.end());}
+};
+struct Reader {
+    const std::vector<uint8_t>& bytes;size_t at=0;
+    void need(uint64_t n) const {if(n>bytes.size()-at)throw std::invalid_argument("truncated storage snapshot");}
+    uint64_t get(unsigned n){need(n);uint64_t v=0;for(unsigned i=0;i<n;++i)v|=uint64_t(bytes[at++])<<(8*i);return v;}
+    std::vector<uint8_t> take(uint64_t n){need(n);std::vector<uint8_t> out(bytes.begin()+at,bytes.begin()+at+size_t(n));at+=size_t(n);return out;}
+};
+constexpr uint64_t state_magic=UINT64_C(0x32304d495345534e); // NSESIM02, little endian
+std::vector<uint8_t> serialize(const State& state){
+    Writer w;w.put(state_magic,8);w.put(1,4);w.put(state.slots.size(),4);w.put(state.next_content,8);
+    for(const auto& s:state.slots){
+        w.put(s.generation,4);w.put(s.live,4);w.put(s.retired,4);w.put(s.live?s.owner:0,4);
+        w.put(s.live?s.current->number:0,8);w.put(s.access.size(),4);w.put(0,4);
+        const auto image=s.live?s.current->arena->read(s.current->extent):std::vector<uint8_t>{};
+        w.put(image.size(),8);
+        for(const auto& a:s.access){w.put(a.first,4);w.put(a.second.rights,4);w.put(a.second.epoch,8);}
+        w.add(image);
+    }
+    w.put(storage_image_detail::crc(w.bytes.data(),w.bytes.size()),4);return w.bytes;
+}
+std::shared_ptr<const Version> make_version(Control& c,const std::vector<uint8_t>& bytes,uint64_t number){
+    auto image=decode_packed_image(bytes,c.options.max_logical_bytes);
+    auto v=std::make_shared<Version>();v->arena=c.arena;v->number=number;
+    v->rows=image.rows;v->cols=image.cols;v->payload_offset=image.payload_offset;
+    v->payload_bytes=image.packed.payload.size();
+    std::vector<uint8_t>().swap(image.packed.payload);v->metadata=std::move(image.packed);
+    v->extent=c.arena->allocate(bytes);return v;
+}
+State deserialize(Control& c,const std::vector<uint8_t>& bytes){
+    if(bytes.size()<28||storage_image_detail::get(bytes.data()+bytes.size()-4,4)!=
+       storage_image_detail::crc(bytes.data(),bytes.size()-4))throw std::invalid_argument("storage snapshot CRC rejected");
+    Reader r{bytes};
+    if(r.get(8)!=state_magic||r.get(4)!=1)throw std::invalid_argument("unsupported storage snapshot");
+    const auto count=r.get(4);State out;out.next_content=r.get(8);
+    if(!out.next_content||count>c.options.max_objects)throw std::invalid_argument("storage snapshot limits rejected");
+    r.need(count*40+4);out.slots.resize(c.options.max_objects);std::set<uint64_t> versions;
+    for(size_t i=0;i<count;++i){
+        auto& s=out.slots[i];s.generation=uint32_t(r.get(4));
+        const auto live=r.get(4),retired=r.get(4);s.live=live;s.retired=retired;s.owner=uint32_t(r.get(4));
+        const auto version=r.get(8),grants=r.get(4),reserved=r.get(4),length=r.get(8);
+        if(live>1||retired>1||reserved||grants>c.options.max_grants||length>c.options.arena_bytes||
+           (s.retired&&s.generation!=UINT32_MAX)||(!s.live&&(version||grants||length||s.owner))||
+           (!s.live&&(s.retired!=(s.generation==UINT32_MAX)))||
+           (s.live&&(!s.generation||s.retired||!version||version>=out.next_content||!length)))
+            throw std::invalid_argument("invalid storage slot");
+        uint32_t previous=0;
+        for(uint64_t j=0;j<grants;++j){
+            const auto asid=uint32_t(r.get(4)),rights=uint32_t(r.get(4));const auto epoch=r.get(8);
+            if(!epoch||(rights&~uint32_t(AllRights))||(j&&asid<=previous)||
+               (asid!=s.owner&&(rights&Manage)))throw std::invalid_argument("invalid storage access record");
+            previous=asid;s.access.emplace(asid,Access{epoch,rights});
+        }
+        if(s.live){
+            const auto owner=s.access.find(s.owner);
+            if(owner==s.access.end()||owner->second.rights!=AllRights||!versions.insert(version).second)
+                throw std::invalid_argument("invalid owner or content version");
+            s.current=make_version(c,r.take(length),version);
+        }
+    }
+    if(r.at!=bytes.size()-4)throw std::invalid_argument("storage snapshot trailing bytes");
+    return out;
+}
+void commit(Control& c,State&& next){
+    if(c.journal){
+        const auto bytes=serialize(next);
+        try{c.journal->append(bytes);}catch(...){if(c.journal->poisoned())c.poisoned=true;throw;}
+    }
+    c.state=std::move(next); // no allocation or fallible operation after fsync
+}
+uint64_t version_number(State& state){
+    if(state.next_content==UINT64_MAX)throw std::overflow_error("content version space exhausted");
+    return state.next_content++;
+}
+std::vector<uint8_t> read_version(const Version& version,uint64_t offset,uint64_t length){
+    const auto v=version.view();
+    if(offset>v.logical_bytes||length>v.logical_bytes-offset||length>SIZE_MAX)
+        throw std::invalid_argument("object read range rejected");
+    std::vector<uint8_t> out(size_t(length),0);uint8_t tile[kPageSize];uint64_t copied=0;
+    while(copied<length){
+        const uint64_t address=offset+copied;TileAccess a{};
+        if(!access_tile(v,address/kPageSize,a)||!decode_tile_fast_cpu(a,tile))throw std::runtime_error("stored page failed CRC");
+        const uint64_t begin=address-a.address,n=std::min<uint64_t>(a.length-begin,length-copied);
+        std::copy_n(tile+begin,size_t(n),out.data()+copied);copied+=n;
+    }
+    return out;
+}
+PackedMatrix encode_bytes(const std::vector<uint8_t>& bytes,uint32_t rows,uint32_t cols){
+    if(!rows||!cols||uint64_t(rows)*cols!=bytes.size())throw std::invalid_argument("object byte shape mismatch");
+    PackedMatrix raw;raw.logical_bytes=bytes.size();raw.payload=bytes;
+    for(uint64_t at=0;at<bytes.size();at+=kPageSize){
+        const auto n=uint32_t(std::min<uint64_t>(kPageSize,bytes.size()-at));
+        raw.pages.push_back({at,n,0,crc32(bytes.data()+at,n),0});
+    }
+    if(bytes.size()<=401)return raw;
+    CoordinateTrainer trainer;trainer.add(0,bytes.data(),uint32_t(std::min<uint64_t>(kPageSize,bytes.size())));
+    PackedMatrix neural;neural.logical_bytes=bytes.size();neural.models={trainer.fit()};neural.types={kCoordinateModel};
+    uint8_t coded[kPageSize];
+    for(uint64_t at=0;at<bytes.size();at+=kPageSize){
+        const auto n=uint32_t(std::min<uint64_t>(kPageSize,bytes.size()-at));
+        const auto meta=encode_coordinate(neural.models[0],at,bytes.data()+at,n,coded);
+        neural.pages.push_back({neural.payload.size(),meta.size,meta.mode==kNeural?1u:0u,meta.crc,0});
+        if(meta.size)neural.payload.insert(neural.payload.end(),coded,coded+meta.size);
+    }
+    return neural.payload.size()+401<raw.payload.size()?std::move(neural):std::move(raw);
+}
+StorageCapability replace(Control& c,const StorageCapability& cap,uint32_t caller,const PackedMatrix& packed){
+    const auto& current=authorize(c,cap,caller,Write);
+    State next=c.state;const auto id=version_number(next);
+    auto image=encode_packed_image(packed,current.current->rows,current.current->cols);
+    next.slots[uint32_t(cap.handle)].current=make_version(c,image,id);
+    commit(c,std::move(next));return issue(c,cap.handle,caller);
+}
+} // storage_detail
+
+using namespace storage_detail;
+StorageService::StorageService(StorageOptions options,const std::filesystem::path& path){
+    if(!options.arena_bytes||options.arena_bytes>1024ull*1024*1024||!options.max_logical_bytes||
+       options.max_logical_bytes>1024ull*1024*1024||!options.max_objects||options.max_objects>4096||
+       !options.max_grants||options.max_grants>256)throw std::invalid_argument("unsupported storage simulation limits");
+    auto c=std::make_shared<Control>();c->options=options;c->session=fresh_session();
+    c->arena=std::make_shared<StorageArena>(options.arena_bytes);c->state.slots.resize(options.max_objects);
+    if(!path.empty()){
+        const uint64_t metadata=64+uint64_t(options.max_objects)*(40+uint64_t(options.max_grants)*16);
+        c->journal=std::make_unique<SnapshotJournal>(path,checked_byte_add(options.arena_bytes,metadata));
+        if(c->journal->sequence())c->state=deserialize(*c,c->journal->recover());
+    }
+    control_=std::move(c);
+}
+StorageService::~StorageService(){if(control_)control_->alive=false;}
+StorageService::StorageService(StorageService&& other) noexcept:control_(std::move(other.control_)){}
+StorageService& StorageService::operator=(StorageService&& other) noexcept{
+    if(this!=&other){if(control_)control_->alive=false;control_=std::move(other.control_);}return *this;
+}
+StorageCapability StorageService::create(const PackedMatrix& packed,uint32_t rows,uint32_t cols,uint32_t owner){
+    auto& c=healthy(control_);
+    if(uint64_t(rows)*cols>c.options.max_logical_bytes)throw std::invalid_argument("object exceeds logical limit");
+    size_t index=0;for(;index<c.state.slots.size();++index)if(!c.state.slots[index].live&&!c.state.slots[index].retired)break;
+    if(index==c.state.slots.size())throw std::runtime_error("object table full");
+    State next=c.state;auto& s=next.slots[index];
+    if(s.generation==UINT32_MAX)throw std::overflow_error("object generation exhausted");
+    ++s.generation;s.live=true;s.owner=owner;s.access={{owner,{1,AllRights}}};
+    const auto version=version_number(next);
+    s.current=make_version(c,encode_packed_image(packed,rows,cols),version);
+    const auto h=handle(index,s);commit(c,std::move(next));return issue(c,h,owner);
+}
+StorageCapability StorageService::create_bytes(const std::vector<uint8_t>& bytes,uint32_t rows,uint32_t cols,uint32_t owner){
+    auto& c=healthy(control_);
+    if(bytes.size()>c.options.max_logical_bytes)throw std::invalid_argument("object exceeds logical limit");
+    return create(encode_bytes(bytes,rows,cols),rows,cols,owner);
+}
+StorageCapability StorageService::capability(uint64_t h,uint32_t caller) const{return issue(healthy(control_),h,caller);}
+std::vector<StorageCapability> StorageService::list(uint32_t caller) const{
+    const auto& c=healthy(control_);std::vector<StorageCapability> out;
+    for(size_t i=0;i<c.state.slots.size();++i){const auto& s=c.state.slots[i];const auto a=s.access.find(caller);
+        if(s.live&&a!=s.access.end()&&a->second.rights)out.push_back(issue(c,handle(i,s),caller));}
+    return out;
+}
+StorageInfo StorageService::info(const StorageCapability& cap,uint32_t caller) const{
+    auto& c=healthy(control_);const auto& s=authorize(c,cap,caller,0);const auto& v=*s.current;
+    return {cap.handle,v.number,v.metadata.logical_bytes,v.extent.length,v.extent.offset,v.rows,v.cols,s.owner,0};
+}
+std::vector<uint8_t> StorageService::read(const StorageCapability& cap,uint32_t caller,uint64_t offset,uint64_t length) const{
+    auto& c=healthy(control_);return read_version(*authorize(c,cap,caller,Read).current,offset,length);
+}
+StorageCapability StorageService::write(const StorageCapability& cap,uint32_t caller,uint64_t offset,const std::vector<uint8_t>& bytes){
+    auto& c=healthy(control_);const auto& version=*authorize(c,cap,caller,Write).current;
+    const auto view=version.view();
+    if(offset>view.logical_bytes||bytes.size()>view.logical_bytes-offset)throw std::invalid_argument("object write range rejected");
+    if(bytes.empty())return issue(c,cap.handle,caller);
+    PackedMatrix updated=version.metadata;updated.pages.clear();
+    uint8_t plain[kPageSize],coded[kPageSize],best[kPageSize];const uint64_t stop=offset+bytes.size();
+    for(uint64_t page=0;page<view.page_count;++page){
+        TileAccess a{};if(!access_tile(view,page,a))throw std::logic_error("stored descriptor invalid");
+        if(a.address<stop&&offset<a.address+a.length){
+            if(!decode_tile_fast_cpu(a,plain))throw std::runtime_error("stored page failed CRC");
+            const auto lo=std::max(offset,a.address),hi=std::min(stop,a.address+a.length);
+            std::copy_n(bytes.data()+lo-offset,size_t(hi-lo),plain+lo-a.address);
+            PageMeta chosen{a.length,kRaw,crc32(plain,a.length)};uint32_t selector=0;
+            std::copy_n(plain,a.length,best);
+            for(uint32_t model=0;model<view.model_count;++model){
+                const auto candidate=view.types[model]==kCoordinateModel?
+                    encode_coordinate(view.models[model],a.address,plain,a.length,coded):
+                    encode_page(view.models[model],plain,a.length,coded);
+                if(candidate.size<chosen.size){chosen=candidate;selector=model+1;std::copy_n(coded,chosen.size,best);}
+            }
+            updated.pages.push_back({updated.payload.size(),chosen.size,selector,chosen.crc,0});
+            if(chosen.size)updated.payload.insert(updated.payload.end(),best,best+chosen.size);
+        }else{
+            const auto& old=version.metadata.pages[size_t(page)];
+            updated.pages.push_back({updated.payload.size(),old.size,old.selector,old.crc,0});
+            if(old.size)updated.payload.insert(updated.payload.end(),a.payload,a.payload+old.size);
+        }
+    }
+    return replace(c,cap,caller,updated);
+}
+StorageCapability StorageService::optimize(const StorageCapability& cap,uint32_t caller){
+    auto& c=healthy(control_);const auto& v=*authorize(c,cap,caller,Write).current;
+    const auto bytes=read_version(v,0,v.metadata.logical_bytes);const auto packed=encode_bytes(bytes,v.rows,v.cols);
+    const auto old=plan_matvec(v.rows,v.cols,v.payload_bytes,uint32_t(v.metadata.models.size()));
+    if(plan_upload(packed,v.rows,v.cols).packed_bytes>=old.packed_bytes)return issue(c,cap.handle,caller);
+    return replace(c,cap,caller,packed);
+}
+StorageCapability StorageService::grant(const StorageCapability& cap,uint32_t caller,uint32_t target,uint32_t rights){
+    auto& c=healthy(control_);const auto& old=authorize(c,cap,caller,Manage);
+    if(!rights||(rights&~uint32_t(Read|Write|Compute))||target==old.owner)throw std::invalid_argument("invalid grant rights or owner target");
+    State next=c.state;auto& s=next.slots[uint32_t(cap.handle)];auto found=s.access.find(target);
+    if(found==s.access.end()){
+        if(s.access.size()>=c.options.max_grants)throw std::runtime_error("object access table full");
+        found=s.access.emplace(target,Access{}).first;
+    }else{
+        if(found->second.epoch==UINT64_MAX)throw std::overflow_error("access epoch exhausted");
+        ++found->second.epoch;
+    }
+    found->second.rights=rights;commit(c,std::move(next));return issue(c,cap.handle,target);
+}
+void StorageService::revoke(const StorageCapability& cap,uint32_t caller,uint32_t target){
+    auto& c=healthy(control_);const auto& old=authorize(c,cap,caller,Manage);
+    if(target==old.owner)throw std::invalid_argument("owner access cannot be revoked");
+    const auto found=old.access.find(target);if(found==old.access.end())return;
+    if(found->second.epoch==UINT64_MAX)throw std::overflow_error("access epoch exhausted");
+    State next=c.state;auto& access=next.slots[uint32_t(cap.handle)].access.at(target);++access.epoch;access.rights=0;
+    commit(c,std::move(next));
+}
+void StorageService::erase(const StorageCapability& cap,uint32_t caller){
+    auto& c=healthy(control_);(void)authorize(c,cap,caller,Manage);
+    State next=c.state;auto& slot=next.slots[uint32_t(cap.handle)];
+    slot.live=false;slot.owner=0;slot.current.reset();slot.access.clear();slot.retired=slot.generation==UINT32_MAX;
+    commit(c,std::move(next));
+}
+std::shared_ptr<ComputeJob> StorageService::submit(const StorageCapability& cap,uint32_t caller,const std::vector<uint8_t>& x,DispatchOptions options){
+    auto& c=healthy(control_);const auto& v=authorize(c,cap,caller,Compute).current;
+    if(x.size()!=v->cols)throw std::invalid_argument("compute input shape mismatch");
+    auto job=std::make_shared<Job>();job->control=control_;job->version=v;job->cap=cap;job->caller=caller;job->input=x;job->options=options;
+    return std::shared_ptr<ComputeJob>(new ComputeJob(std::move(job)));
+}
+uint64_t StorageService::arena_used_bytes() const{return healthy(control_).arena->used_bytes();}
+uint64_t StorageService::current_object_bytes() const{
+    uint64_t bytes=0;for(const auto& slot:healthy(control_).state.slots)if(slot.live)bytes+=slot.current->extent.length;return bytes;
+}
+uint64_t StorageService::journal_sequence() const{const auto& c=healthy(control_);return c.journal?c.journal->sequence():0;}
+bool StorageService::repaired_tail() const{const auto& c=healthy(control_);return c.journal&&c.journal->repaired_tail();}
+
+ComputeJob::ComputeJob(std::shared_ptr<Job> job):job_(std::move(job)){}
+JobStatus ComputeJob::status() const noexcept{return job_->status;}
+bool ComputeJob::terminal() const noexcept{return status()==JobStatus::Completed||status()==JobStatus::Cancelled||status()==JobStatus::Failed;}
+void ComputeJob::cancel() noexcept{if(!terminal()){job_->status=JobStatus::Cancelled;job_->release();}}
+const std::string& ComputeJob::error() const noexcept{return job_->error;}
+uint64_t ComputeJob::content_version() const noexcept{return job_->cap.content_version;}
+ComputeRoute ComputeJob::route() const{if(!job_->has_route)throw std::logic_error("job not prepared");return job_->route;}
+const std::vector<int64_t>& ComputeJob::result() const{
+    if(status()!=JobStatus::Completed)throw std::logic_error("job output is not published");
+    return job_->result;
+}
+void ComputeJob::step(){
+    if(terminal())return;
+    auto c=job_->control.lock();
+    try{
+        auto& control=healthy(c);(void)authorize(control,job_->cap,job_->caller,Compute,true);
+    }catch(const std::exception& e){job_->error=e.what();cancel();return;}
+    try{
+        if(status()==JobStatus::Queued){
+            auto packed=job_->version->packed();
+            job_->prepared=std::make_unique<PreparedDispatch>(PreparedDispatch::prepare(packed,job_->version->rows,job_->version->cols,job_->options));
+            job_->route=job_->prepared->route();job_->has_route=true;job_->status=JobStatus::Prepared;
+        }else if(status()==JobStatus::Prepared){
+            job_->staged=job_->prepared->matvec(job_->input);job_->status=JobStatus::Computed;
+        }else{
+            job_->result=std::move(job_->staged);job_->status=JobStatus::Completed;job_->release();
+        }
+    }catch(const std::exception& e){job_->error=e.what();job_->status=JobStatus::Failed;job_->release();}
+}
+size_t StorageScheduler::pending() const{
+    size_t n=0;for(const auto& q:queues_)for(const auto& job:q)n+=!job->terminal();return n;
+}
+void StorageScheduler::submit(std::shared_ptr<ComputeJob> job,uint32_t priority){
+    if(!job||job->terminal()||priority>=queues_.size())throw std::invalid_argument("invalid scheduled job");
+    for(auto& q:queues_)for(auto it=q.begin();it!=q.end();){
+        if((*it)->terminal())it=q.erase(it);
+        else{if(it->get()==job.get())throw std::invalid_argument("job already scheduled");++it;}
+    }
+    if(pending()>=capacity_)throw std::runtime_error("scheduler queue full");
+    queues_[priority].push_back(std::move(job));
+}
+bool StorageScheduler::tick(){
+    for(auto& q:queues_){
+        while(!q.empty()&&q.front()->terminal())q.pop_front();
+        if(q.empty())continue;
+        auto job=q.front();q.pop_front();job->step();if(!job->terminal())q.push_back(std::move(job));return true;
+    }
+    return false;
+}
+}
