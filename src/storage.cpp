@@ -43,6 +43,10 @@ struct Control {
     State state;
     uint64_t session=0;
     bool alive=true,poisoned=false;
+    std::weak_ptr<const Version> cached_version;
+    std::shared_ptr<const PreparedDispatch> cached_plan;
+    uint64_t cached_budget=0;
+    void clear_cache() noexcept {cached_version.reset();cached_plan.reset();cached_budget=0;}
 };
 struct Job {
     std::weak_ptr<Control> control;
@@ -51,11 +55,11 @@ struct Job {
     uint32_t caller=0;
     DispatchOptions options;
     std::vector<uint8_t> input;
-    std::unique_ptr<PreparedDispatch> prepared;
+    std::shared_ptr<const PreparedDispatch> prepared;
     std::vector<int64_t> staged,result;
     JobStatus status=JobStatus::Queued;
     ComputeRoute route=ComputeRoute::Dense;
-    bool has_route=false;
+    bool has_route=false,reused=false;
     std::string error;
     void release() noexcept {version.reset();prepared.reset();std::vector<uint8_t>().swap(input);std::vector<int64_t>().swap(staged);}
 };
@@ -107,8 +111,14 @@ struct Reader {
 };
 constexpr uint64_t state_magic=UINT64_C(0x32304d495345534e); // NSESIM02, little endian
 std::vector<uint8_t> serialize(const State& state){
-    Writer w;w.put(state_magic,8);w.put(1,4);w.put(state.slots.size(),4);w.put(state.next_content,8);
-    for(const auto& s:state.slots){
+    // Omit ONLY the trailing never-allocated slots. A dead slot with a
+    // nonzero generation, including a permanently retired slot, must survive
+    // recovery. The existing reader already expands a shorter slot prefix.
+    size_t count=state.slots.size();
+    while(count&&!state.slots[count-1].generation)--count;
+    Writer w;w.put(state_magic,8);w.put(1,4);w.put(count,4);w.put(state.next_content,8);
+    for(size_t index=0;index<count;++index){
+        const auto& s=state.slots[index];
         w.put(s.generation,4);w.put(s.live,4);w.put(s.retired,4);w.put(s.live?s.owner:0,4);
         w.put(s.live?s.current->number:0,8);w.put(s.access.size(),4);w.put(0,4);
         const auto image=s.live?s.current->arena->read(s.current->extent):std::vector<uint8_t>{};
@@ -166,6 +176,9 @@ void commit(Control& c,State&& next){
         try{c.journal->append(bytes);}catch(...){if(c.journal->poisoned())c.poisoned=true;throw;}
     }
     c.state=std::move(next); // no allocation or fallible operation after fsync
+    // Conservative invalidation on every successful mutation. In-flight
+    // jobs own their admitted plan and version independently.
+    c.clear_cache();
 }
 uint64_t version_number(State& state){
     if(state.next_content==UINT64_MAX)throw std::overflow_error("content version space exhausted");
@@ -337,6 +350,10 @@ uint64_t StorageService::arena_used_bytes() const{return healthy(control_).arena
 uint64_t StorageService::current_object_bytes() const{
     uint64_t bytes=0;for(const auto& slot:healthy(control_).state.slots)if(slot.live)bytes+=slot.current->extent.length;return bytes;
 }
+uint64_t StorageService::prepared_cache_charge() const{
+    const auto& c=healthy(control_);
+    return c.cached_plan?c.cached_plan->working_bytes():0;
+}
 uint64_t StorageService::journal_sequence() const{const auto& c=healthy(control_);return c.journal?c.journal->sequence():0;}
 bool StorageService::repaired_tail() const{const auto& c=healthy(control_);return c.journal&&c.journal->repaired_tail();}
 
@@ -346,6 +363,7 @@ bool ComputeJob::terminal() const noexcept{return status()==JobStatus::Completed
 void ComputeJob::cancel() noexcept{if(!terminal()){job_->status=JobStatus::Cancelled;job_->release();}}
 const std::string& ComputeJob::error() const noexcept{return job_->error;}
 uint64_t ComputeJob::content_version() const noexcept{return job_->cap.content_version;}
+bool ComputeJob::reused_preparation() const noexcept{return job_->reused;}
 ComputeRoute ComputeJob::route() const{if(!job_->has_route)throw std::logic_error("job not prepared");return job_->route;}
 const std::vector<int64_t>& ComputeJob::result() const{
     if(status()!=JobStatus::Completed)throw std::logic_error("job output is not published");
@@ -359,8 +377,26 @@ void ComputeJob::step(){
     }catch(const std::exception& e){job_->error=e.what();cancel();return;}
     try{
         if(status()==JobStatus::Queued){
-            auto packed=job_->version->packed();
-            job_->prepared=std::make_unique<PreparedDispatch>(PreparedDispatch::prepare(packed,job_->version->rows,job_->version->cols,job_->options));
+            // Authorization is checked above even on a cache hit. Reuse
+            // only the same immutable version and exact selection budget.
+            // A queued old-version job is allowed to finish, but may not
+            // install a new cache entry for a no-longer-current version.
+            auto& control=healthy(c);
+            if(control.cached_plan&&control.cached_version.lock()==job_->version&&
+               control.cached_budget==job_->options.max_working_bytes){
+                job_->prepared=control.cached_plan;job_->reused=true;
+            }else{
+                auto packed=job_->version->packed();
+                job_->prepared=std::make_shared<const PreparedDispatch>(PreparedDispatch::prepare(
+                    packed,job_->version->rows,job_->version->cols,job_->options));
+                if(control.options.max_prepared_cache_bytes&&
+                   job_->prepared->working_bytes()<=control.options.max_prepared_cache_bytes&&
+                   resolve(control,job_->cap.handle).current==job_->version){
+                    control.cached_version=job_->version;
+                    control.cached_budget=job_->options.max_working_bytes;
+                    control.cached_plan=job_->prepared;
+                }
+            }
             job_->route=job_->prepared->route();job_->has_route=true;job_->status=JobStatus::Prepared;
         }else if(status()==JobStatus::Prepared){
             job_->staged=job_->prepared->matvec(job_->input);job_->status=JobStatus::Computed;

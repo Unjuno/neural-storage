@@ -348,6 +348,81 @@ void persisted_generation_retirement(){
     std::cout<<"storage recovery: exhausted generation canonicality and permanent slot retirement PASS\n";
 }
 
+void compact_snapshot_and_cache(){
+    TemporaryDirectory temp;const auto path=temp.path/"compact.journal";
+    auto configuration=options(1u<<20,1u<<20,1024,8);
+    configuration.max_prepared_cache_bytes=1u<<20;
+    StorageCapability a{},b{};
+    std::vector<uint8_t> plain(8192),x(256,7);
+    for(size_t i=0;i<plain.size();++i)plain[i]=uint8_t(i);
+    uint64_t stored=0;
+    {
+        StorageService store(configuration,path);
+        a=store.create_bytes(plain,32,256,1);stored=store.info(a,1).stored_bytes;
+        auto first=store.submit(a,1,x);complete(first,oracle(plain,32,256,x));
+        check(!first->reused_preparation()&&store.prepared_cache_charge()>0&&
+              store.prepared_cache_charge()<=configuration.max_prepared_cache_bytes,"cache first admission");
+        x[0]^=255;auto second=store.submit(a,1,x);complete(second,oracle(plain,32,256,x));
+        check(second->reused_preparation(),"same-version plan not reused");
+        // A different execution budget cannot inherit another plan.
+        auto limited=store.submit(a,1,x,{0});limited->step();
+        check(limited->status()==JobStatus::Failed&&!limited->reused_preparation(),"budget bypass by cache");
+        auto third=store.submit(a,1,x);complete(third,oracle(plain,32,256,x));
+        check(third->reused_preparation(),"failed preparation destroyed valid cache");
+    }
+    {
+        nse::SnapshotJournal j(path);const auto snapshot=j.recover();
+        check(snapshot.size()==28+40+16+stored,"unused trailing slots serialized");
+        check(nse::storage_image_detail::get(snapshot.data()+12,4)==1,"compact slot count");
+        std::cout<<"COMPACT_SNAPSHOT old_B="<<28+40*1024+16+stored
+                 <<" new_B="<<snapshot.size()<<" saved_B="<<40*1023<<'\n';
+    }
+    // Older reader already accepts short prefixes; reopen with either more or
+    // fewer configured slots, but never drop a previously allocated slot.
+    auto smaller=configuration;smaller.max_objects=2;
+    {
+        StorageService store(smaller,path);a=store.capability(a.handle,1);
+        check(!store.prepared_cache_charge(),"cache persisted across sessions");
+        auto old=store.submit(a,1,x);old->step();check(old->status()==JobStatus::Prepared,"old job not prepared");
+        const auto expected=oracle(plain,32,256,x);
+        a=store.write(a,1,4095,{128,127});
+        plain[4095]=128;plain[4096]=127;
+        check(!store.prepared_cache_charge(),"mutation retained old cache");
+        old->step();old->step();
+        check(old->status()==JobStatus::Completed&&old->result()==expected,"old prepared job lost version");
+        auto current=store.submit(a,1,x);complete(current,oracle(plain,32,256,x));
+        check(!current->reused_preparation(),"old plan reused after update");
+        auto guest=store.grant(a,1,7,nse::Compute);
+        check(!store.prepared_cache_charge(),"grant did not invalidate cache");
+        auto shared=store.submit(guest,7,x);complete(shared,oracle(plain,32,256,x));
+        auto revoked=store.submit(guest,7,x);revoked->step();
+        check(revoked->reused_preparation(),"authorized cache hit missing");
+        store.revoke(a,1,7);revoked->step();
+        check(revoked->status()==JobStatus::Cancelled&&!store.prepared_cache_charge(),"revoked cached job published");
+        b=store.create_bytes({9},1,1,1);store.erase(b,1);
+        check(uint32_t(b.handle)==1,"high slot fixture");
+    }
+    {
+        nse::SnapshotJournal j(path);const auto snapshot=j.recover();
+        check(nse::storage_image_detail::get(snapshot.data()+12,4)==2,"dead generation omitted");
+    }
+    auto too_small=configuration;too_small.max_objects=1;
+    rejects([&]{StorageService store(too_small,path);},"reopen discarded previously allocated slot");
+    {
+        StorageService store(configuration,path);
+        const auto next=store.create_bytes({9},1,1,1);
+        check(uint32_t(next.handle)==uint32_t(b.handle)&&(next.handle>>32)>(b.handle>>32),"dead slot generation lost on recovery");
+        rejects([&]{store.capability(b.handle,1);},"stale handle revived");
+    }
+    auto disabled=configuration;disabled.max_prepared_cache_bytes=0;
+    auto tiny=configuration;tiny.max_prepared_cache_bytes=1;
+    for(const auto& limits:{disabled,tiny}){
+        StorageService store(limits);auto cap=store.create_bytes(plain,32,256,1);
+        for(int i=0;i<2;++i){auto j=store.submit(cap,1,x);complete(j,oracle(plain,32,256,x));
+            check(!j->reused_preparation()&&!store.prepared_cache_charge(),"disabled/oversized cache retained a plan");}
+    }
+    std::cout<<"storage optimization: compact prefix, dead generation, fresh-vector cache, budget, revocation and update PASS\n";
+}
 void seeded_lifecycle_traces(){
     struct Object {StorageCapability cap;uint32_t owner,rows,cols;std::vector<uint8_t> bytes;};
     uint64_t checked_steps=0;
@@ -431,7 +506,7 @@ void seeded_lifecycle_traces(){
 int main(){
     try{
         storage_roundtrip_and_cow();capability_lifecycle();limits_and_scheduler();
-        persistence_and_torn_commit();persisted_generation_retirement();seeded_lifecycle_traces();
+        persistence_and_torn_commit();persisted_generation_retirement();compact_snapshot_and_cache();seeded_lifecycle_traces();
         std::cout<<"storage PASS\n";return 0;
     }catch(const std::exception& error){std::cerr<<"storage FAIL: "<<error.what()<<'\n';return 1;}
 }

@@ -27,6 +27,10 @@ struct StorageOptions {
     uint64_t arena_bytes=64ull*1024*1024;
     uint64_t max_logical_bytes=64ull*1024*1024;
     uint32_t max_objects=1024,max_grants=64;
+    // Optional single-entry immutable execution-plan cache. Charges the entire
+    // selected logical working-set estimate (including input/output/scratch).
+    // Zero disables retention. This is not a total process/VRAM memory cap.
+    uint64_t max_prepared_cache_bytes=0;
 };
 enum class JobStatus { Queued, Prepared, Computed, Completed, Cancelled, Failed };
 namespace storage_detail { struct Control;struct Job; }
@@ -49,6 +53,7 @@ public:
     const std::string& error() const noexcept;
     ComputeRoute route() const;
     uint64_t content_version() const noexcept;
+    bool reused_preparation() const noexcept;
 };
 
 // Single-thread functional storage service. Compressed object bytes reside in
@@ -84,6 +89,8 @@ public:
                                        const std::vector<uint8_t>& input,DispatchOptions options={});
     uint64_t arena_used_bytes() const;
     uint64_t current_object_bytes() const;
+    // Conservative logical charge of the retained entry, not allocation/RSS.
+    uint64_t prepared_cache_charge() const;
     uint64_t journal_sequence() const;
     bool repaired_tail() const;
 };

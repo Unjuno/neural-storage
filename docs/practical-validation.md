@@ -1,4 +1,36 @@
-# Practical workload validation
+# Practical validation and bounded optimizations
+
+This experiment evaluates the actual CPU storage service and separate-process CLI on two exact checked-in, nonsynthetic files (src/archive.cpp and docs/direct-compute.md), plus three fixed-seed 16 KiB synthetic matrices (ramp, random, mixed). Text bytes are admitted as a one-row INT8 object only to check byte preservation and integer semantics; the dot product of source-code bytes is not a representative ML computation. No user data, external downloads, or GPU execution.
+
+## Two implemented optimizations
+
+1. Snapshot slot-prefix elision: a never-allocated slot has generation zero. Only the trailing such slots are omitted. Preserve every allocated/deleted/retired generation, every interior slot, all grants and the exact next-content sequence. Old full snapshots remain readable, and the old reader already accepted shorter prefixes. The state format version is unchanged. With S configured slots and H slots through the highest previously allocated index (zero if none), the saved bytes per snapshot are exactly 40*(S-H). This follows from the existing 40-byte slot record, identical live images and grants, and unchanged header/CRC/journal framing. Reopening with a smaller limit is permitted only when it can hold all stored generations. The allocator's in-memory table is still full-size. Full snapshot writes and historical scan are not eliminated.
+
+2. Optional one-entry prepared-plan cache, default disabled. StorageOptions::max_prepared_cache_bytes is a logical charge cap, not process memory or VRAM. Retain a plan only if its selected working_bytes estimate (which includes input/output/scratch) is within the cap. Reuse only the exact same immutable Version object and selection budget. Every job rechecks authorization, builds fresh numerical input summaries, and validates permission before publication. Every successful mutation clears the cache; an old queued job may still execute but cannot reinstall a retired version. Cache does not pin arena storage; in-flight jobs own their plans and versions. Prepared candidates use the existing admission-CRC integrity contract (not post-admission physical fault detection). Active jobs, preparation peaks, memory allocator overhead, and other resident service arrays are outside the cache cap. A selected dense representation can be retained when explicitly enabled; cache size is therefore a tradeoff, not a universal compression win. CLI process boundaries do not share a cache.
+
+## Reproduce
+
+    cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+    cmake --build build --parallel 2
+    ctest --test-dir build --output-on-failure
+    ./build/nse_workload_bench .
+    python3 tools/cli_real_data.py ./build/nse_store .
+
+The C++ test uses a fresh journal for each of three trials, one thread, one input vector per matvec, 4 MiB arena, 2 MiB cache cap, 1,024 object slots, default 64 grants. One create, 32 seeded range reads (up to 257 B, mean time per read in each trial), one cold and one repeated matvec with different vectors, one 17-byte cross-page update, and reopen. Every result is independently compared with plaintext and signed-int8/int64 arithmetic. Reports median[min,max] in milliseconds across trials, including CPU work and synchronous journal I/O in create/write; reopen includes scanning/validation/arena setup; computation includes prepare/compute/publish, not input generation or oracle checking. No warmup (cold vs repeated deliberately distinguished), no cache flushing, no control of hardware clocks or filesystem/page cache. CPU model, observed clock if available, compiler and build are printed. The old-layout append is an exact counterfactual byte count, not an old latency measurement. No conversion of CPU timings into GPU times.
+
+The optional Python integration test exercises actual separate CLI processes on both files, including exact bytes after update/reopen, output exclusivity, failed out-of-range update preserving journal bytes, exact little-endian INT64 result and read-right lifecycle. It also checks a conventional independent 4 KiB DEFLATE level-3 comparator: zlib-compressed page or raw if no smaller, CRC and roundtrip checked, with the same 64-byte header and 24 bytes/page charged as an NSE image. It is a size-only comparator, not an implemented persistent service or a comparable timing baseline. SHA-256 identifies exact corpus inputs; no general compression superiority follows from two files.
+
+## Acceptance and next optimization targets
+
+H: exact bytes and integer outputs across actual API and process boundaries; compact snapshots preserve all version/generation semantics; enabled cache reuses plans only for identical live versions and selection budgets, with fresh inputs.
+T: all existing CI, compact prefix/reopen/deleted high slot tests, cache budget/changed-input/old pinned job/revocation tests, five workloads with three trials each, two independent CLI workflows and lossless DEFLATE comparisons.
+D: PASS only for exact outputs, expected rejection, byte accounting and cache invariants; speed/ratio claims limited to reported cases, no GPU claim.
+C: real source may fall back to raw because a one-feature coordinate model cannot capture text; conventional block entropy coding may be far smaller. Full-state snapshots and all-candidate preparation are remaining costs; dense cache may be wasteful; CPU timing influenced by fsync and shared CI. 
+U: timings are small-sample observations, not confidence intervals; no calibrated uncertainty or GPU inference. Deterministic byte counts are exact for the recorded data and representation.
+
+Prioritize incremental durable page/extent updates (instead of whole-image and whole-state append), cost-aware conventional entropy codec candidates for unstructured data, and admission-time route selection/caching with a truly global memory budget. Preserve the old version and integrity checks under all failures.
+
+## Additional independent process-boundary write-amplification experiment
 
 Run python3 tools/storage_workload.py build/nse_store src/storage.cpp --updates 8 on Linux. The source file is real repository code; ramp and seeded random bytes are synthetic controls. Every one-byte update runs in a fresh CLI process, then reopens and compares the entire object against an independent bytearray. The final exact signed INT8/INT64 matvec is checked independently, including output overwrite refusal. JSON lines report SHA256, image and journal sizes, median/min/max CPU CLI update wall time (includes process startup, recovery and sync), and optional whole-file zstd/LZ4 sizes. Missing tools are null. Whole-file compression is not an equivalent random-access persistent service. No GPU timing or total RSS is measured. CI runs four updates per case if Python is available. Default manual run uses eight.
 

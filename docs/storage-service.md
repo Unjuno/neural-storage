@@ -264,9 +264,12 @@ entries or image. Live slots require the owner entry with all rights, a distinct
 nonzero content version below the next-version counter, and a validated object
 image. A final four-byte CRC covers all preceding snapshot bytes.
 
-The serialized table currently includes the configured slot count, including
-unused slots. Reopening with fewer slots than recorded is rejected even if only
-a few objects are live. An increased limit can supply additional empty slots.
+The serialized table ends at the last previously allocated slot, omitting only
+the trailing never-allocated (generation zero) slots. Deleted and retired
+generations are preserved. The existing reader accepts both full and shorter
+slot tables and reconstructs the configured suffix as empty. Reopening with
+fewer slots than recorded is rejected even if only a few objects are live.
+An increased limit can supply additional empty slots.
 Reducing logical, grant or arena limits can also reject an existing snapshot; such
 rejection is not permission to discard it.
 
