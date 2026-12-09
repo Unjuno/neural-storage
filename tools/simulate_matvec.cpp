@@ -42,7 +42,7 @@ nse::SimInput uniform(uint32_t rows,uint32_t cols,nse::SimCodec kind){
 }
 int main(int argc,char** argv){
     try{
-        if(argc<2){std::cerr<<"nse_sim_matvec --demo | ARCHIVE ROWS COLS [--profile reference|improved] [--slots N] [--bandwidth B/ns] [--raw-rate B/ns] [--entropy-rate B/ns] [--coordinate-rate B/ns] [--patch-rate B/ns] [--crc-rate B/ns] [--mac-rate MAC/ns] [--tile-ns N] [--row-ns N] [--launch-ns N] [--budget B]\n";return 2;}
+        if(argc<2){std::cerr<<"nse_sim_matvec --demo | ARCHIVE ROWS COLS [--profile reference|cooperative|improved] [--slots N] [--bandwidth B/ns] [--raw-rate B/ns] [--entropy-rate B/ns] [--coordinate-rate B/ns] [--patch-rate B/ns] [--crc-rate B/ns] [--mac-rate MAC/ns] [--tile-ns N] [--row-ns N] [--launch-ns N] [--budget B]\n";return 2;}
         const bool demo=std::string_view(argv[1])=="--demo";
         if(!demo&&argc<4)throw std::invalid_argument("archive and shape required");
         nse::SimConfig c;uint64_t budget=UINT64_MAX;std::string profile="reference";
@@ -52,6 +52,7 @@ int main(int argc,char** argv){
             if(std::string_view(argv[i])=="--profile")profile=argv[i+1];
         }
         if(profile=="improved")c=nse::improved_sim_config();
+        else if(profile=="cooperative")c=nse::cooperative_sim_config();
         else if(profile!="reference")throw std::invalid_argument("unknown profile");
         for(int i=demo?2:4;i<argc;i+=2){
             const std::string key=argv[i],v=argv[i+1];

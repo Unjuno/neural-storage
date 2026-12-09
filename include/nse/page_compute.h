@@ -1,5 +1,6 @@
 #pragma once
 #include "compute_plan.h"
+#include "tile_fast.h"
 #include <algorithm>
 #ifdef __CUDACC__
 #define NSE_PAGE_HD __host__ __device__
@@ -43,7 +44,7 @@ inline bool matvec_page_shared_cpu(const PackedView& v,const uint8_t* x,uint32_t
     uint8_t tile[kPageSize];
     for(uint64_t p=0;p<v.page_count;++p){
         TileAccess a{};
-        if(!access_tile(v,p,a)||!decode_tile(a,tile))continue;
+        if(!access_tile(v,p,a)||!decode_tile_fast_cpu(a,tile))continue;
         const uint64_t end=a.address+a.length;
         for(uint64_t row=a.address/cols;row<=(end-1)/cols;++row){
             const uint64_t start=row*cols,lo=std::max(start,a.address),hi=std::min(start+cols,end);

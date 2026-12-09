@@ -107,3 +107,7 @@ The primary goal is GPU-native compressed memory and compute, with v1-v5 CPU arc
 ## Page-centric fused compute (experimental)
 
 `matvec_page_shared_cpu` functionally simulates the new page-owned two-phase CUDA path. A page is decoded once and four warps consume its row segments; a second kernel collects exact int64 partials. `plan_page_shared` includes scratch and page status. `nse_sim_matvec` now reports page-centric allocation, decode counts and hypothetical timing alongside the old paths. No new wire format or GPU validation. See [page-centric compute](docs/page-shared-compute.md).
+
+## Cooperative exact tile decoding (experimental)
+
+The CUDA shared tile loader separates structural decode from CRC checking, folds constant address features into sparse page-specific heads and combines 128 independent CRC chunks using an exact GF(2) tree. CPU page-centric compute uses the matching functional loader. `nse_sim_matvec --demo --profile cooperative` adds an explicitly hypothetical rate scenario; no device validation or speed claim. See [cooperative decode](docs/cooperative-decode.md).

@@ -23,6 +23,11 @@ struct SimConfig {
 inline SimConfig improved_sim_config(){
     SimConfig c;c.decode_B_ns={{32,2,32,8}};c.crc_B_ns=32;return c;
 }
+// Illustrative cooperative scenario, not calibrated against kernel timings.
+// Entropy remains serial; CRC and sparse coordinate reconstruction are varied.
+inline SimConfig cooperative_sim_config(){
+    SimConfig c;c.decode_B_ns={{32,0.04,16,4}};c.crc_B_ns=6.4;return c;
+}
 constexpr uint32_t kMaxSimTasks=1u<<20;
 inline void validate_sim_config(const SimConfig& c){
     auto rate=[](double v){return std::isfinite(v)&&v>=1e-9&&v<=1e12;};

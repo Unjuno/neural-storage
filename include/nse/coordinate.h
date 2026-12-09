@@ -97,16 +97,11 @@ NSE_COORD_HD inline PageMeta encode_coordinate(const Model& m,uint64_t address,c
     }
     return meta;
 }
-NSE_COORD_HD inline bool decode_coordinate(const Model& m,uint64_t address,const uint8_t* in,const PageMeta& meta,uint8_t* out,uint32_t n) {
-    if(!n||n>kPageSize||!out||address>UINT64_MAX-(n-1)||meta.size>n||(meta.size&&!in))return false;
-    if(meta.mode==kRaw){
-        if(meta.size!=n)return false;
-        for(uint32_t i=0;i<n;++i)out[i]=in[i];
-        return crc32(out,n)==meta.crc;
-    }
-    if(meta.mode!=kNeural||meta.size>=n)return false;
-    for(uint32_t i=0;i<n;++i)out[i]=coordinate_predict(m,address+i);
-    if(!meta.size)return crc32(out,n)==meta.crc;
+// Apply the checked residual to an already reconstructed coordinate page.
+// CRC is deliberately separate; the caller must verify it before consuming.
+NSE_COORD_HD inline bool apply_coordinate_residual(const uint8_t* in,const PageMeta& meta,uint8_t* out,uint32_t n){
+    if(!n||n>kPageSize||!out||meta.mode!=kNeural||meta.size>=n||(meta.size&&!in))return false;
+    if(!meta.size)return true;
     uint32_t pos=1,count=0;
     if(in[0]==kPatchList){
         if(meta.size<4||(meta.size-1)%3)return false;
@@ -127,7 +122,18 @@ NSE_COORD_HD inline bool decode_coordinate(const Model& m,uint64_t address,const
             out[i]^=in[pos++];++count;
         }
     }else return false;
-    return count&&pos==meta.size&&crc32(out,n)==meta.crc;
+    return count&&pos==meta.size;
+}
+NSE_COORD_HD inline bool decode_coordinate(const Model& m,uint64_t address,const uint8_t* in,const PageMeta& meta,uint8_t* out,uint32_t n){
+    if(!n||n>kPageSize||!out||address>UINT64_MAX-(n-1)||meta.size>n||(meta.size&&!in))return false;
+    if(meta.mode==kRaw){
+        if(meta.size!=n)return false;
+        for(uint32_t i=0;i<n;++i)out[i]=in[i];
+        return crc32(out,n)==meta.crc;
+    }
+    if(meta.mode!=kNeural||meta.size>=n)return false;
+    for(uint32_t i=0;i<n;++i)out[i]=coordinate_predict(m,address+i);
+    return apply_coordinate_residual(in,meta,out,n)&&crc32(out,n)==meta.crc;
 }
 }
 #undef NSE_COORD_HD

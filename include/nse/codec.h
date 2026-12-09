@@ -97,8 +97,9 @@ NSE_HD inline PageMeta encode_page(const Model& m, const uint8_t* in, uint32_t n
     if (meta.size==n) raw_copy(in,out,n,meta);
     return meta;
 }
-// False on invalid state, descriptor, or checksum. Output invalid on failure.
-NSE_HD inline bool decode_page(const Model& m, const uint8_t* in, const PageMeta& meta, uint8_t* out, uint32_t n) {
+// Structural decode only. Internal building block for cooperative CRC checking.
+// Never consume its output without verifying the original page CRC.
+NSE_HD inline bool decode_page_body(const Model& m, const uint8_t* in, const PageMeta& meta, uint8_t* out, uint32_t n) {
     if (n==0 || n>kPageSize || meta.size==0 || meta.size>n) return false;
     if (meta.mode==kRaw) {
         if (meta.size!=n) return false;
@@ -127,7 +128,11 @@ NSE_HD inline bool decode_page(const Model& m, const uint8_t* in, const PageMeta
         }
         if (x!=kRansL || pos!=meta.size) return false;
     } else return false;
-    return crc32(out,n)==meta.crc;
+    return true;
+}
+// Checked public decoder; unchanged wire format and checksum semantics.
+NSE_HD inline bool decode_page(const Model& m,const uint8_t* in,const PageMeta& meta,uint8_t* out,uint32_t n){
+    return decode_page_body(m,in,meta,out,n)&&crc32(out,n)==meta.crc;
 }
 } // namespace nse
 #undef NSE_HD
