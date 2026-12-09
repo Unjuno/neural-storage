@@ -30,9 +30,12 @@ public:
         std::weak_ptr<PagePool> pool;
         StorageArena::Extent extent{};
         Key key{};
+        bool registered=false;
         ~Block(){
             if(extent.token&&arena)arena->release(extent);
-            if(auto p=pool.lock())p->on_block_destroy(key);
+            if(registered){
+                if(auto p=pool.lock())p->on_block_destroy(key);
+            }
         }
         const uint8_t* data() const {
             return extent.token?arena->data(extent):nullptr;
@@ -104,6 +107,9 @@ public:
         block->key=key;
         block->extent=arena_->allocate(copy);
         index_[key].push_back(block);
+        // Mark registered only after both arena allocation and index insertion
+        // succeed so an allocation failure never decrements unique_blocks_.
+        block->registered=true;
         ++unique_blocks_;
         return block;
     }
