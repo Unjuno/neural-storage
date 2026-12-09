@@ -75,7 +75,7 @@ void simulation(){
     nse::SimInput s{65536,256,1,std::vector<nse::SimPage>(4096,{0,nse::SimCodec::CoordinateZero})};
     auto ref=nse::simulate_matvec(s,nse::SimConfig{}),next=nse::simulate_matvec(s,nse::cooperative_sim_config());
     check(ref.shared_plan.total_bytes==next.shared_plan.total_bytes&&ref.shared_decoded_bytes==next.shared_decoded_bytes,"same traffic/allocation scenario");
-    check(next.shared_overlap_ns<ref.shared_overlap_ns&&next.fused_overlap_ns<ref.fused_overlap_ns,"cooperative hypothesis");
+    check(next.shared_overlap_ns<ref.shared_overlap_ns&&next.fused.overlap_ns<ref.fused.overlap_ns,"cooperative hypothesis");
     std::cout<<"COOPERATIVE_SIM rows=65536 cols=256 dense_us="<<next.dense.overlap_ns/1000
              <<" old_page_us="<<ref.shared_overlap_ns/1000<<" new_page_us="<<next.shared_overlap_ns/1000
              <<" new_page_additive_us="<<next.shared_additive_ns/1000<<" new_row_us="<<next.fused.overlap_ns/1000<<'\n';
