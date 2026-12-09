@@ -1,0 +1,12 @@
+# CPU_FUNCTIONAL_SIMULATION_NOT_GPU_TIMING
+# Exact signed INT8, scale=1, zero_point=0, INT64 accumulation; one current input vector per case.
+# All pages undergo CRC verification at admission. Prepared execution trusts its private immutable snapshot; hot CRC bytes are counted separately.
+# Footprints are logical array sizes, not allocator capacity or total process/device memory. Work counts are not instruction counts or speed ratios.
+# Row dictionary baseline uses exact whole-row byte equality and one dense dot per unique row; map nodes/capacity/preparation peaks are excluded, as for direct arrays.
+case,rows,cols,logical_B,payload_B,verified_B,verified_pages,direct_pages,fallback_pages,programs,queries,corrections,packed_B,resident_B,workspace_B,working_set_B,dense_working_set_B,query_index_B,query_runs,prefix_elements,interval_sums,coefficient_macs,correction_macs,fallback_macs,decoded_B,crc_B,partials,collect_reads,dense_macs,row_dictionary_unique_rows,row_dictionary_macs,row_dictionary_working_B,verified_rows
+ramp_narrow,65536,256,16777216,0,16777216,4096,4096,0,1,1,0,98705,164301,2064,690909,17301760,16,1,256,255,8,0,0,0,0,65536,0,16777216,1,256,786952,65536
+ramp_square,4096,4096,16777216,0,16777216,4096,4096,0,1,1,0,98705,164301,32784,233949,16814080,16,1,4096,4080,8,0,0,0,0,4096,0,16777216,1,4096,57352,4096
+patched_ramp_narrow,65536,256,16777216,16384,16777216,4096,4096,0,1,1,4096,115089,197069,2064,723677,17301760,16,1,256,255,8,4096,0,0,0,65536,0,16777216,2,512,787216,65536
+ramp_odd,521,31,16151,0,16151,4,4,0,1,262,0,497,6877,6544,17620,20350,2096,0,31,8777,2096,0,0,0,0,524,524,16151,256,7936,16267,521
+raw_random,256,256,65536,65536,65536,16,0,16,0,0,0,65920,66192,0,68496,67840,16,1,0,0,0,0,65536,65536,0,256,0,65536,256,65536,70912,256
+nonlinear_coordinate,256,256,65536,0,65536,16,0,16,0,0,0,785,1057,0,3361,67840,16,1,0,0,0,0,65536,65536,0,256,0,65536,1,256,3592,256

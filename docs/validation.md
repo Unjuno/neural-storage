@@ -24,3 +24,32 @@ Size comparison: four synthetic inputs, each 131072 bytes, default 16 training p
 
 Next compression gate: compare aggregate stored bytes (including model, headers, directory), random access latency and throughput on representative tensor/text/log and incompressible datasets. Report Zstd and GPU-codec baselines with equivalent block sizes/access guarantees where possible. Use training/test splits for a shared-model generalization claim; do not interpret archive-local training as out-of-sample evidence.
 
+## Direct structured computation (CPU functional simulation)
+
+`nse_direct_compute_tests` compares exact bit programs against the original full
+coordinate predictor, then compares prepared matvec against an independent dense
+signed-INT8/INT64 oracle. The deterministic suite includes 413,696 byte predictions,
+144 seeded models (96 accepted and 48 rejected in the seeded set), 14 boundary
+shapes, 64 seeded model/residual cases, all supported fallback codecs, sign-changing
+XOR corrections, INT64 results above INT32 range, and changed input vectors.
+
+Admission tests reject corrupt CRCs, descriptors, models and residual structures.
+Ownership tests destroy the original source arrays and move the prepared object.
+Memory tests independently account for flat and RLE query references, omitted row
+collection, boundary holes, and a mixed raw/direct RLE cursor. Seeds are recorded
+in `tests/test_direct_compute.cpp`; the entire suite must run with zero mismatches.
+
+The local authoring checks use GCC 14.2.0, C++17 and `-O2`, plus `-O1 -g
+-fsanitize=address,undefined -fno-omit-frame-pointer`. Local leak detection is
+disabled because of the execution environment; the CI Debug matrix keeps its
+normal sanitizer configuration. These are correctness checks, not CPU or GPU
+timing benchmarks; no clock, latency or throughput estimate follows from them.
+
+`nse_direct_demo` checks six real encoded fixtures against a streamed dense oracle
+and an independent conventional row-dictionary baseline. Its CSV accounts for
+one-time verification coverage, repeated-call operations, and logical array bytes.
+The comparison includes unfavorable raw, irregular and nonlinear cases.
+Preparation peaks, allocator capacity, process RSS and physical GPU VRAM are not
+included in logical-array figures. See [the derivation and H/T/D/C/U protocol](direct-compute.md)
+and [the reproducible counts](direct-work-results.csv).
+

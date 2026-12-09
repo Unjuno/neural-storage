@@ -1,6 +1,6 @@
 # Neural Storage Engine (NSE) v0.1.0
 
-Independent research repository for GPU-oriented lossless learned compression and storage. No dependency on, or changes to, any existing GPU-native OS. The CPU reference is executable and tested; the optional CUDA page backend is experimental and **not yet compiled or run on a GPU**. This is not yet a filesystem, GPU-native storage manager, or a production storage service.
+Research engine for neural storage intended for [GPU-Native OS](https://github.com/Unjuno/gpu-native-os): compressed representations, exact computation on those representations, and explicit page ownership. The current deliverable is a standalone CPU functional reference and simulation, with an [OS integration contract](docs/gpu-native-os-contract.md) grounded in that OS's source. The optional CUDA backend is experimental and **not yet compiled or run on a GPU**. Live OS integration, device-native persistence and production filesystem behavior remain future work.
 
 ## Build and run
 
@@ -111,3 +111,18 @@ The primary goal is GPU-native compressed memory and compute, with v1-v5 CPU arc
 ## Cooperative exact tile decoding (experimental)
 
 The CUDA shared tile loader separates structural decode from CRC checking, folds constant address features into sparse page-specific heads and combines 128 independent CRC chunks using an exact GF(2) tree. CPU page-centric compute uses the matching functional loader. `nse_sim_matvec --demo --profile cooperative` adds an explicitly hypothetical rate scenario; no device validation or speed claim. See [cooperative decode](docs/cooperative-decode.md).
+
+## Direct computation on admitted neural storage
+
+`PreparedMatvec` owns a private compressed snapshot and verifies every page's CRC at admission. It compiles eligible coordinate heads into exact integer programs, shares equal row/page queries, and evaluates them using input-vector prefix sums plus signed residual corrections. Unsupported models and raw/entropy pages retain an exact decoding fallback. A fresh input vector always gets fresh numerical summaries. INT8 means two's complement, scale 1, zero-point 0; accumulation is INT64.
+
+The execution plan selects the smaller of flat/RLE query indices. When every row belongs to exactly one page, page jobs write final outputs directly and omit the partial buffer and collection pass. These are implemented CPU algorithms; this direct path has no CUDA kernel yet. Hot calls trust privately owned immutable memory after admission and do not rerun CRC. Use the existing checked paths if per-call corruption detection is required.
+
+```sh
+./build/nse_direct_matvec --demo
+./build/nse_direct_matvec matrix.nse ROWS COLS
+```
+
+The demo creates real encoded payloads, checks every result against an independent dense oracle, and reports preparation coverage, exact algorithmic counts, logical array sizes, and a conventional exact row-dictionary baseline. It includes repeated ramps, sparse patches, odd row/page boundaries, random raw data and unsupported nonlinear heads. It contains no assumed GPU rates or GPU timing claims. Repeated identical rows also benefit conventional dictionaries; fewer coefficient products alone do not establish a speedup or novelty.
+
+See [algorithm, full derivation, bounds and validation](docs/direct-compute.md), [reproducible work counts](docs/direct-work-results.csv), and [OS ownership / version / scheduling contract](docs/gpu-native-os-contract.md). No archive wire-format change is required.
