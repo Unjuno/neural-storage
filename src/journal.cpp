@@ -2,7 +2,9 @@
 #include "nse/codec.h"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -191,7 +193,7 @@ void sync_parent(const std::filesystem::path& path){
 }
 
 SnapshotJournal::SnapshotJournal(const std::filesystem::path& path,uint64_t max_record_bytes)
-    :max_record_bytes_(max_record_bytes){
+    :path_(path),max_record_bytes_(max_record_bytes){
     if(path.empty()||path.native().find('\0')!=std::string::npos||
        max_record_bytes>UINT32_MAX||max_record_bytes>SIZE_MAX)
         throw std::invalid_argument("invalid snapshot journal path or record bound");
@@ -299,5 +301,62 @@ void SnapshotJournal::append_impl(const std::vector<uint8_t>& payload,bool adapt
         sync_file(fd_);
     }catch(...){poisoned_=true;throw;}
     valid_end_+=total;++sequence_;latest_=std::move(owned);
+}
+
+bool SnapshotJournal::compact(){
+    require_healthy();
+    if(!sequence_)return false;
+    const uint64_t record_total=record_header_size+uint64_t(latest_.size())+record_footer_size;
+    const uint64_t compact_total=file_header_size+record_total;
+    if(sequence_==1&&valid_end_==compact_total&&!repaired_tail_)return false;
+    const auto parent=path_.parent_path().empty()?std::filesystem::path("."):path_.parent_path();
+    const auto base_name=path_.filename().string();
+    static std::atomic<uint64_t> counter{0};
+    int temp_fd=-1;
+    std::filesystem::path temp_path;
+    for(unsigned attempt=0;attempt<64;++attempt){
+        const uint64_t id=counter.fetch_add(1,std::memory_order_relaxed);
+        temp_path=parent/(".nse-compact."+base_name+"."+std::to_string(::getpid())+"."+std::to_string(id));
+        temp_fd=::open(temp_path.c_str(),O_RDWR|O_CREAT|O_EXCL|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK,0600);
+        if(temp_fd>=0)break;
+        if(errno!=EEXIST)io_error("journal compact create temp");
+    }
+    if(temp_fd<0){errno=EEXIST;io_error("journal compact temp name exhausted");}
+    const auto fhdr=file_header();
+    const auto rhdr=record_header(1,latest_.size(),crc32(latest_.data(),uint32_t(latest_.size())),full_record);
+    const auto rftr=record_footer(1,record_total,record_crc(rhdr,latest_));
+    try{
+        // Acquire exclusive lock on the replacement inode before rename so no
+        // concurrent opener can ever observe an unlocked journal path.
+        if(::flock(temp_fd,LOCK_EX|LOCK_NB)<0)io_error("journal compact temp lock");
+        write_at(temp_fd,0,fhdr.data(),fhdr.size());
+        write_at(temp_fd,file_header_size,rhdr.data(),rhdr.size());
+        write_at(temp_fd,file_header_size+rhdr.size(),latest_.data(),latest_.size());
+        write_at(temp_fd,file_header_size+rhdr.size()+latest_.size(),rftr.data(),rftr.size());
+        sync_file(temp_fd);
+    }catch(...){
+        ::close(temp_fd);
+        ::unlink(temp_path.c_str());
+        throw;
+    }
+    if(::rename(temp_path.c_str(),path_.c_str())<0){
+        const int code=errno;
+        ::close(temp_fd);
+        ::unlink(temp_path.c_str());
+        throw std::system_error(code,std::generic_category(),"journal compact rename");
+    }
+    const int old_fd=fd_;
+    fd_=temp_fd;
+    valid_end_=compact_total;
+    sequence_=1;
+    repaired_tail_=false;
+    ::close(old_fd);
+    try{
+        sync_parent(path_);
+    }catch(...){
+        poisoned_=true;
+        throw;
+    }
+    return true;
 }
 }

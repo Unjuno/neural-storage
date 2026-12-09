@@ -87,6 +87,9 @@ public:
     StorageCapability grant(const StorageCapability&,uint32_t caller_asid,uint32_t target_asid,uint32_t rights);
     void revoke(const StorageCapability&,uint32_t caller_asid,uint32_t target_asid);
     void erase(const StorageCapability&,uint32_t caller_asid);
+    // Atomically compact the backing journal to a single canonical v1 record.
+    // Returns false for in-memory services or when already minimal.
+    bool compact_journal();
     std::shared_ptr<ComputeJob> submit(const StorageCapability&,uint32_t caller_asid,
                                        const std::vector<uint8_t>& input,DispatchOptions options={});
     uint64_t arena_used_bytes() const;
