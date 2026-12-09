@@ -69,6 +69,10 @@ class PreparedMatvec {
         if(count>SIZE_MAX/sizeof(int64_t))throw std::overflow_error("direct workspace exceeds addressable size");
         return count*sizeof(int64_t);
     }
+    static uint64_t checked_mul(uint64_t a,uint64_t b){
+        if(a&&b>UINT64_MAX/a)throw std::overflow_error("direct batch count overflow");
+        return a*b;
+    }
     // Used only on this object's already-validated, privately owned snapshot.
     static bool decode_trusted(const TileAccess& a,uint8_t* tile){
         if(a.meta.mode==kRaw){
@@ -104,6 +108,36 @@ class PreparedMatvec {
             value+=int64_t(p.coefficient[bit])*sum;++work.coefficient_macs;
         }
         return value;
+    }
+    void evaluate_batch(const Query& q,const std::vector<int64_t>& prefix,uint32_t K,
+                        int64_t* out_row,std::vector<int64_t>& sum_buf,DirectStats& work) const {
+        const BitProgram& p=programs_[q.program];
+        if(p.constant){
+            const int64_t c=p.constant;
+            const int64_t* pb=prefix.data()+size_t(q.begin)*K;
+            const int64_t* pe=prefix.data()+size_t(q.end)*K;
+            for(uint32_t k=0;k<K;++k)out_row[k]=c*(pe[k]-pb[k]);
+            work.interval_sums+=K;work.coefficient_macs+=K;
+        }else{
+            for(uint32_t k=0;k<K;++k)out_row[k]=0;
+        }
+        const uint64_t first=uint64_t(q.phase)+q.begin,last=uint64_t(q.phase)+q.end;
+        for(uint32_t bit=0;bit<kPageBits;++bit)if(p.coefficient[bit]){
+            const uint64_t half=uint64_t(1)<<bit,period=2*half;
+            std::fill(sum_buf.begin(),sum_buf.end(),0);
+            for(uint64_t at=(first/period)*period+half;at<last;at+=period){
+                const uint64_t lo=std::max(first,at),hi=std::min(last,at+half);
+                if(lo<hi){
+                    const int64_t* plo=prefix.data()+size_t(lo-q.phase)*K;
+                    const int64_t* phi=prefix.data()+size_t(hi-q.phase)*K;
+                    for(uint32_t k=0;k<K;++k)sum_buf[k]+=phi[k]-plo[k];
+                    work.interval_sums+=K;
+                }
+            }
+            const int64_t c=p.coefficient[bit];
+            for(uint32_t k=0;k<K;++k)out_row[k]+=c*sum_buf[k];
+            work.coefficient_macs+=K;
+        }
     }
 public:
     PreparedMatvec(const PreparedMatvec&)=delete;
@@ -281,6 +315,102 @@ public:
         }
         if(stats)*stats=work;
         return y;
+    }
+
+    // Exact signed-INT8 x signed-INT8 -> INT64 batched GEMM: Y = A * X.
+    // X is row-major (cols x batch_cols); Y is row-major (rows x batch_cols).
+    // Direct pages share prefix-interval scans and query evaluations across all
+    // batch columns; fallback pages are decoded ONCE and fused across all K
+    // columns (amortizing decode cost by 1/K).
+    std::vector<int64_t> gemm(const std::vector<uint8_t>& X,uint32_t batch_cols,DirectStats* stats=nullptr) const {
+        if(!rows_||!cols_||pages_.empty()||!batch_cols)
+            throw std::invalid_argument("invalid prepared gemm input or moved-from object");
+        const uint64_t x_elems=checked_mul(cols_,batch_cols);
+        if(X.size()!=x_elems)throw std::invalid_argument("prepared gemm input shape mismatch");
+        if(batch_cols==1)return matvec(X,stats);
+        const uint64_t y_elems=checked_mul(rows_,batch_cols);
+        (void)int64_bytes(y_elems);
+        DirectStats work{};work.dense_macs=checked_mul(snapshot_.logical_bytes,batch_cols);
+        const uint32_t K=batch_cols;
+        std::vector<int64_t> prefix;
+        if(needs_prefix_){
+            const uint64_t p_elems=checked_mul(uint64_t(cols_)+1,K);
+            (void)int64_bytes(p_elems);
+            prefix.resize(size_t(p_elems),0);
+            for(uint32_t c=0;c<cols_;++c){
+                const int64_t* prev=prefix.data()+size_t(c)*K;
+                int64_t* curr=prefix.data()+size_t(c+1)*K;
+                const uint8_t* xrow=X.data()+size_t(c)*K;
+                for(uint32_t k=0;k<K;++k)curr[k]=prev[k]+signed_byte(xrow[k]);
+            }
+            work.prefix_elements=x_elems;
+        }
+        const uint64_t q_elems=checked_mul(queries_.size(),K);
+        (void)int64_bytes(q_elems);
+        std::vector<int64_t> query_values(size_t(q_elems),0);
+        std::vector<int64_t> sum_buf(K,0);
+        for(size_t i=0;i<queries_.size();++i)
+            evaluate_batch(queries_[i],prefix,K,query_values.data()+i*K,sum_buf,work);
+        const auto v=snapshot_.view();
+        const uint64_t pslots=needs_collection_?partial_slots(rows_,v.page_count):0;
+        const uint64_t part_elems=checked_mul(pslots,K);
+        (void)int64_bytes(part_elems);
+        std::vector<int64_t> partials(size_t(part_elems),0);
+        std::vector<int64_t> Y(size_t(y_elems),0);
+        uint8_t tile[kPageSize];size_t segment=0,run=0;
+        for(uint64_t page=0;page<v.page_count;++page){
+            TileAccess a{};
+            if(!access_tile(v,page,a))throw std::logic_error("prepared descriptor invariant broken");
+            const auto& plan=pages_[size_t(page)];
+            if(plan.program==fallback){
+                if(!decode_trusted(a,tile))throw std::logic_error("prepared decode invariant broken");
+                work.decoded_bytes+=a.length;
+            }
+            uint64_t correction=plan.correction_begin;
+            const uint64_t correction_end=correction+plan.correction_count,end=a.address+a.length;
+            for(uint64_t row=a.address/cols_;row<=(end-1)/cols_;++row,++segment){
+                const uint64_t start=row*cols_,lo=std::max(start,a.address),hi=std::min(start+cols_,end);
+                int64_t* dst=needs_collection_?(partials.data()+size_t(partial_index(row,page))*K)
+                                              :(Y.data()+size_t(row)*K);
+                if(plan.program!=fallback){
+                    uint32_t query;
+                    if(query_runs_.empty())query=segment_queries_[segment];
+                    else{
+                        while(segment>=query_runs_[run].end)++run;
+                        query=query_runs_[run].query;
+                    }
+                    const int64_t* qv=query_values.data()+size_t(query)*K;
+                    for(uint32_t k=0;k<K;++k)dst[k]=qv[k];
+                    while(correction<correction_end&&corrections_[size_t(correction)].offset<hi-a.address){
+                        const auto c=corrections_[size_t(correction++)];
+                        const int64_t d=c.delta;
+                        const uint8_t* xrow=X.data()+size_t(a.address+c.offset-start)*K;
+                        for(uint32_t k=0;k<K;++k)dst[k]+=d*signed_byte(xrow[k]);
+                        work.correction_macs+=K;
+                    }
+                }else{
+                    for(uint32_t k=0;k<K;++k)dst[k]=0;
+                    for(uint64_t at=lo;at<hi;++at){
+                        const int64_t av=signed_byte(tile[at-a.address]);
+                        const uint8_t* xrow=X.data()+size_t(at-start)*K;
+                        for(uint32_t k=0;k<K;++k)dst[k]+=av*signed_byte(xrow[k]);
+                    }
+                    work.fallback_macs+=(hi-lo)*uint64_t(K);
+                }
+                work.partials+=K;
+            }
+        }
+        if(needs_collection_)for(uint64_t row=0;row<rows_;++row){
+            const uint64_t start=row*cols_,end=start+cols_;
+            int64_t* yrow=Y.data()+size_t(row)*K;
+            for(uint64_t page=start/kPageSize;page<=(end-1)/kPageSize;++page){
+                const int64_t* prow=partials.data()+size_t(partial_index(row,page))*K;
+                for(uint32_t k=0;k<K;++k)yrow[k]+=prow[k];
+                work.collect_reads+=K;
+            }
+        }
+        if(stats)*stats=work;
+        return Y;
     }
 };
 }

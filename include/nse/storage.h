@@ -31,6 +31,15 @@ struct StorageOptions {
     // selected logical working-set estimate (including input/output/scratch).
     // Zero disables retention. This is not a total process/VRAM memory cap.
     uint64_t max_prepared_cache_bytes=0;
+    // Optional page-granular Copy-on-Write and content-addressed compressed
+    // page deduplication in StorageArena. Default false preserves v0.2
+    // monolithic object-image arena accounting; true shares immutable clean
+    // compressed pages across versions and objects with exact byte equality.
+    bool enable_page_cow_dedup=false;
+    // Optional integer neural entropy (rANS) candidate during create_bytes/optimize.
+    // Default false avoids paying ~35 ms CPU training and 26x read-latency overhead
+    // when entropy coding yields marginal (<15%) savings on unstructured text/random data.
+    bool enable_entropy_codec=false;
 };
 enum class JobStatus { Queued, Prepared, Computed, Completed, Cancelled, Failed };
 namespace storage_detail { struct Control;struct Job; }
@@ -54,6 +63,7 @@ public:
     ComputeRoute route() const;
     uint64_t content_version() const noexcept;
     bool reused_preparation() const noexcept;
+    uint32_t batch_cols() const noexcept;
 };
 
 // Single-thread functional storage service. Compressed object bytes reside in
@@ -70,8 +80,9 @@ public:
     StorageService(StorageService&&) noexcept;
     StorageService& operator=(StorageService&&) noexcept;
     StorageCapability create(const PackedMatrix&,uint32_t rows,uint32_t cols,uint32_t owner_asid);
-    // A one-feature coordinate model is fitted on at most the first 4 KiB.
-    // Its complete payload+401-byte bank must beat raw storage to be retained.
+    // Bounded hybrid codec selector: compares raw, leading/sampled coordinate
+    // models, and integer neural entropy (rANS) models, choosing the exact
+    // minimum total-byte subset (401 B per retained model + page payloads).
     StorageCapability create_bytes(const std::vector<uint8_t>&,uint32_t rows,uint32_t cols,uint32_t owner_asid);
     StorageCapability capability(uint64_t handle,uint32_t caller_asid) const;
     std::vector<StorageCapability> list(uint32_t caller_asid) const;
@@ -80,15 +91,22 @@ public:
     // Copy-on-write: changed pages are re-encoded using the existing model bank.
     // Old jobs pin their admitted version; new readers must obtain the new cap.
     StorageCapability write(const StorageCapability&,uint32_t caller_asid,uint64_t offset,const std::vector<uint8_t>&);
-    // Refit a bounded coordinate candidate; replace only if packed arrays shrink.
+    // Refit bounded hybrid codec candidates; replace only if packed arrays shrink.
     StorageCapability optimize(const StorageCapability&,uint32_t caller_asid);
     StorageCapability grant(const StorageCapability&,uint32_t caller_asid,uint32_t target_asid,uint32_t rights);
     void revoke(const StorageCapability&,uint32_t caller_asid,uint32_t target_asid);
     void erase(const StorageCapability&,uint32_t caller_asid);
     std::shared_ptr<ComputeJob> submit(const StorageCapability&,uint32_t caller_asid,
                                        const std::vector<uint8_t>& input,DispatchOptions options={});
+    std::shared_ptr<ComputeJob> submit_gemm(const StorageCapability&,uint32_t caller_asid,
+                                            const std::vector<uint8_t>& input,uint32_t batch_cols,
+                                            DispatchOptions options={});
     uint64_t arena_used_bytes() const;
     uint64_t current_object_bytes() const;
+    // Exact payload bytes saved by page-granular CoW/deduplication across live
+    // published objects (zero when enable_page_cow_dedup is false).
+    uint64_t dedup_saved_bytes() const;
+    uint64_t unique_page_blocks() const;
     // Conservative logical charge of the retained entry, not allocation/RSS.
     uint64_t prepared_cache_charge() const;
     uint64_t journal_sequence() const;

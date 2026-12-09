@@ -172,4 +172,138 @@ inline SimResult simulate_matvec(const SimInput& in,const SimConfig& c){
     r.expanded_additive_ns=r.unpack.additive_ns+r.dense.additive_ns;
     return r;
 }
+
+// Hypothetical batched GEMM (Y = A * X, batch width K >= 1) analytical/discrete
+// GPU performance model. Explicitly distinguishes CPU measurements from
+// hypothetical simulated GPU timings. Supports sensitivity sweeps over
+// bandwidth, decode throughput, Tensor-Core-class MAC throughput, L2 reuse of X,
+// occupancy/slots, launch latency, and barrier sync overhead.
+struct GemmSimConfig {
+    SimConfig base{};
+    double tensor_mac_ns=256.0; // Effective INT8 batched MACs/ns (hypothetical)
+    double x_l2_hit_ratio=0.5;  // Fraction of X traffic served from L2 cache
+    double sync_ns=150.0;       // Phase/CTA synchronization overhead
+};
+struct DirectGemmSummary {
+    uint64_t resident_bytes=0,query_count=0,correction_count=0;
+    uint64_t prefix_elements=0,interval_sums=0,coefficient_macs=0;
+    uint64_t correction_macs=0,fallback_macs=0,decoded_bytes=0;
+    uint64_t partials=0,collect_reads=0;
+    bool needs_collection=false;
+};
+struct GemmSimResult {
+    uint32_t rows=0,cols=0,batch_cols=0;
+    SimPhase dense,unpack,page_fused,collect,direct_prefix,direct_pages,direct_collect;
+    double dense_overlap_ns=0,expanded_overlap_ns=0,page_fused_overlap_ns=0,direct_overlap_ns=0;
+    double dense_additive_ns=0,expanded_additive_ns=0,page_fused_additive_ns=0,direct_additive_ns=0;
+    uint64_t dense_traffic_B=0,expanded_traffic_B=0,page_fused_traffic_B=0,direct_traffic_B=0;
+};
+inline void validate_gemm_sim_config(const GemmSimConfig& c){
+    validate_sim_config(c.base);
+    if(!std::isfinite(c.tensor_mac_ns)||c.tensor_mac_ns<1e-9||c.tensor_mac_ns>1e12||
+       !std::isfinite(c.x_l2_hit_ratio)||c.x_l2_hit_ratio<0.0||c.x_l2_hit_ratio>1.0||
+       !std::isfinite(c.sync_ns)||c.sync_ns<0.0||c.sync_ns>1e12)
+        throw std::invalid_argument("invalid simulated GEMM device parameters");
+}
+inline GemmSimResult simulate_gemm(const SimInput& in,const DirectGemmSummary& direct,
+                                   uint32_t batch_cols,const GemmSimConfig& gc){
+    using namespace sim_detail;
+    validate_gemm_sim_config(gc);
+    if(!batch_cols||batch_cols>65536)throw std::invalid_argument("invalid simulated batch width");
+    if(!in.rows||!in.cols||in.rows>kMaxSimTasks||in.models>8)
+        throw std::invalid_argument("simulator shape/row limit");
+    const uint64_t n=uint64_t(in.rows)*in.cols,pages=n/kPageSize+(n%kPageSize!=0);
+    if(pages>kMaxSimTasks||in.pages.size()!=pages)
+        throw std::invalid_argument("simulator page limit or count mismatch");
+    const SimConfig& c=gc.base;
+    const double eff_mac=batch_cols>=4?gc.tensor_mac_ns:c.mac_ns;
+    const double x_miss=1.0-gc.x_l2_hit_ratio;
+    GemmSimResult r{};
+    r.rows=in.rows;r.cols=in.cols;r.batch_cols=batch_cols;
+
+    Scheduler unpack(c.slots),dense(c.slots),page_fused(c.slots),collect(c.slots);
+    uint64_t total_partials=0;
+    for(uint64_t p=0;p<pages;++p){
+        const auto& a=in.pages[size_t(p)];const uint32_t len=page_length(n,p);
+        const auto kind=uint8_t(a.codec);
+        if(kind>3||a.bytes>len||(kind==0?a.bytes!=len:!in.models||a.bytes>=len)||
+           (kind==1&&a.bytes<4)||(kind==2&&a.bytes!=0)||(kind==3&&a.bytes<3))
+            throw std::invalid_argument("invalid simulated page");
+        unpack.add(tile_time(a,len,c));
+        r.unpack.traffic_bytes+=tile_traffic(a)+len+1;
+        // Page-fused GEMM: decode+CRC page ONCE, then multiply against all K columns.
+        const uint64_t begin=p*kPageSize,end=begin+len,first=begin/in.cols,last=(end-1)/in.cols;
+        double duration=tile_time(a,len,c)+gc.sync_ns;
+        for(uint64_t row=first;row<=last;){
+            uint64_t longest=0;
+            for(uint32_t w=0;w<kPageComputeWarps&&row<=last;++w,++row){
+                const uint64_t start=row*in.cols;
+                const uint64_t width=std::min(end,start+in.cols)-std::max(begin,start);
+                longest=std::max(longest,width);
+            }
+            duration+=double(longest)*double(batch_cols)*kPageComputeWarps/eff_mac+c.row_ns;
+        }
+        const uint64_t parts=last-first+1;
+        total_partials+=parts;
+        r.page_fused.traffic_bytes+=tile_traffic(a)+uint64_t(double(len)*batch_cols*x_miss)+8ull*parts*batch_cols+1;
+        page_fused.add(duration);
+    }
+    // Dense GEMM: read A once, X with L2 reuse factor, write Y (8*M*K bytes).
+    r.dense.traffic_bytes=n+uint64_t(double(n)*batch_cols*x_miss)+8ull*in.rows*batch_cols;
+    for(uint64_t row=0;row<in.rows;++row)
+        dense.add(double(in.cols)*double(batch_cols)/eff_mac+c.row_ns);
+    for(uint64_t first=0;first<in.rows;first+=kPageComputeThreads){
+        uint64_t longest=0;
+        for(uint64_t row=first;row<std::min<uint64_t>(in.rows,first+kPageComputeThreads);++row){
+            const uint64_t start=row*in.cols,end=start+in.cols;
+            longest=std::max(longest,(end-1)/kPageSize-start/kPageSize+1);
+        }
+        collect.add(double(longest)*double(batch_cols)*kPageComputeThreads/c.mac_ns+c.row_ns);
+    }
+    r.collect.traffic_bytes=8ull*total_partials*batch_cols+8ull*in.rows*batch_cols;
+
+    // Direct compressed GEMM (admitted snapshot: zero per-call CRC on direct pages).
+    // Phase 1: prefix scan of X + shared query interval evaluations.
+    Scheduler d_prefix(c.slots),d_pages(c.slots),d_collect(c.slots);
+    r.direct_prefix.traffic_bytes=uint64_t(in.cols)*batch_cols+8ull*(uint64_t(in.cols)+1)*batch_cols+8ull*direct.query_count*batch_cols;
+    if(direct.prefix_elements||direct.query_count){
+        const double work_ops=double(direct.prefix_elements+2*direct.interval_sums+direct.coefficient_macs)*double(batch_cols);
+        d_prefix.add(work_ops/c.mac_ns+gc.sync_ns);
+    }
+    // Phase 2: direct page corrections + fused fallback page decode & multiply.
+    r.direct_pages.traffic_bytes=direct.resident_bytes+
+        uint64_t(double(direct.fallback_macs+direct.correction_macs)*batch_cols*x_miss)+
+        8ull*direct.partials*batch_cols;
+    const double corr_ops=double(direct.correction_macs+direct.partials)*double(batch_cols);
+    const double fb_mac_ops=double(direct.fallback_macs)*double(batch_cols);
+    const double fb_decode_ns=double(direct.decoded_bytes)/c.decode_B_ns[1]; // conservative entropy decode rate
+    // Distribute page work across available CTA slots.
+    const uint64_t active_tasks=std::max<uint64_t>(1,std::min<uint64_t>(pages,c.slots));
+    const double per_slot_ns=(corr_ops/c.mac_ns+fb_mac_ops/eff_mac+fb_decode_ns)/double(active_tasks)+c.tile_ns;
+    for(uint64_t t=0;t<active_tasks;++t)d_pages.add(per_slot_ns);
+
+    // Phase 3: collection (omitted when every row belongs to one page).
+    if(direct.needs_collection){
+        r.direct_collect.traffic_bytes=8ull*direct.collect_reads*batch_cols+8ull*in.rows*batch_cols;
+        d_collect.add(double(direct.collect_reads)*double(batch_cols)/c.mac_ns+gc.sync_ns);
+    }
+
+    phase(r.dense,dense,c);phase(r.unpack,unpack,c);phase(r.page_fused,page_fused,c);phase(r.collect,collect,c);
+    phase(r.direct_prefix,d_prefix,c);phase(r.direct_pages,d_pages,c);
+    if(direct.needs_collection)phase(r.direct_collect,d_collect,c);
+
+    r.dense_overlap_ns=r.dense.overlap_ns;
+    r.dense_additive_ns=r.dense.additive_ns;
+    r.expanded_overlap_ns=r.unpack.overlap_ns+r.dense.overlap_ns+gc.sync_ns;
+    r.expanded_additive_ns=r.unpack.additive_ns+r.dense.additive_ns+gc.sync_ns;
+    r.page_fused_overlap_ns=r.page_fused.overlap_ns+r.collect.overlap_ns+gc.sync_ns;
+    r.page_fused_additive_ns=r.page_fused.additive_ns+r.collect.additive_ns+gc.sync_ns;
+    r.direct_overlap_ns=r.direct_prefix.overlap_ns+r.direct_pages.overlap_ns+(direct.needs_collection?r.direct_collect.overlap_ns:0.0);
+    r.direct_additive_ns=r.direct_prefix.additive_ns+r.direct_pages.additive_ns+(direct.needs_collection?r.direct_collect.additive_ns:0.0);
+    r.dense_traffic_B=r.dense.traffic_bytes;
+    r.expanded_traffic_B=r.unpack.traffic_bytes+r.dense.traffic_bytes;
+    r.page_fused_traffic_B=r.page_fused.traffic_bytes+r.collect.traffic_bytes;
+    r.direct_traffic_B=r.direct_prefix.traffic_bytes+r.direct_pages.traffic_bytes+r.direct_collect.traffic_bytes;
+    return r;
+}
 }
