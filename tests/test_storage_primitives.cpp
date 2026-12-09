@@ -3,6 +3,7 @@
 #include "nse/storage_image.h"
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <iostream>
 #include <random>
 #include <vector>
@@ -215,9 +216,182 @@ void arena_backed_view(){
     arena.release(second);arena.release(lease);
     std::cout<<"arena image view: native metadata plus pinned immutable serialized payload PASS\n";
 }
+
+void arena_best_fit_and_compaction(){
+    using Policy=nse::StorageArena::AllocationPolicy;
+
+    // 1. Edge cases: zero-capacity, empty, already-packed, overlapping self-move,
+    // prefix pointer stability, and stale old-offset rejection after compaction.
+    {
+        nse::StorageArena zero(0,Policy::BestFit);
+        check(zero.policy()==Policy::BestFit,"best-fit policy reported");
+        const auto zstats=zero.stats();
+        check(!zstats.capacity_bytes&&!zstats.free_bytes&&zstats.external_fragmentation_ratio()==0.0,
+              "zero capacity stats");
+        const auto zc=zero.compact();
+        check(!zc.moved_chunks&&!zc.moved_bytes&&zc.relocations.empty(),"zero capacity compact no-op");
+    }
+    {
+        nse::StorageArena arena(48,Policy::BestFit);
+        check(arena.compact().moved_chunks==0,"empty arena compact no-op");
+        std::vector<uint8_t> p0(8,0x11),p1(4,0x22),p2(20,0x33);
+        for(size_t i=0;i<p2.size();++i)p2[i]=uint8_t(0x40+i);
+        const auto e0=arena.allocate(p0); // [0,8)
+        const auto e1=arena.allocate(p1); // [8,12)
+        const auto e2=arena.allocate(p2); // [12,32)
+        const auto* stable0=arena.data(e0);
+        check(arena.compact().moved_chunks==0&&arena.data(e0)==stable0,"already-packed compact no-op");
+
+        // Free e1 ([8,12)), creating a 4-byte hole before 20-byte e2 -> overlapping memmove!
+        arena.release(e1);
+        const auto before=arena.stats();
+        check(before.free_bytes==20&&before.largest_free_extent==16&&before.free_chunk_count==2&&
+              before.live_chunk_count==2&&std::fabs(before.external_fragmentation_ratio()-0.2)<1e-12,
+              "pre-compaction fragmentation telemetry");
+        rejects([&]{arena.allocate(std::vector<uint8_t>(20,0xaa));},"fragmented 20-byte allocation fails before compact");
+
+        const auto res=arena.compact();
+        check(res.moved_chunks==1&&res.moved_bytes==20&&res.reclaimed_free_chunks==1&&
+              res.relocations.size()==1,"exact compaction telemetry");
+        const auto& rel=res.relocations[0];
+        check(rel.token==e2.token&&rel.old_offset==12&&rel.new_offset==8&&rel.length==20,
+              "overlapping relocation descriptor");
+        check(arena.data(e0)==stable0&&arena.read(e0)==p0,"unmoved prefix keeps pointer and bytes");
+        rejects([&]{arena.read(e2);},"stale pre-compaction offset rejected");
+        const nse::StorageArena::Extent e2_new{e2.token,rel.new_offset,e2.length};
+        check(arena.read(e2_new)==p2,"overlapping memmove preserves exact bytes");
+        const auto after=arena.stats();
+        check(after.free_bytes==20&&after.largest_free_extent==20&&after.free_chunk_count==1&&
+              after.external_fragmentation_ratio()==0.0,"post-compaction zero external fragmentation");
+
+        const auto e3=arena.allocate(std::vector<uint8_t>(20,0xbb));
+        check(e3.offset==28&&e3.length==20&&arena.used_bytes()==48,"full capacity usable after compact");
+        check(arena.compact().moved_chunks==0,"full arena compact no-op");
+        arena.release(e0);arena.release(e2_new);arena.release(e3);
+        check(arena.used_bytes()==0&&arena.stats().largest_free_extent==48,"clean release after compaction");
+    }
+
+    // 2. Independent Best-Fit oracle over 2048 seeded variable-size steps.
+    {
+        constexpr size_t capacity=257;
+        nse::StorageArena arena(capacity,Policy::BestFit);
+        struct Live {nse::StorageArena::Extent extent;std::vector<uint8_t> bytes;};
+        std::vector<Live> live;std::array<bool,capacity> occupied{};
+        std::mt19937 rng(982451);uint64_t used=0;
+        for(unsigned step=0;step<2048;++step){
+            if(!live.empty()&&rng()%3==0){
+                const size_t pick=rng()%live.size();const auto e=live[pick].extent;
+                arena.release(e);for(size_t i=size_t(e.offset);i<e.offset+e.length;++i)occupied[i]=false;
+                used-=e.length;live.erase(live.begin()+pick);
+                rejects([&]{arena.read(e);},"released best-fit extent readable");
+            }else{
+                std::vector<uint8_t> data(1+rng()%41);for(auto& byte:data)byte=uint8_t(rng());
+                // Independent best-fit scan over maximal contiguous free runs.
+                size_t best_pos=capacity,best_len=capacity+1;
+                size_t i=0;
+                while(i<capacity){
+                    if(occupied[i]){++i;continue;}
+                    size_t j=i;while(j<capacity&&!occupied[j])++j;
+                    const size_t run=j-i;
+                    if(run>=data.size()&&run<best_len){best_pos=i;best_len=run;}
+                    i=j;
+                }
+                if(best_pos==capacity)rejects([&]{arena.allocate(data);},"best-fit oracle predicts exhaustion");
+                else{
+                    const auto e=arena.allocate(data);
+                    check(e.offset==best_pos&&e.length==data.size(),"independent best-fit position");
+                    for(size_t k=best_pos;k<best_pos+data.size();++k)occupied[k]=true;
+                    used+=data.size();live.push_back({e,std::move(data)});
+                }
+            }
+            check(arena.used_bytes()==used,"best-fit arena accounting");
+            for(const auto& item:live)check(arena.read(item.extent)==item.bytes,"best-fit payload integrity");
+        }
+        const auto c=arena.compact();
+        for(const auto& rel:c.relocations){
+            for(auto& item:live){
+                if(item.extent.token==rel.token){item.extent.offset=rel.new_offset;break;}
+            }
+        }
+        check(arena.stats().external_fragmentation_ratio()==0.0,"post-random compaction zero fragmentation");
+        for(const auto& item:live)check(arena.read(item.extent)==item.bytes,"post-random compaction payload integrity");
+        for(const auto& item:live)arena.release(item.extent);
+        check(!arena.used_bytes()&&arena.stats().largest_free_extent==capacity,"best-fit final coalescing");
+    }
+
+    // 3. Paired variable-size compressed page churn evaluation:
+    // Compare FirstFit vs BestFit vs BestFit + on-demand compact() on identical
+    // seeded request trace (bimodal neural residual sizes 64..4096 B).
+    {
+        constexpr uint64_t kCap=64*1024; // 64 KiB arena
+        struct RunSummary {
+            uint64_t frag_failures=0;
+            uint64_t compactions=0;
+            uint64_t moved_bytes=0;
+            double peak_frag=0.0;
+        };
+        const auto run_trace=[&](Policy policy,bool enable_compact)->RunSummary{
+            nse::StorageArena arena(kCap,policy);
+            struct Entry {nse::StorageArena::Extent ext;uint8_t tag;};
+            std::vector<Entry> live;
+            std::mt19937 rng(20261210);
+            RunSummary s{};
+            for(unsigned step=0;step<1500;++step){
+                const double occ=double(arena.used_bytes())/double(kCap);
+                if(!live.empty()&&(occ>0.82||(occ>0.55&&rng()%2==0))){
+                    const size_t idx=rng()%live.size();
+                    arena.release(live[idx].ext);
+                    live.erase(live.begin()+idx);
+                }else{
+                    // Variable compressed page sizes: small neural residuals + medium + full raw pages.
+                    const unsigned bucket=rng()%10;
+                    const size_t sz=bucket<4?(64+(rng()%512)):(bucket<8?(512+(rng()%1536)):(2048+(rng()%2049)));
+                    if(sz>arena.capacity()-arena.used_bytes())continue;
+                    const uint8_t tag=uint8_t(step&255);
+                    std::vector<uint8_t> payload(sz,tag);
+                    try{
+                        live.push_back({arena.allocate(payload),tag});
+                    }catch(const std::runtime_error&){
+                        if(enable_compact){
+                            const auto c=arena.compact();
+                            ++s.compactions;
+                            s.moved_bytes+=c.moved_bytes;
+                            for(const auto& rel:c.relocations){
+                                for(auto& item:live){
+                                    if(item.ext.token==rel.token){item.ext.offset=rel.new_offset;break;}
+                                }
+                            }
+                            live.push_back({arena.allocate(payload),tag});
+                        }else{
+                            ++s.frag_failures;
+                        }
+                    }
+                }
+                const double frag=arena.stats().external_fragmentation_ratio();
+                if(frag>s.peak_frag)s.peak_frag=frag;
+            }
+            for(const auto& item:live){
+                const auto got=arena.read(item.ext);
+                check(!got.empty()&&got.front()==item.tag&&got.back()==item.tag,"churn payload integrity");
+            }
+            return s;
+        };
+        const auto ff=run_trace(Policy::FirstFit,false);
+        const auto bf=run_trace(Policy::BestFit,false);
+        const auto bfc=run_trace(Policy::BestFit,true);
+        check(bfc.frag_failures==0,"on-demand compaction eliminates all fragmentation OOMs");
+        check(bf.frag_failures<=ff.frag_failures,"best-fit does not worsen fragmentation failures on churn trace");
+        std::cout<<"arena defrag churn (64KiB, 1500 steps): "
+                 <<"FirstFit fails="<<ff.frag_failures<<" peak_frag="<<ff.peak_frag
+                 <<" | BestFit fails="<<bf.frag_failures<<" peak_frag="<<bf.peak_frag
+                 <<" | BestFit+Compact fails="<<bfc.frag_failures<<" compactions="<<bfc.compactions
+                 <<" moved_bytes="<<bfc.moved_bytes<<" PASS\n";
+    }
+}
 }
 int main(){
     try{image_round_trips();image_rejections();arena_edges();arena_random();arena_backed_view();
+        arena_best_fit_and_compaction();
         std::cout<<"storage primitives PASS\n";return 0;
     }catch(const std::exception& e){std::cerr<<"storage primitives FAIL: "<<e.what()<<'\n';return 1;}
 }
