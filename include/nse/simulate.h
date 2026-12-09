@@ -1,5 +1,5 @@
 #pragma once
-#include "compute_plan.h"
+#include "page_compute.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -52,8 +52,10 @@ struct SimResult {
     MatvecPlan plan{};
     uint64_t tile_visits=0,decoded_bytes=0;
     std::array<uint64_t,4> page_modes{},visit_modes{};
-    SimPhase dense,unpack,fused;
-    double expanded_overlap_ns=0,expanded_additive_ns=0;
+    SimPhase dense,unpack,fused,page_compute,collect;
+    PageSharedPlan shared_plan{};
+    double expanded_overlap_ns=0,expanded_additive_ns=0,shared_overlap_ns=0,shared_additive_ns=0;
+    uint64_t shared_decoded_bytes=0,shared_partial_count=0;
 };
 namespace sim_detail {
 inline uint32_t page_length(uint64_t logical,uint64_t p){
@@ -100,7 +102,7 @@ inline SimResult simulate_matvec(const SimInput& in,const SimConfig& c){
         throw std::invalid_argument("simulator page limit or count mismatch");
     SimResult r;
     uint64_t payload=0;
-    Scheduler unpack(c.slots),dense(c.slots),fused(c.slots);
+    Scheduler unpack(c.slots),dense(c.slots),fused(c.slots),page_compute(c.slots),collect(c.slots);
     for(uint64_t p=0;p<pages;++p){
         const auto& a=in.pages[size_t(p)];const uint32_t len=page_length(n,p);
         const auto kind=uint8_t(a.codec);
@@ -110,8 +112,25 @@ inline SimResult simulate_matvec(const SimInput& in,const SimConfig& c){
         payload+=a.bytes;++r.page_modes[kind];
         unpack.add(tile_time(a,len,c));
         r.unpack.traffic_bytes+=tile_traffic(a)+len+1; // dense write and page status
+        // Page CTA: waves of four independent warp-level row segments.
+        const uint64_t begin=p*kPageSize,end=begin+len,first=begin/in.cols,last=(end-1)/in.cols;
+        double duration=tile_time(a,len,c);
+        for(uint64_t row=first;row<=last;){
+            uint64_t longest=0;
+            for(uint32_t w=0;w<kPageComputeWarps&&row<=last;++w,++row){
+                const uint64_t start=row*in.cols;
+                const uint64_t width=std::min(end,start+in.cols)-std::max(begin,start);
+                longest=std::max(longest,width);
+            }
+            duration+=double(longest)*kPageComputeWarps/c.mac_ns+c.row_ns;
+        }
+        const uint64_t parts=last-first+1;
+        r.shared_partial_count+=parts;r.shared_decoded_bytes+=len;
+        r.page_compute.traffic_bytes+=tile_traffic(a)+len+8*parts+1;
+        page_compute.add(duration);
     }
     r.plan=plan_matvec(in.rows,in.cols,payload,in.models);
+    r.shared_plan=plan_page_shared(r.plan,in.rows);
     // No-cache explicit traffic convention: A and x once per multiply, y once per row.
     r.dense.traffic_bytes=2*n+uint64_t(in.rows)*8;
     r.fused.traffic_bytes=n+uint64_t(in.rows)*9;
@@ -128,7 +147,21 @@ inline SimResult simulate_matvec(const SimInput& in,const SimConfig& c){
         }
         fused.add(duration);
     }
+    // Collection CTA has one row per lane. Longest row determines its
+    // modeled duration; use the scalar share of the MAC rate as add-rate proxy.
+    for(uint64_t first=0;first<in.rows;first+=kPageComputeThreads){
+        uint64_t longest=0;
+        for(uint64_t row=first;row<std::min<uint64_t>(in.rows,first+kPageComputeThreads);++row){
+            const uint64_t start=row*in.cols,end=start+in.cols;
+            longest=std::max(longest,(end-1)/kPageSize-start/kPageSize+1);
+        }
+        collect.add(double(longest)*kPageComputeThreads/c.mac_ns+c.row_ns);
+    }
+    r.collect.traffic_bytes=9*r.shared_partial_count+9ull*in.rows;
     phase(r.dense,dense,c);phase(r.unpack,unpack,c);phase(r.fused,fused,c);
+    phase(r.page_compute,page_compute,c);phase(r.collect,collect,c);
+    r.shared_overlap_ns=r.page_compute.overlap_ns+r.collect.overlap_ns;
+    r.shared_additive_ns=r.page_compute.additive_ns+r.collect.additive_ns;
     // Two serial kernel phases; host validation/readback overhead is not modeled.
     r.expanded_overlap_ns=r.unpack.overlap_ns+r.dense.overlap_ns;
     r.expanded_additive_ns=r.unpack.additive_ns+r.dense.additive_ns;

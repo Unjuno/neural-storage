@@ -23,7 +23,10 @@ void row(const std::string& name,const nse::SimInput& in,const nse::SimConfig& c
              <<s.tile_visits<<','<<s.decoded_bytes<<','<<s.fused.traffic_bytes<<','<<s.dense.traffic_bytes<<','
              <<s.dense.overlap_ns/1000<<','<<s.expanded_overlap_ns/1000<<','<<s.fused.overlap_ns/1000<<','
              <<s.dense.additive_ns/1000<<','<<s.expanded_additive_ns/1000<<','<<s.fused.additive_ns/1000<<','
-             <<(s.plan.fused_bytes<=budget)<<','<<(s.plan.dense_bytes<=budget)<<','<<(s.plan.expanded_bytes<=budget)<<'\n';
+             <<(s.plan.fused_bytes<=budget)<<','<<(s.plan.dense_bytes<=budget)<<','<<(s.plan.expanded_bytes<=budget)<<','
+             <<s.shared_plan.total_bytes<<','<<s.shared_plan.partial_bytes<<','<<s.shared_partial_count<<','
+             <<s.plan.page_count<<','<<s.shared_decoded_bytes<<','<<s.page_compute.traffic_bytes+s.collect.traffic_bytes<<','
+             <<s.shared_overlap_ns/1000<<','<<s.shared_additive_ns/1000<<','<<(s.shared_plan.total_bytes<=budget)<<'\n';
 }
 nse::SimInput uniform(uint32_t rows,uint32_t cols,nse::SimCodec kind){
     const uint64_t n=uint64_t(rows)*cols,pages=(n+4095)/4096;
@@ -73,7 +76,7 @@ int main(int argc,char** argv){
                  <<" coordinate_B_ns="<<c.decode_B_ns[2]<<" patch_B_ns="<<c.decode_B_ns[3]<<" crc_B_ns="<<c.crc_B_ns
                  <<" mac_per_ns="<<c.mac_ns<<" tile_ns="<<c.tile_ns<<" row_ns="<<c.row_ns<<" launch_ns="<<c.launch_ns
                  <<" budget_B="<<budget<<"\n";
-        std::cout<<"case,rows,cols,payload_B,packed_B,fused_arrays_B,dense_arrays_B,expanded_arrays_B,tile_visits,decoded_B,fused_traffic_B,dense_traffic_B,dense_overlap_us,expanded_overlap_us,fused_overlap_us,dense_additive_us,expanded_additive_us,fused_additive_us,fused_fits,dense_fits,expanded_fits\n";
+        std::cout<<"case,rows,cols,payload_B,packed_B,fused_arrays_B,dense_arrays_B,expanded_arrays_B,tile_visits,decoded_B,fused_traffic_B,dense_traffic_B,dense_overlap_us,expanded_overlap_us,fused_overlap_us,dense_additive_us,expanded_additive_us,fused_additive_us,fused_fits,dense_fits,expanded_fits,page_shared_arrays_B,partial_scratch_B,partial_count,page_shared_visits,page_shared_decoded_B,page_shared_traffic_B,page_shared_overlap_us,page_shared_additive_us,page_shared_fits\n";
         if(demo){
             for(auto cols:{4096u,256u}){
                 const uint32_t rows=(1u<<24)/cols;

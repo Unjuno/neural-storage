@@ -74,12 +74,67 @@ __global__ void dense_kernel(const uint8_t* dense,const uint8_t* x,uint32_t rows
         __syncthreads();
     }
 }
+// One page decode per logical page; four warps consume independent row segments.
+// Partial slot row+page is injective for nonempty intersections. No atomics.
+__global__ void page_shared_kernel(PackedView v,const uint8_t* x,uint32_t cols,
+                                   int64_t* partials,uint8_t* status){
+    __shared__ uint8_t tile[kPageSize];
+    __shared__ TileAccess access;
+    __shared__ int ok;
+    const uint32_t lane=threadIdx.x%32,warp=threadIdx.x/32;
+    for(uint64_t p=blockIdx.x;p<v.page_count;p+=gridDim.x){
+        const bool valid=load_tile(v,p,tile,access,ok);
+        if(valid){
+            const uint64_t end=access.address+access.length,last=(end-1)/cols;
+            for(uint64_t row=access.address/cols+warp;row<=last;row+=kPageComputeWarps){
+                const uint64_t start=row*cols,lo=start>access.address?start:access.address,
+                               hi=start+cols<end?start+cols:end;
+                long long sum=0;
+                for(uint64_t i=lo+lane;i<hi;i+=32)
+                    sum+=static_cast<long long>(signed_byte(tile[i-access.address]))*signed_byte(x[i-start]);
+                // The entire warp participates, even lanes with zero elements.
+                for(int delta=16;delta;delta>>=1)sum+=__shfl_down_sync(0xffffffffu,sum,delta);
+                if(!lane)partials[partial_index(row,p)]=int64_t(sum);
+            }
+        }
+        if(threadIdx.x==0)status[p]=valid?1:0;
+        __syncthreads(); // keep tile and shared descriptor alive for every warp
+    }
+}
+__global__ void collect_rows_kernel(const int64_t* partials,const uint8_t* page_status,
+                                   uint32_t rows,uint32_t cols,int64_t* y,uint8_t* row_status){
+    for(uint64_t row=uint64_t(blockIdx.x)*blockDim.x+threadIdx.x;row<rows;row+=uint64_t(gridDim.x)*blockDim.x){
+        const uint64_t start=row*cols,end=start+cols;
+        int64_t sum=0;bool valid=true;
+        for(uint64_t p=start/kPageSize;p<=(end-1)/kPageSize;++p){
+            if(page_status[p]!=1){valid=false;break;}
+            sum+=partials[partial_index(row,p)];
+        }
+        y[row]=valid?sum:0;row_status[row]=valid?1:0;
+    }
+}
 uint32_t grid(uint64_t n){return uint32_t(n<GridCap?n:GridCap);}
 }
 cudaError_t matvec_packed_cuda(PackedView v,const uint8_t* x,uint32_t rows,uint32_t cols,
                                int64_t* y,uint8_t* status,cudaStream_t stream){
     if(!valid_packed_view(v,rows,cols)||!x||!y||!status)return cudaErrorInvalidValue;
     fused_kernel<<<grid(rows),Threads,0,stream>>>(v,x,rows,cols,y,status);
+    return cudaGetLastError();
+}
+cudaError_t matvec_page_shared_cuda(PackedView v,const uint8_t* x,uint32_t rows,uint32_t cols,
+                                   int64_t* y,uint8_t* row_status,int64_t* partials,
+                                   uint64_t partial_capacity,uint8_t* page_status,
+                                   uint64_t page_status_capacity,cudaStream_t stream){
+    if(!valid_packed_view(v,rows,cols)||!x||!y||!row_status||!partials||!page_status||
+       v.page_count>UINT64_MAX-rows||uint64_t(rows)>SIZE_MAX/sizeof(int64_t)||
+       partial_slots(rows,v.page_count)>SIZE_MAX/sizeof(int64_t)||
+       partial_capacity<partial_slots(rows,v.page_count)||page_status_capacity<v.page_count)
+        return cudaErrorInvalidValue;
+    static_assert(Threads==kPageComputeThreads&&Threads==32*kPageComputeWarps,"page CTA geometry");
+    page_shared_kernel<<<grid(v.page_count),Threads,0,stream>>>(v,x,cols,partials,page_status);
+    const auto err=cudaGetLastError();if(err!=cudaSuccess)return err;
+    collect_rows_kernel<<<grid((uint64_t(rows)+Threads-1)/Threads),Threads,0,stream>>>
+        (partials,page_status,rows,cols,y,row_status);
     return cudaGetLastError();
 }
 cudaError_t unpack_packed_cuda(PackedView v,uint32_t rows,uint32_t cols,uint8_t* dense,

@@ -29,6 +29,12 @@ void round(Fixture f,bool malformed){
     check(y.download()==expected,"unpacked matvec parity");
     ck(nse::matvec_packed_cuda(v,x.p,f.rows,f.cols,y.p,rs.p,0));ck(cudaDeviceSynchronize());
     check(rs.download()==std::vector<uint8_t>(f.rows,1)&&y.download()==expected,"fused CUDA parity");
+    const auto plan=nse::plan_page_shared(f.rows,f.cols,v.payload_bytes,v.model_count);
+    Device<int64_t> partials(size_t(plan.partial_slots));
+    ck(nse::matvec_page_shared_cuda(v,x.p,f.rows,f.cols,y.p,rs.p,partials.p,plan.partial_slots,ps.p,v.page_count,0));
+    ck(cudaDeviceSynchronize());
+    check(rs.download()==std::vector<uint8_t>(f.rows,1)&&y.download()==expected,"page shared CUDA parity");
+    check(nse::matvec_page_shared_cuda(v,x.p,f.rows,f.cols,y.p,rs.p,partials.p,plan.partial_slots-1,ps.p,v.page_count,0)==cudaErrorInvalidValue,"reject insufficient partial scratch");
     if(malformed){
         auto bad=p.pages;bad[2].crc^=1;pages.upload(bad);
         ck(nse::matvec_packed_cuda(v,x.p,f.rows,f.cols,y.p,rs.p,0));ck(cudaDeviceSynchronize());
@@ -45,6 +51,15 @@ void round(Fixture f,bool malformed){
         bad=p.pages;bad[2].offset=UINT64_MAX;pages.upload(bad);
         ck(nse::unpack_packed_cuda(v,f.rows,f.cols,dense.p,ps.p,0));ck(cudaDeviceSynchronize());
         check(ps.download()[2]==0,"bad page offset");
+        for(size_t pindex=0;pindex<p.pages.size();++pindex){
+            bad=p.pages;bad[pindex].crc^=1;pages.upload(bad);
+            auto corrupted=p;corrupted.pages=bad;
+            std::vector<int64_t> ref(f.rows);std::vector<uint8_t> flags(f.rows);
+            check(!nse::matvec_page_shared_cpu(corrupted.view(),f.x.data(),f.rows,f.cols,ref.data(),flags.data()),"CPU page failure");
+            ck(nse::matvec_page_shared_cuda(v,x.p,f.rows,f.cols,y.p,rs.p,partials.p,plan.partial_slots,ps.p,v.page_count,0));
+            ck(cudaDeviceSynchronize());
+            check(rs.download()==flags&&y.download()==ref,"page-shared CUDA bad page parity");
+        }
         pages.upload(p.pages);
     }
     check(nse::matvec_packed_cuda(v,x.p,0,f.cols,y.p,rs.p,0)==cudaErrorInvalidValue,"zero rows rejection");

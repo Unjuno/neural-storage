@@ -25,3 +25,5 @@ M2a adds a packed matrix view and fused signed-int8 matvec with exact int64 resu
 M2b adds explicit device-array planning, synchronous resident packed ownership, and a reproducible checked CUDA benchmark. This is an implementation step toward GPU runtime management, not a completed arena allocator or GPU-native I/O. Actual CUDA compile/run and profiling remain gates before performance claims.
 
 M2c adds a GPU-free analytical/discrete scheduler to evaluate current and hypothetical optimized decode paths, with memory budget accounting and explicit row/page amplification. Use simulations to prioritize cooperative CRC/decoding and page reuse, without replacing device correctness gates.
+
+M2d adds page-owned decode reuse and row partial collection (functional CPU simulation, experimental CUDA kernels, expanded timing model). The next optimization is cooperative CRC/decoder work and direct structured arithmetic. Compare page-centric vs row-centric using the same budget and profiles; avoid assuming one always wins.
