@@ -10,6 +10,8 @@ struct StructuredDispatchOptions {
     bool allow_lowrank = true;
     bool allow_sparse = true;
     bool allow_byte_plane = true;
+    bool allow_direct = true;
+    bool allow_dictionary = true;
 };
 
 struct StructuredRouteEstimate {
@@ -71,12 +73,16 @@ class StructuredDispatch {
         out.max_working_bytes_ = opt.max_working_bytes;
         out.records_bytes_ = records;
 
-        // Candidate 1: Direct (if PackedMatrix was provided)
-        if (direct_opt) {
+        // Candidate 1: Direct (if PackedMatrix was provided and allowed)
+        if (direct_opt && opt.allow_direct) {
             DirectStats dstats{};
             const std::vector<uint8_t> zero(cols, 0);
             (void)direct_opt->matvec(zero, &dstats);
-            const uint64_t per_col_work = dispatch_detail::direct_work(dstats);
+            // Direct runs matvec column-by-column: charge X gather (cols), Y scatter (rows),
+            // and per-column residual index decode (correction_macs) in addition to direct_work.
+            const uint64_t per_col_work = checked_add64(
+                checked_add64(dispatch_detail::direct_work(dstats), dstats.correction_macs),
+                checked_add64(cols, rows));
             const uint64_t total_work = checked_mul64(per_col_work, K);
             const uint64_t resident = direct_opt->preparation().resident_bytes;
             const uint64_t col_scratch = checked_add64(cols, checked_mul64(rows, sizeof(int64_t)));
@@ -88,24 +94,29 @@ class StructuredDispatch {
 
         // Candidate 2: Exact Row Dictionary
         std::map<std::vector<uint8_t>, uint32_t> dict;
-        std::vector<uint32_t> row_ids(rows);
-        std::vector<uint8_t> row_buf(cols);
-        for (uint32_t r = 0; r < rows; ++r) {
-            std::copy_n(dense.data() + size_t(r) * cols, cols, row_buf.begin());
-            auto it = dict.find(row_buf);
-            if (it == dict.end()) {
-                it = dict.emplace(row_buf, uint32_t(dict.size())).first;
+        std::vector<uint32_t> row_ids;
+        uint64_t unique = 0;
+        uint64_t dict_vals = 0;
+        if (opt.allow_dictionary) {
+            row_ids.resize(rows);
+            std::vector<uint8_t> row_buf(cols);
+            for (uint32_t r = 0; r < rows; ++r) {
+                std::copy_n(dense.data() + size_t(r) * cols, cols, row_buf.begin());
+                auto it = dict.find(row_buf);
+                if (it == dict.end()) {
+                    it = dict.emplace(row_buf, uint32_t(dict.size())).first;
+                }
+                row_ids[r] = it->second;
             }
-            row_ids[r] = it->second;
+            unique = dict.size();
+            dict_vals = checked_mul64(unique, cols);
+            const uint64_t dict_stored = checked_add64(dict_vals, checked_mul64(rows, sizeof(uint32_t)));
+            const uint64_t dict_ws = checked_add64(
+                checked_add64(dict_stored, checked_mul64(checked_mul64(unique, K), sizeof(int64_t))),
+                checked_add64(io_bytes, records));
+            const uint64_t dict_work = checked_add64(checked_mul64(dict_vals, K), checked_mul64(rows, K));
+            out.estimates_.push_back({StructuredRoute::Dictionary, dict_ws, dict_stored, dict_work, false});
         }
-        const uint64_t unique = dict.size();
-        const uint64_t dict_vals = checked_mul64(unique, cols);
-        const uint64_t dict_stored = checked_add64(dict_vals, checked_mul64(rows, sizeof(uint32_t)));
-        const uint64_t dict_ws = checked_add64(
-            checked_add64(dict_stored, checked_mul64(checked_mul64(unique, K), sizeof(int64_t))),
-            checked_add64(io_bytes, records));
-        const uint64_t dict_work = checked_add64(checked_mul64(dict_vals, K), checked_mul64(rows, K));
-        out.estimates_.push_back({StructuredRoute::Dictionary, dict_ws, dict_stored, dict_work, false});
 
         // Candidate 3: Exact Sparse CSR (uses actual resident_bytes() for working set)
         std::unique_ptr<SparseCsrMatrix> sparse;
@@ -115,7 +126,7 @@ class StructuredDispatch {
             const uint64_t sp_resident = sparse->resident_bytes();
             const uint64_t sp_ws = checked_add64(checked_add64(sp_resident, io_bytes), records);
             const uint64_t sp_work = checked_add64(
-                checked_mul64(checked_mul64(2, sparse->nnz()), K),
+                checked_mul64(sparse->nnz(), checked_add64(K, 1)),
                 checked_mul64(rows, K));
             out.estimates_.push_back({StructuredRoute::SparseCSR, sp_ws, sp_stored, sp_work, false});
         }
@@ -133,10 +144,10 @@ class StructuredDispatch {
                     lr_scratch = checked_add64(lr_scratch, checked_mul64(K, sizeof(int64_t)));
                 }
                 const uint64_t lr_ws = checked_add64(checked_add64(lr_resident, lr_scratch), checked_add64(io_bytes, records));
-                const uint64_t proj_recon = checked_mul64(checked_add64(rows, cols), lowrank->rank());
-                const uint64_t res_work = checked_mul64(2, lowrank->nnz_residual());
+                const uint64_t proj_recon = checked_mul64(checked_mul64(checked_add64(rows, cols), lowrank->rank()), K);
+                const uint64_t res_work = checked_mul64(lowrank->nnz_residual(), checked_add64(K, 1));
                 const uint64_t lr_work = checked_add64(
-                    checked_mul64(checked_add64(proj_recon, res_work), K),
+                    checked_add64(proj_recon, res_work),
                     checked_mul64(rows, K));
                 out.estimates_.push_back({StructuredRoute::ExactLowRank, lr_ws, lr_stored, lr_work, false});
             }
