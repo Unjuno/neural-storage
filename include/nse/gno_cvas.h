@@ -1,0 +1,1181 @@
+#pragma once
+#include "bit_program.h"
+#include "compute.h"
+#include "coordinate.h"
+#include "gno_abi.h"
+#include "storage_arena.h"
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <memory>
+#include <stdexcept>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace nse {
+
+// ============================================================================
+// Phase D.1 - D.6: GPU-Native OS Compressed Virtual Address Space (CVAS),
+// Refcounted Best-Fit Compressed Extent Allocator with CoW & Sliding Compaction,
+// 4-Band x 8-Slot Preemptive Tile Scheduler, Capability/Epoch/Pin-Drain Lifecycle,
+// GPU-Initiated Command Ring, and Hypothetical Async I/O-Compute Overlap Model.
+// ============================================================================
+
+struct GnoTelemetry {
+    uint64_t tlb_hits = 0;
+    uint64_t tlb_misses = 0;
+    uint64_t tlb_epoch_shootdowns = 0;
+    uint64_t rights_rejections = 0;
+    uint64_t stale_handle_rejections = 0;
+    uint64_t crc_rejections = 0;
+    uint64_t direct_tiles_executed = 0;
+    uint64_t fallback_tiles_executed = 0;
+    uint64_t jobs_submitted = 0;
+    uint64_t jobs_completed = 0;
+    uint64_t jobs_cancelled = 0;
+    uint64_t cow_updates = 0;
+    uint64_t cow_pages_reencoded = 0;
+    uint64_t cow_pages_shared = 0;
+    uint64_t cow_compressed_bytes_written = 0;
+    uint64_t cow_logical_bytes_if_full_rewrite = 0;
+    uint64_t compactions = 0;
+    uint64_t compaction_moved_bytes = 0;
+    uint64_t retired_slots_permanent = 0;
+};
+
+// Analytical hypothetical GPU async I/O-compute overlap pipeline configuration.
+// All rates and latencies are explicitly configurable hypothetical parameters,
+// NOT measured physical GPU kernel timings.
+struct GnoAsyncPipelineConfig {
+    double nvme_bw_B_ns = 14.0;          // 14 GB/s PCIe Gen4/Gen5 direct storage DMA
+    double hbm_bw_B_ns = 1555.0;         // 1.555 TB/s HBM2e/HBM3 bandwidth
+    double l2_hit_rate = 0.70;           // L2 cache hit rate on resident compressed extents
+    double tlb_hit_rate = 0.95;          // 64-entry software TLB hit rate
+    double tlb_miss_ns = 45.0;           // 2-level 64x64 page walk latency on TLB miss
+    double launch_ns = 3500.0;           // Kernel launch overhead (ns)
+    double sync_barrier_ns = 1200.0;     // Tile-to-row-collection barrier sync (ns)
+    uint32_t sm_count = 108;             // SM count
+    uint32_t active_warps_per_sm = 32;   // Occupancy proxy (warps/SM)
+    double warp_efficiency_direct = 0.80;// Warp execution efficiency on direct path
+    double warp_efficiency_dense = 0.95; // Warp execution efficiency on dense path
+    double sm_ops_per_ns = 64.0;         // INT8/INT64 ops per SM per ns (effective)
+    uint32_t pipeline_stages = 2;        // 1 = sync, 2 = double-buffered, 4 = quad-buffered
+};
+
+struct GnoAsyncPipelineResult {
+    bool is_hypothetical_simulation = true;
+    double raw_sync_ns = 0.0;
+    double cvas_sync_ns = 0.0;
+    double cvas_async_overlap_ns = 0.0;
+    double io_bytes_raw = 0.0;
+    double io_bytes_cvas = 0.0;
+    double hbm_bytes_raw = 0.0;
+    double hbm_bytes_cvas = 0.0;
+    double io_reduction_ratio = 1.0;
+    double hbm_reduction_ratio = 1.0;
+    double speedup_cvas_vs_raw_sync = 1.0;
+    double speedup_async_vs_sync = 1.0;
+    double speedup_cvas_async_vs_raw_sync = 1.0;
+};
+
+inline GnoAsyncPipelineResult simulate_gno_async_pipeline(
+    uint64_t logical_bytes,
+    uint64_t compressed_bytes,
+    uint32_t total_tiles,
+    uint32_t direct_tiles,
+    uint64_t direct_work_ops,
+    uint64_t dense_work_ops,
+    double page_reuse_factor,
+    const GnoAsyncPipelineConfig& cfg = GnoAsyncPipelineConfig{}) {
+    GnoAsyncPipelineResult r{};
+    if (!total_tiles || !logical_bytes) return r;
+
+    const double reuse = std::max(1.0, page_reuse_factor);
+    const double eff_nvme = std::max(1e-6, cfg.nvme_bw_B_ns);
+    const double eff_hbm = std::max(1e-6, cfg.hbm_bw_B_ns);
+    const double l2_miss = std::max(0.05, 1.0 - std::min(0.99, std::max(0.0, cfg.l2_hit_rate)));
+    const double tlb_miss = std::max(0.0, 1.0 - std::min(1.0, std::max(0.0, cfg.tlb_hit_rate)));
+
+    // Cold storage DMA (amortized by page reuse across repeated queries)
+    r.io_bytes_raw = double(logical_bytes) / reuse;
+    r.io_bytes_cvas = double(compressed_bytes) / reuse;
+
+    // HBM traffic: L2 misses on resident bytes
+    r.hbm_bytes_raw = double(logical_bytes) * l2_miss;
+    const double fallback_frac = double(total_tiles - direct_tiles) / double(total_tiles);
+    // Direct tiles read only compressed payload + small metadata; fallback tiles decode 4 KiB
+    r.hbm_bytes_cvas =
+        (double(compressed_bytes) + fallback_frac * double(logical_bytes) * 0.25) * l2_miss;
+
+    const double raw_io_ns = r.io_bytes_raw / eff_nvme;
+    const double cvas_io_ns = r.io_bytes_cvas / eff_nvme;
+    const double raw_hbm_ns = r.hbm_bytes_raw / eff_hbm;
+    const double cvas_hbm_ns = r.hbm_bytes_cvas / eff_hbm;
+
+    const double occ_scale = std::min(1.0, double(cfg.active_warps_per_sm) / 32.0);
+    const double raw_compute_rate =
+        std::max(1e-6, double(cfg.sm_count) * cfg.sm_ops_per_ns * occ_scale * cfg.warp_efficiency_dense);
+    const double cvas_compute_rate =
+        std::max(1e-6, double(cfg.sm_count) * cfg.sm_ops_per_ns * occ_scale * cfg.warp_efficiency_direct);
+
+    const double raw_comp_ns = double(dense_work_ops) / raw_compute_rate;
+    const double cvas_comp_ns = double(direct_work_ops) / cvas_compute_rate;
+    const double tlb_walk_ns = double(total_tiles) * tlb_miss * cfg.tlb_miss_ns;
+
+    r.raw_sync_ns = cfg.launch_ns + raw_io_ns + raw_hbm_ns + raw_comp_ns + cfg.sync_barrier_ns;
+    r.cvas_sync_ns = cfg.launch_ns + tlb_walk_ns + cvas_io_ns + cvas_hbm_ns + cvas_comp_ns + cfg.sync_barrier_ns;
+
+    // S-stage async pipeline overlap over tiles:
+    // Tile-level overlap hides min(t_io, t_exec) across (total_tiles - 1) steady-state steps.
+    const uint32_t stages = std::max<uint32_t>(1u, cfg.pipeline_stages);
+    if (stages == 1u || total_tiles <= 1u) {
+        r.cvas_async_overlap_ns = r.cvas_sync_ns;
+    } else {
+        const double t_io_tile = cvas_io_ns / double(total_tiles);
+        const double t_exec_tile = (tlb_walk_ns + cvas_hbm_ns + cvas_comp_ns) / double(total_tiles);
+        const double steady = double(total_tiles - 1u) * std::max(t_io_tile, t_exec_tile);
+        const double prologue_epilogue = t_io_tile + t_exec_tile;
+        // Additional async stream/ring coordination scales gently with stage depth
+        const double ring_overhead = 60.0 * double(stages - 1u);
+        r.cvas_async_overlap_ns =
+            cfg.launch_ns + prologue_epilogue + steady + ring_overhead + cfg.sync_barrier_ns;
+    }
+
+    r.io_reduction_ratio = r.io_bytes_raw / std::max(1.0, r.io_bytes_cvas);
+    r.hbm_reduction_ratio = r.hbm_bytes_raw / std::max(1.0, r.hbm_bytes_cvas);
+    r.speedup_cvas_vs_raw_sync = r.raw_sync_ns / std::max(1.0, r.cvas_sync_ns);
+    r.speedup_async_vs_sync = r.cvas_sync_ns / std::max(1.0, r.cvas_async_overlap_ns);
+    r.speedup_cvas_async_vs_raw_sync = r.raw_sync_ns / std::max(1.0, r.cvas_async_overlap_ns);
+    return r;
+}
+
+class GnoCvasAdapter {
+public:
+    explicit GnoCvasAdapter(uint64_t arena_capacity_bytes,
+                            StorageArena::AllocationPolicy policy = StorageArena::AllocationPolicy::BestFit)
+        : arena_(arena_capacity_bytes, policy) {
+        asid_epochs_.fill(1u);
+        for (uint32_t i = 0; i < kGnoMaxObjects; ++i) {
+            slots_[i].slot_index = i;
+            slots_[i].generation = 1u;
+        }
+    }
+
+    // Configure a slot's generation near kGnoMaxGeneration for wrap-retirement verification.
+    void set_slot_generation_for_test(uint32_t slot_idx, uint32_t gen) {
+        if (slot_idx >= kGnoMaxObjects || !gen || gen > kGnoMaxGeneration)
+            throw std::invalid_argument("invalid test generation");
+        auto& s = slots_[slot_idx];
+        if (s.occupied || s.retired_forever) throw std::logic_error("slot not idle");
+        s.generation = gen;
+    }
+
+    // ========================================================================
+    // Admission & Publication (Phase D.1, D.2, D.5)
+    // Validates every page CRC before publishing a handle or CVAS mapping.
+    // Strong exception safety: on arena OOM or CRC failure, zero state mutates.
+    // ========================================================================
+    GnoHandle admit_object(uint32_t asid, const PackedMatrix& packed,
+                           uint32_t rows, uint32_t cols, uint32_t rights_mask,
+                           uint32_t requested_base_vpn = UINT32_MAX) {
+        if (asid >= kGnoMaxAsids) throw std::invalid_argument("invalid ASID");
+        if (!rows || !cols) throw std::invalid_argument("empty matrix shape");
+        const uint64_t logical_bytes = uint64_t(rows) * uint64_t(cols);
+        if (logical_bytes != packed.logical_bytes)
+            throw std::invalid_argument("packed logical_bytes mismatch");
+        if (packed.models.size() != packed.types.size())
+            throw std::invalid_argument("model/type count mismatch");
+        const uint32_t num_pages = uint32_t((logical_bytes + kGnoPageSize - 1u) / kGnoPageSize);
+        if (packed.pages.size() != num_pages)
+            throw std::invalid_argument("page directory size mismatch");
+        if (num_pages > kGnoPagesPerAsid)
+            throw std::invalid_argument("object exceeds ASID 4096-page limit");
+
+        // Find free non-retired object slot
+        uint32_t slot_idx = UINT32_MAX;
+        for (uint32_t i = 0; i < kGnoMaxObjects; ++i) {
+            if (!slots_[i].occupied && !slots_[i].retired_forever && slots_[i].versions.empty()) {
+                slot_idx = i;
+                break;
+            }
+        }
+        if (slot_idx == UINT32_MAX) throw std::runtime_error("object slot table exhausted");
+
+        // Allocate contiguous virtual page range in ASID
+        const uint32_t base_vpn = find_free_vpn_range(asid, num_pages, requested_base_vpn);
+        if (base_vpn == UINT32_MAX) throw std::runtime_error("ASID virtual address space exhausted");
+
+        // Phase 1: Validate every page's layout, codec, and decoded CRC-32 BEFORE arena alloc.
+        std::array<uint8_t, kGnoPageSize> scratch{};
+        std::vector<BitProgram> compiled(num_pages);
+        std::vector<bool> is_compiled(num_pages, false);
+        for (uint32_t p = 0; p < num_pages; ++p) {
+            const auto& pd = packed.pages[p];
+            const uint32_t page_len = page_byte_len(logical_bytes, p);
+            if (pd.offset > packed.payload.size() || pd.size > packed.payload.size() - pd.offset)
+                throw std::invalid_argument("packed page extent out of bounds");
+            const uint8_t* ptr = pd.size ? (packed.payload.data() + pd.offset) : nullptr;
+            const PageMeta meta{pd.size, pd.selector ? kNeural : kRaw, pd.crc};
+            bool ok = false;
+            if (!pd.selector) {
+                ok = (pd.size == page_len) && (crc32(ptr, page_len) == pd.crc);
+            } else {
+                if (pd.selector > packed.models.size())
+                    throw std::invalid_argument("model index out of bounds");
+                const uint32_t mi = pd.selector - 1u;
+                if (packed.types[mi] == kCoordinateModel) {
+                    ok = decode_coordinate(packed.models[mi], uint64_t(p) * kGnoPageSize,
+                                           ptr, meta, scratch.data(), page_len);
+                    if (ok && compile_bit_program(packed.models[mi], uint64_t(p) * kGnoPageSize, compiled[p])) {
+                        is_compiled[p] = true;
+                    }
+                } else if (packed.types[mi] == kEntropyModel) {
+                    ok = decode_page(packed.models[mi], ptr, meta, scratch.data(), page_len);
+                } else {
+                    throw std::invalid_argument("unknown model type");
+                }
+            }
+            if (!ok) {
+                ++telemetry_.crc_rejections;
+                throw std::runtime_error("admission CRC or codec verification failed");
+            }
+        }
+
+        // Phase 2: Allocate compressed extents in StorageArena with rollback on OOM.
+        std::vector<uint64_t> allocated_ids;
+        allocated_ids.reserve(num_pages);
+        try {
+            for (uint32_t p = 0; p < num_pages; ++p) {
+                const auto& pd = packed.pages[p];
+                const uint32_t page_len = page_byte_len(logical_bytes, p);
+                const uint8_t* ptr = pd.size ? (packed.payload.data() + pd.offset) : nullptr;
+                uint8_t mtype = 0;
+                if (pd.selector) mtype = packed.types[pd.selector - 1u];
+                const uint32_t flags =
+                    kGnoExtentValid | (is_compiled[p] ? kGnoExtentDirectCompiled : 0u);
+                const uint64_t eid = alloc_extent_record(
+                    ptr, pd.size, page_len, pd.crc, 1u, flags,
+                    uint16_t(pd.selector), pd.selector ? kNeural : kRaw, mtype,
+                    is_compiled[p], compiled[p]);
+                allocated_ids.push_back(eid);
+            }
+        } catch (...) {
+            for (uint64_t eid : allocated_ids) release_extent_ref(eid);
+            throw;
+        }
+
+        // Phase 3: Publish object slot, version 1, and CVAS 64x64 PTEs.
+        auto ver = std::make_shared<VersionSnapshot>();
+        ver->content_version = 1u;
+        ver->rows = rows;
+        ver->cols = cols;
+        ver->logical_bytes = logical_bytes;
+        ver->models = packed.models;
+        ver->types = packed.types;
+        ver->page_extent_ids = std::move(allocated_ids);
+        ver->pin_count = 0u;
+
+        auto& slot = slots_[slot_idx];
+        slot.occupied = true;
+        slot.retiring = false;
+        slot.owner_asid = asid;
+        slot.rights_mask = rights_mask;
+        slot.base_vpn = base_vpn;
+        slot.num_pages = num_pages;
+        slot.current_version = ver;
+        slot.versions.push_back(ver);
+
+        const uint32_t cur_epoch = asid_epochs_[asid];
+        for (uint32_t p = 0; p < num_pages; ++p) {
+            map_pte(asid, base_vpn + p, ver->page_extent_ids[p], cur_epoch, rights_mask);
+        }
+        return GnoHandle::make(slot.generation, slot_idx);
+    }
+
+    // Separate TensorView builder (explicitly validates shape/stride/asid).
+    GnoTensorView make_tensor_view(GnoHandle h, uint32_t asid) const {
+        const auto& slot = resolve_live_slot(h, asid, kGnoRightsNone);
+        GnoTensorView tv{};
+        tv.object_handle = h;
+        tv.rows = slot.current_version->rows;
+        tv.cols = slot.current_version->cols;
+        tv.row_stride = slot.current_version->cols;
+        tv.base_vpn = slot.base_vpn;
+        tv.elem_type = kGnoElemInt8;
+        tv.layout = kGnoLayoutRowMajor;
+        tv.asid = uint16_t(asid);
+        tv.reserved = 0u;
+        return tv;
+    }
+
+    // ========================================================================
+    // Phase D.1: Compressed Virtual Address Translation + 64-entry Software TLB
+    // ========================================================================
+    bool translate_vpn(uint32_t asid, uint32_t vpn, uint32_t required_rights,
+                       GnoExtentDesc& out_extent) {
+        if (asid >= kGnoMaxAsids || vpn >= kGnoPagesPerAsid) return false;
+        const uint32_t cur_epoch = asid_epochs_[asid];
+        ++tlb_tick_;
+
+        // 1. Check 64-entry software TLB
+        for (auto& e : tlb_) {
+            if (e.logical_bytes && e.asid == asid && e.vpn == vpn) {
+                if (e.asid_epoch != cur_epoch) {
+                    // Stale ASID epoch: shoot down entry
+                    e = GnoTlbEntry{};
+                    ++telemetry_.tlb_epoch_shootdowns;
+                    break;
+                }
+                if ((e.rights_mask & required_rights) != required_rights) {
+                    ++telemetry_.rights_rejections;
+                    return false;
+                }
+                e.last_use_tick = tlb_tick_;
+                ++telemetry_.tlb_hits;
+                const GnoCvasPte* pte = get_pte_const(asid, vpn);
+                if (!pte || !pte->extent_id) return false;
+                out_extent = pte->extent;
+                return true;
+            }
+        }
+
+        // 2. TLB miss: walk 64x64 two-level CVAS page table
+        ++telemetry_.tlb_misses;
+        const GnoCvasPte* pte = get_pte_const(asid, vpn);
+        if (!pte || !pte->extent_id) return false;
+        if ((pte->rights_mask & required_rights) != required_rights) {
+            ++telemetry_.rights_rejections;
+            return false;
+        }
+        // Refill LRU slot in 64-entry TLB
+        size_t victim = 0;
+        for (size_t i = 0; i < kGnoTlbEntries; ++i) {
+            if (!tlb_[i].logical_bytes) {
+                victim = i;
+                break;
+            }
+            if (tlb_[i].last_use_tick < tlb_[victim].last_use_tick) victim = i;
+        }
+        GnoTlbEntry ne{};
+        ne.arena_offset = pte->extent.arena_offset;
+        ne.last_use_tick = tlb_tick_;
+        ne.asid_epoch = cur_epoch;
+        ne.rights_mask = pte->rights_mask;
+        ne.asid = uint16_t(asid);
+        ne.vpn = uint16_t(vpn);
+        ne.compressed_bytes = uint16_t(pte->extent.compressed_bytes);
+        ne.logical_bytes = uint16_t(pte->extent.logical_bytes);
+        tlb_[victim] = ne;
+        out_extent = pte->extent;
+        return true;
+    }
+
+    // ========================================================================
+    // Phase D.6: GPU-Initiated Compressed Range Read (decodes ONLY intersecting pages)
+    // ========================================================================
+    std::vector<uint8_t> read_range(GnoHandle h, uint32_t asid,
+                                    uint64_t byte_offset, uint64_t byte_len) {
+        const auto& slot = resolve_live_slot(h, asid, kGnoRightsRead);
+        const auto& ver = *slot.current_version;
+        if (byte_offset > ver.logical_bytes || byte_len > ver.logical_bytes - byte_offset)
+            throw std::out_of_range("read_range out of bounds");
+        std::vector<uint8_t> out(static_cast<size_t>(byte_len));
+        if (!byte_len) return out;
+
+        const uint32_t first_p = uint32_t(byte_offset / kGnoPageSize);
+        const uint32_t last_p = uint32_t((byte_offset + byte_len - 1u) / kGnoPageSize);
+        std::array<uint8_t, kGnoPageSize> page_buf{};
+        uint64_t dst_pos = 0;
+        for (uint32_t p = first_p; p <= last_p; ++p) {
+            GnoExtentDesc ext{};
+            if (!translate_vpn(asid, slot.base_vpn + p, kGnoRightsRead, ext))
+                throw std::runtime_error("CVAS translation/rights failed on read_range");
+            const uint64_t eid = ver.page_extent_ids[p];
+            if (!decode_extent_checked(eid, ver, uint64_t(p) * kGnoPageSize, page_buf.data())) {
+                ++telemetry_.crc_rejections;
+                throw std::runtime_error("page CRC verification failed on read_range");
+            }
+            const uint64_t p_start = uint64_t(p) * kGnoPageSize;
+            const uint64_t seg_lo = std::max(byte_offset, p_start);
+            const uint64_t seg_hi = std::min(byte_offset + byte_len, p_start + ext.logical_bytes);
+            const uint64_t n = seg_hi - seg_lo;
+            std::memcpy(out.data() + size_t(dst_pos), page_buf.data() + size_t(seg_lo - p_start), size_t(n));
+            dst_pos += n;
+        }
+        return out;
+    }
+
+    // ========================================================================
+    // Phase D.2 / D.5 / D.6: Page-Granular CoW Update (O(1) re-encode scope)
+    // Shares all unmodified compressed page extents via refcounting.
+    // Pinned older versions stay completely intact until their pins drain.
+    // ========================================================================
+    uint32_t update_page_cow(GnoHandle h, uint32_t asid, uint32_t page_idx,
+                             const std::vector<uint8_t>& new_page_bytes) {
+        auto& slot = resolve_live_slot_mut(h, asid, kGnoRightsWrite);
+        auto old_ver = slot.current_version;
+        if (page_idx >= slot.num_pages) throw std::out_of_range("page_idx out of range");
+        const uint32_t expected_len = page_byte_len(old_ver->logical_bytes, page_idx);
+        if (new_page_bytes.size() != expected_len)
+            throw std::invalid_argument("new_page_bytes length mismatch");
+
+        // Re-encode ONLY the modified page against the object's model bank.
+        std::array<uint8_t, kGnoPageSize> best_buf{}, cand_buf{};
+        PageMeta best_meta{expected_len, kRaw, crc32(new_page_bytes.data(), expected_len)};
+        uint16_t best_model = 0;
+        uint8_t best_mtype = 0;
+        BitProgram best_prog{};
+        bool best_compiled = false;
+        const uint64_t page_addr = uint64_t(page_idx) * kGnoPageSize;
+
+        for (size_t m = 0; m < old_ver->models.size(); ++m) {
+            PageMeta cand{};
+            if (old_ver->types[m] == kCoordinateModel) {
+                cand = encode_coordinate(old_ver->models[m], page_addr,
+                                         new_page_bytes.data(), expected_len, cand_buf.data());
+            } else {
+                cand = encode_page(old_ver->models[m],
+                                   new_page_bytes.data(), expected_len, cand_buf.data());
+            }
+            if (cand.mode == kNeural && cand.size < best_meta.size) {
+                best_meta = cand;
+                best_model = uint16_t(m + 1u);
+                best_mtype = old_ver->types[m];
+                std::copy_n(cand_buf.data(), cand.size, best_buf.data());
+                best_compiled = (best_mtype == kCoordinateModel) &&
+                                compile_bit_program(old_ver->models[m], page_addr, best_prog);
+            }
+        }
+
+        const uint32_t next_ver_num = old_ver->content_version + 1u;
+        const uint32_t flags =
+            kGnoExtentValid | (best_compiled ? kGnoExtentDirectCompiled : 0u);
+        const uint8_t* payload_ptr = best_model ? best_buf.data() : new_page_bytes.data();
+
+        // Allocate ONLY the single new page extent (throws before mutation on OOM).
+        const uint64_t new_eid = alloc_extent_record(
+            payload_ptr, best_meta.size, expected_len, best_meta.crc,
+            next_ver_num, flags, best_model, best_model ? kNeural : kRaw,
+            best_mtype, best_compiled, best_prog);
+
+        auto new_ver = std::make_shared<VersionSnapshot>();
+        new_ver->content_version = next_ver_num;
+        new_ver->rows = old_ver->rows;
+        new_ver->cols = old_ver->cols;
+        new_ver->logical_bytes = old_ver->logical_bytes;
+        new_ver->models = old_ver->models;
+        new_ver->types = old_ver->types;
+        new_ver->page_extent_ids = old_ver->page_extent_ids;
+        new_ver->page_extent_ids[page_idx] = new_eid;
+        new_ver->pin_count = 0u;
+
+        // Share all unmodified extents (+1 refcount, mark CowShared).
+        for (uint32_t p = 0; p < slot.num_pages; ++p) {
+            if (p == page_idx) continue;
+            auto& rec = extents_.at(new_ver->page_extent_ids[p]);
+            ++rec.refcount;
+            rec.desc.flags |= kGnoExtentCowShared;
+        }
+
+        // Publish new immutable version & update ONLY the modified PTE + TLB entry.
+        slot.current_version = new_ver;
+        slot.versions.push_back(new_ver);
+        map_pte(asid, slot.base_vpn + page_idx, new_eid, asid_epochs_[asid], slot.rights_mask);
+        invalidate_tlb_entry(asid, slot.base_vpn + page_idx);
+
+        // Telemetry for CoW write amplification
+        ++telemetry_.cow_updates;
+        ++telemetry_.cow_pages_reencoded;
+        telemetry_.cow_pages_shared += (slot.num_pages > 0 ? slot.num_pages - 1u : 0u);
+        telemetry_.cow_compressed_bytes_written += best_meta.size;
+        telemetry_.cow_logical_bytes_if_full_rewrite += old_ver->logical_bytes;
+
+        // Reclaim old version immediately if unpinned
+        reclaim_unpinned_versions(slot);
+        return next_ver_num;
+    }
+
+    // ========================================================================
+    // Phase D.5: Capability/Mapping Epoch Revocation & Rights Update
+    // Does NOT alter stored bytes or re-CRC immutable pages.
+    // ========================================================================
+    void revoke_asid_epoch(uint32_t asid) {
+        if (asid >= kGnoMaxAsids) throw std::invalid_argument("invalid ASID");
+        ++asid_epochs_[asid];
+        if (!asid_epochs_[asid]) asid_epochs_[asid] = 1u;
+    }
+
+    void set_object_rights(GnoHandle h, uint32_t asid, uint32_t new_rights) {
+        auto& slot = resolve_live_slot_mut(h, asid, kGnoRightsAdmin);
+        slot.rights_mask = new_rights;
+        revoke_asid_epoch(asid);
+        const uint32_t ep = asid_epochs_[asid];
+        for (uint32_t p = 0; p < slot.num_pages; ++p) {
+            auto* pte = get_pte_mut(asid, slot.base_vpn + p);
+            if (pte && pte->extent_id) {
+                pte->rights_mask = new_rights;
+                pte->asid_epoch = ep;
+            }
+        }
+    }
+
+    // ========================================================================
+    // Phase D.5: Pin-Drain Retirement & Generation-Wrap Slot Retirement
+    // ========================================================================
+    void retire_object(GnoHandle h, uint32_t asid) {
+        auto& slot = resolve_live_slot_mut(h, asid, kGnoRightsAdmin);
+        slot.retiring = true;
+        // Unmap CVAS PTEs & shoot down TLB for this object immediately
+        for (uint32_t p = 0; p < slot.num_pages; ++p) {
+            unmap_pte(asid, slot.base_vpn + p);
+            invalidate_tlb_entry(asid, slot.base_vpn + p);
+        }
+        try_finalize_retirement(slot);
+    }
+
+    // ========================================================================
+    // Phase D.2: Arena Sliding Compaction (builds on merged PR #6 StorageArena)
+    // Atomically updates all live extent offsets, CVAS PTEs, and TLB entries.
+    // ========================================================================
+    StorageArena::CompactionResult compact_arena() {
+        auto res = arena_.compact();
+        if (!res.relocations.empty()) {
+            std::unordered_map<uint64_t, uint64_t> tok_to_off;
+            tok_to_off.reserve(res.relocations.size());
+            for (const auto& rel : res.relocations) tok_to_off[rel.token] = rel.new_offset;
+
+            for (auto& kv : extents_) {
+                auto& rec = kv.second;
+                if (rec.has_arena_extent) {
+                    auto it = tok_to_off.find(rec.arena_extent.token);
+                    if (it != tok_to_off.end()) {
+                        rec.arena_extent.offset = it->second;
+                        rec.desc.arena_offset = it->second;
+                    }
+                }
+            }
+            // Refresh PTEs and invalidate TLB so no stale arena_offset survives
+            for (uint32_t a = 0; a < kGnoMaxAsids; ++a) {
+                for (uint32_t l1 = 0; l1 < kGnoPtLevelSize; ++l1) {
+                    if (!page_tables_[a][l1]) continue;
+                    for (uint32_t l2 = 0; l2 < kGnoPtLevelSize; ++l2) {
+                        auto& pte = (*page_tables_[a][l1])[l2];
+                        if (pte.extent_id) {
+                            pte.extent.arena_offset = extents_.at(pte.extent_id).desc.arena_offset;
+                        }
+                    }
+                }
+            }
+            tlb_.fill(GnoTlbEntry{});
+            ++telemetry_.compactions;
+            telemetry_.compaction_moved_bytes += res.moved_bytes;
+        }
+        return res;
+    }
+
+    // ========================================================================
+    // Phase D.3: 4-Band x 8-Slot Preemptive Tile Scheduler (GNO-SCHED v3.7)
+    // ========================================================================
+    uint64_t submit_matvec_job(GnoHandle h, uint32_t asid, uint32_t priority_band,
+                               const std::vector<uint8_t>& x) {
+        if (priority_band >= kGnoSchedBands) throw std::invalid_argument("invalid priority band");
+        auto& slot = resolve_live_slot_mut(h, asid, kGnoRightsCompute);
+        auto ver = slot.current_version;
+        if (x.size() != ver->cols) throw std::invalid_argument("input vector length mismatch");
+
+        // Find free slot in requested band
+        auto& band = sched_bands_[priority_band];
+        uint32_t sidx = UINT32_MAX;
+        for (uint32_t i = 0; i < kGnoSchedSlotsPerBand; ++i) {
+            if (!band[i].active) {
+                sidx = i;
+                break;
+            }
+        }
+        if (sidx == UINT32_MAX) throw std::runtime_error("scheduler priority band full");
+
+        const uint64_t jid = next_job_id_++;
+        ++ver->pin_count;
+
+        ActiveJob job{};
+        job.active = true;
+        job.slot_index = h.slot();
+        job.base_vpn = slot.base_vpn;
+        job.version = ver;
+        job.x = x;
+        job.prefix_x.assign(ver->cols + 1u, 0);
+        for (uint32_t c = 0; c < ver->cols; ++c) {
+            job.prefix_x[c + 1u] = job.prefix_x[c] + int64_t(signed_byte(x[c]));
+        }
+        job.partial_y.assign(ver->rows, 0);
+
+        GnoTileJobDesc& d = job.desc;
+        d.job_id = jid;
+        d.handle = h;
+        d.asid = asid;
+        d.priority_band = priority_band;
+        d.required_rights = kGnoRightsCompute;
+        d.admitted_epoch = asid_epochs_[asid];
+        d.content_version = ver->content_version;
+        d.total_tiles = uint32_t(ver->page_extent_ids.size());
+        d.next_tile = 0u;
+        d.completed_tiles = 0u;
+        d.status = uint32_t(GnoJobStatus::Queued);
+        d.cancelled = 0u;
+        d.rows = ver->rows;
+        d.cols = ver->cols;
+
+        band[sidx] = std::move(job);
+        ++telemetry_.jobs_submitted;
+        return jid;
+    }
+
+    void cancel_job(uint64_t job_id) {
+        for (uint32_t b = 0; b < kGnoSchedBands; ++b) {
+            for (uint32_t s = 0; s < kGnoSchedSlotsPerBand; ++s) {
+                auto& j = sched_bands_[b][s];
+                if (j.active && j.desc.job_id == job_id) {
+                    j.desc.cancelled = 1u;
+                    return;
+                }
+            }
+        }
+    }
+
+    // Advance up to max_tiles page-tile work items in strict priority band order.
+    // Returns number of tiles executed (or cancelled transitions processed).
+    uint32_t step_scheduler(uint32_t max_tiles = 1u) {
+        uint32_t steps = 0;
+        while (steps < max_tiles) {
+            ActiveJob* chosen = nullptr;
+            for (uint32_t b = 0; b < kGnoSchedBands && !chosen; ++b) {
+                for (uint32_t s = 0; s < kGnoSchedSlotsPerBand; ++s) {
+                    if (sched_bands_[b][s].active) {
+                        chosen = &sched_bands_[b][s];
+                        break;
+                    }
+                }
+            }
+            if (!chosen) break;
+
+            auto& job = *chosen;
+            auto& slot = slots_[job.slot_index];
+            const bool epoch_revoked = (asid_epochs_[job.desc.asid] != job.desc.admitted_epoch);
+            const bool rights_lost =
+                slot.occupied && ((slot.rights_mask & job.desc.required_rights) != job.desc.required_rights);
+
+            // Cooperative page-boundary cancellation check
+            if (job.desc.cancelled || epoch_revoked || rights_lost) {
+                finalize_job(job, GnoJobStatus::Cancelled, false);
+                ++steps;
+                continue;
+            }
+
+            job.desc.status = uint32_t(GnoJobStatus::Running);
+            const uint32_t tile = job.desc.next_tile++;
+            const bool ok = execute_page_tile(job, tile);
+            if (!ok) {
+                finalize_job(job, GnoJobStatus::Failed, false);
+                ++steps;
+                continue;
+            }
+            ++job.desc.completed_tiles;
+            ++steps;
+
+            if (job.desc.completed_tiles == job.desc.total_tiles) {
+                // Dependent row-collection barrier: re-check cancellation/revocation before publish
+                const bool revoked_at_barrier =
+                    job.desc.cancelled ||
+                    (asid_epochs_[job.desc.asid] != job.desc.admitted_epoch) ||
+                    (slot.occupied && ((slot.rights_mask & job.desc.required_rights) != job.desc.required_rights));
+                if (revoked_at_barrier) {
+                    finalize_job(job, GnoJobStatus::Cancelled, false);
+                } else {
+                    finalize_job(job, GnoJobStatus::Completed, true);
+                }
+            }
+        }
+        return steps;
+    }
+
+    uint32_t drain_scheduler() {
+        uint32_t total = 0;
+        while (uint32_t s = step_scheduler(64u)) total += s;
+        return total;
+    }
+
+    struct JobRecord {
+        GnoTileJobDesc desc{};
+        bool published = false;
+        std::vector<int64_t> output;
+    };
+
+    const JobRecord* find_completed_job(uint64_t job_id) const {
+        auto it = finished_jobs_.find(job_id);
+        return it == finished_jobs_.end() ? nullptr : &it->second;
+    }
+
+    // ========================================================================
+    // Phase D.6: GPU-Initiated Binary Command Ring Dispatch
+    // ========================================================================
+    uint32_t execute_command(GnoCommandEntry& cmd,
+                             const std::vector<uint8_t>* in_buf = nullptr,
+                             std::vector<uint8_t>* out_buf = nullptr,
+                             uint64_t* out_job_id = nullptr) {
+        if (cmd.abi_magic != kGnoAbiMagic || cmd.abi_version != kGnoAbiVersion || cmd.reserved != 0u) {
+            cmd.status = 1u;
+            return cmd.status;
+        }
+        try {
+            switch (static_cast<GnoOpcode>(cmd.opcode)) {
+                case GnoOpcode::Nop:
+                    cmd.status = 0u;
+                    return 0u;
+                case GnoOpcode::LoadRange: {
+                    if (!out_buf) { cmd.status = 2u; return 2u; }
+                    *out_buf = read_range(cmd.handle, cmd.asid, cmd.arg0, cmd.arg1);
+                    cmd.status = 0u;
+                    return 0u;
+                }
+                case GnoOpcode::StoreCowPage: {
+                    if (!in_buf) { cmd.status = 2u; return 2u; }
+                    (void)update_page_cow(cmd.handle, cmd.asid, uint32_t(cmd.arg0), *in_buf);
+                    cmd.status = 0u;
+                    return 0u;
+                }
+                case GnoOpcode::DirectMatvec: {
+                    if (!in_buf || !out_job_id) { cmd.status = 2u; return 2u; }
+                    *out_job_id = submit_matvec_job(cmd.handle, cmd.asid, uint32_t(cmd.arg0), *in_buf);
+                    cmd.status = 0u;
+                    return 0u;
+                }
+                case GnoOpcode::RevokeEpoch: {
+                    revoke_asid_epoch(cmd.asid);
+                    cmd.status = 0u;
+                    return 0u;
+                }
+                case GnoOpcode::CompactArena: {
+                    (void)compact_arena();
+                    cmd.status = 0u;
+                    return 0u;
+                }
+                case GnoOpcode::RetireObject: {
+                    retire_object(cmd.handle, cmd.asid);
+                    cmd.status = 0u;
+                    return 0u;
+                }
+                default:
+                    cmd.status = 3u;
+                    return 3u;
+            }
+        } catch (...) {
+            cmd.status = 4u;
+            return 4u;
+        }
+    }
+
+    // Inspection helpers
+    const GnoTelemetry& telemetry() const noexcept { return telemetry_; }
+    StorageArena::FragmentationStats arena_stats() const noexcept { return arena_.stats(); }
+    uint32_t current_asid_epoch(uint32_t asid) const {
+        if (asid >= kGnoMaxAsids) throw std::invalid_argument("invalid ASID");
+        return asid_epochs_[asid];
+    }
+    bool is_slot_permanently_retired(uint32_t slot_idx) const {
+        return slot_idx < kGnoMaxObjects && slots_[slot_idx].retired_forever;
+    }
+    uint32_t object_version(GnoHandle h, uint32_t asid) const {
+        return resolve_live_slot(h, asid, kGnoRightsNone).current_version->content_version;
+    }
+    uint32_t live_extent_count() const noexcept { return uint32_t(extents_.size()); }
+
+private:
+    struct ExtentRecord {
+        GnoExtentDesc desc{};
+        StorageArena::Extent arena_extent{};
+        bool has_arena_extent = false;
+        bool has_bit_program = false;
+        BitProgram program{};
+        uint32_t refcount = 0;
+    };
+
+    struct VersionSnapshot {
+        uint32_t content_version = 0;
+        uint32_t rows = 0;
+        uint32_t cols = 0;
+        uint64_t logical_bytes = 0;
+        std::vector<Model> models;
+        std::vector<uint8_t> types;
+        std::vector<uint64_t> page_extent_ids;
+        uint32_t pin_count = 0;
+    };
+
+    struct ObjectSlot {
+        uint32_t slot_index = 0;
+        uint32_t generation = 1u;
+        bool occupied = false;
+        bool retiring = false;
+        bool retired_forever = false;
+        uint32_t owner_asid = 0;
+        uint32_t rights_mask = 0;
+        uint32_t base_vpn = 0;
+        uint32_t num_pages = 0;
+        std::shared_ptr<VersionSnapshot> current_version;
+        std::vector<std::shared_ptr<VersionSnapshot>> versions;
+    };
+
+    struct ActiveJob {
+        bool active = false;
+        uint32_t slot_index = 0;
+        uint32_t base_vpn = 0;
+        GnoTileJobDesc desc{};
+        std::shared_ptr<VersionSnapshot> version;
+        std::vector<uint8_t> x;
+        std::vector<int64_t> prefix_x;
+        std::vector<int64_t> partial_y;
+    };
+
+    static uint32_t page_byte_len(uint64_t logical_bytes, uint32_t page_idx) noexcept {
+        const uint64_t off = uint64_t(page_idx) * kGnoPageSize;
+        return uint32_t(std::min<uint64_t>(kGnoPageSize, logical_bytes - off));
+    }
+
+    uint64_t alloc_extent_record(const uint8_t* payload, uint32_t comp_bytes,
+                                 uint32_t logical_bytes, uint32_t crc,
+                                 uint32_t content_version, uint32_t flags,
+                                 uint16_t model_slot, uint8_t codec_mode, uint8_t model_type,
+                                 bool has_prog, const BitProgram& prog) {
+        ExtentRecord rec{};
+        rec.desc.compressed_bytes = comp_bytes;
+        rec.desc.logical_bytes = logical_bytes;
+        rec.desc.crc32 = crc;
+        rec.desc.content_version = content_version;
+        rec.desc.flags = flags;
+        rec.desc.model_slot = model_slot;
+        rec.desc.codec_mode = codec_mode;
+        rec.desc.model_type = model_type;
+        rec.has_bit_program = has_prog;
+        rec.program = prog;
+        rec.refcount = 1u;
+
+        if (comp_bytes > 0u) {
+            std::vector<uint8_t> tmp(payload, payload + comp_bytes);
+            rec.arena_extent = arena_.allocate(tmp);
+            rec.has_arena_extent = true;
+            rec.desc.arena_offset = rec.arena_extent.offset;
+        } else {
+            rec.has_arena_extent = false;
+            rec.desc.arena_offset = 0u;
+        }
+
+        const uint64_t eid = next_extent_id_++;
+        extents_.emplace(eid, rec);
+        return eid;
+    }
+
+    void release_extent_ref(uint64_t eid) {
+        auto it = extents_.find(eid);
+        if (it == extents_.end()) return;
+        if (it->second.refcount > 1u) {
+            --it->second.refcount;
+            return;
+        }
+        if (it->second.has_arena_extent) {
+            arena_.release(it->second.arena_extent);
+        }
+        extents_.erase(it);
+    }
+
+    const ObjectSlot& resolve_live_slot(GnoHandle h, uint32_t asid, uint32_t req_rights) const {
+        if (!h.is_valid() || h.slot() >= kGnoMaxObjects || asid >= kGnoMaxAsids) {
+            ++telemetry_.stale_handle_rejections;
+            throw std::invalid_argument("invalid GNO handle or ASID");
+        }
+        const auto& slot = slots_[h.slot()];
+        if (!slot.occupied || slot.retiring || slot.retired_forever ||
+            slot.generation != h.generation() || slot.owner_asid != asid) {
+            ++telemetry_.stale_handle_rejections;
+            throw std::runtime_error("stale, retired, or unauthorized GNO handle");
+        }
+        if ((slot.rights_mask & req_rights) != req_rights) {
+            ++telemetry_.rights_rejections;
+            throw std::runtime_error("missing required GNO rights");
+        }
+        return slot;
+    }
+
+    ObjectSlot& resolve_live_slot_mut(GnoHandle h, uint32_t asid, uint32_t req_rights) {
+        (void)resolve_live_slot(h, asid, req_rights);
+        return slots_[h.slot()];
+    }
+
+    uint32_t find_free_vpn_range(uint32_t asid, uint32_t count, uint32_t requested) const {
+        auto is_free = [&](uint32_t start) {
+            if (start + count > kGnoPagesPerAsid) return false;
+            for (uint32_t p = 0; p < count; ++p) {
+                const auto* pte = get_pte_const(asid, start + p);
+                if (pte && pte->extent_id) return false;
+            }
+            return true;
+        };
+        if (requested != UINT32_MAX) {
+            return is_free(requested) ? requested : UINT32_MAX;
+        }
+        for (uint32_t start = 0; start + count <= kGnoPagesPerAsid; ) {
+            bool ok = true;
+            for (uint32_t p = 0; p < count; ++p) {
+                const auto* pte = get_pte_const(asid, start + p);
+                if (pte && pte->extent_id) {
+                    start = start + p + 1u;
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) return start;
+        }
+        return UINT32_MAX;
+    }
+
+    const GnoCvasPte* get_pte_const(uint32_t asid, uint32_t vpn) const noexcept {
+        const uint32_t l1 = vpn >> 6;
+        const uint32_t l2 = vpn & 63u;
+        if (!page_tables_[asid][l1]) return nullptr;
+        return &(*page_tables_[asid][l1])[l2];
+    }
+
+    GnoCvasPte* get_pte_mut(uint32_t asid, uint32_t vpn) {
+        const uint32_t l1 = vpn >> 6;
+        const uint32_t l2 = vpn & 63u;
+        if (!page_tables_[asid][l1]) {
+            page_tables_[asid][l1] = std::make_unique<std::array<GnoCvasPte, kGnoPtLevelSize>>();
+            page_tables_[asid][l1]->fill(GnoCvasPte{});
+        }
+        return &(*page_tables_[asid][l1])[l2];
+    }
+
+    void map_pte(uint32_t asid, uint32_t vpn, uint64_t eid, uint32_t epoch, uint32_t rights) {
+        auto* pte = get_pte_mut(asid, vpn);
+        pte->extent = extents_.at(eid).desc;
+        pte->extent_id = eid;
+        pte->asid_epoch = epoch;
+        pte->rights_mask = rights;
+    }
+
+    void unmap_pte(uint32_t asid, uint32_t vpn) {
+        auto* pte = get_pte_mut(asid, vpn);
+        *pte = GnoCvasPte{};
+    }
+
+    void invalidate_tlb_entry(uint32_t asid, uint32_t vpn) noexcept {
+        for (auto& e : tlb_) {
+            if (e.logical_bytes && e.asid == asid && e.vpn == vpn) {
+                e = GnoTlbEntry{};
+                return;
+            }
+        }
+    }
+
+    bool decode_extent_checked(uint64_t eid, const VersionSnapshot& ver,
+                               uint64_t page_addr, uint8_t* out) const {
+        const auto& rec = extents_.at(eid);
+        const uint8_t* ptr = rec.has_arena_extent ? arena_.data(rec.arena_extent) : nullptr;
+        const PageMeta meta{rec.desc.compressed_bytes, rec.desc.codec_mode, rec.desc.crc32};
+        const uint32_t len = rec.desc.logical_bytes;
+        if (!rec.desc.model_slot) {
+            if (len != rec.desc.compressed_bytes || !ptr) return false;
+            std::memcpy(out, ptr, len);
+            return crc32(out, len) == rec.desc.crc32;
+        }
+        const uint32_t mi = rec.desc.model_slot - 1u;
+        if (rec.desc.model_type == kCoordinateModel) {
+            return decode_coordinate(ver.models[mi], page_addr, ptr, meta, out, len);
+        }
+        return decode_page(ver.models[mi], ptr, meta, out, len);
+    }
+
+    // Exact direct evaluation of BitProgram over [p0, p1) mapped to columns [c0, c1)
+    // using O(1) prefix-sum interval differences, zero 4 KiB page decode.
+    static int64_t eval_bit_program_segment(const BitProgram& prog,
+                                            const std::vector<int64_t>& prefix_x,
+                                            uint32_t p0, uint32_t p1, uint32_t c0) noexcept {
+        int64_t acc = int64_t(prog.constant) * (prefix_x[c0 + (p1 - p0)] - prefix_x[c0]);
+        for (uint32_t k = 0; k < kPageBits; ++k) {
+            const int16_t coeff = prog.coefficient[k];
+            if (!coeff) continue;
+            const uint32_t half = 1u << k;
+            const uint32_t period = half << 1;
+            int64_t bit_sum = 0;
+            uint32_t base = (p0 / period) * period;
+            while (base < p1) {
+                const uint32_t lo = std::max(p0, base + half);
+                const uint32_t hi = std::min(p1, base + period);
+                if (lo < hi) {
+                    bit_sum += prefix_x[c0 + (hi - p0)] - prefix_x[c0 + (lo - p0)];
+                }
+                base += period;
+            }
+            acc += int64_t(coeff) * bit_sum;
+        }
+        return acc;
+    }
+
+    bool execute_page_tile(ActiveJob& job, uint32_t page_idx) {
+        const auto& ver = *job.version;
+        const uint64_t eid = ver.page_extent_ids[page_idx];
+        const auto& rec = extents_.at(eid);
+
+        // Exercise CVAS/TLB translation when object is still mapped (non-retiring)
+        if (!slots_[job.slot_index].retiring) {
+            GnoExtentDesc ext{};
+            (void)translate_vpn(job.desc.asid, job.base_vpn + page_idx, kGnoRightsCompute, ext);
+        }
+
+        const uint64_t p_start = uint64_t(page_idx) * kGnoPageSize;
+        const uint64_t p_end = p_start + rec.desc.logical_bytes;
+        const uint32_t first_row = uint32_t(p_start / ver.cols);
+        const uint32_t last_row = uint32_t((p_end - 1u) / ver.cols);
+
+        if (rec.has_bit_program && rec.desc.model_type == kCoordinateModel) {
+            // Direct compressed-domain execution (no 4 KiB plaintext allocation)
+            for (uint32_t r = first_row; r <= last_row; ++r) {
+                const uint64_t r_start = uint64_t(r) * ver.cols;
+                const uint64_t seg_lo = std::max(p_start, r_start);
+                const uint64_t seg_hi = std::min(p_end, r_start + ver.cols);
+                const uint32_t p0 = uint32_t(seg_lo - p_start);
+                const uint32_t p1 = uint32_t(seg_hi - p_start);
+                const uint32_t c0 = uint32_t(seg_lo - r_start);
+                job.partial_y[r] += eval_bit_program_segment(rec.program, job.prefix_x, p0, p1, c0);
+            }
+            // Apply sparse residual corrections directly from compressed arena bytes
+            if (rec.desc.compressed_bytes > 0u) {
+                const uint8_t* in = arena_.data(rec.arena_extent);
+                const uint32_t sz = rec.desc.compressed_bytes;
+                const uint32_t n = rec.desc.logical_bytes;
+                auto apply_corr = [&](uint32_t off, uint8_t xr) {
+                    const uint64_t gpos = p_start + off;
+                    const uint32_t r = uint32_t(gpos / ver.cols);
+                    const uint32_t c = uint32_t(gpos % ver.cols);
+                    const int pred_s = eval_bit_program(rec.program, off);
+                    const uint8_t pred_u = uint8_t(int8_t(pred_s));
+                    const int actual_s = signed_byte(uint8_t(pred_u ^ xr));
+                    job.partial_y[r] += int64_t(actual_s - pred_s) * int64_t(signed_byte(job.x[c]));
+                };
+                if (in[0] == kPatchList) {
+                    for (uint32_t pos = 1; pos + 2 < sz; pos += 3) {
+                        const uint32_t off = uint32_t(in[pos]) + 256u * uint32_t(in[pos + 1]);
+                        apply_corr(off, in[pos + 2]);
+                    }
+                } else if (in[0] == kPatchBitmap) {
+                    const uint32_t mask_bytes = (n + 7u) / 8u;
+                    uint32_t pos = 1u + mask_bytes;
+                    for (uint32_t off = 0; off < n; ++off) {
+                        if (in[1u + (off >> 3)] & (1u << (off & 7u))) {
+                            apply_corr(off, in[pos++]);
+                        }
+                    }
+                }
+            }
+            ++telemetry_.direct_tiles_executed;
+            return true;
+        }
+
+        // Checked page-decode fallback (raw, entropy, or unsupported nonlinear coordinate)
+        std::array<uint8_t, kGnoPageSize> page_buf{};
+        if (!decode_extent_checked(eid, ver, p_start, page_buf.data())) {
+            ++telemetry_.crc_rejections;
+            return false;
+        }
+        for (uint32_t r = first_row; r <= last_row; ++r) {
+            const uint64_t r_start = uint64_t(r) * ver.cols;
+            const uint64_t seg_lo = std::max(p_start, r_start);
+            const uint64_t seg_hi = std::min(p_end, r_start + ver.cols);
+            const uint32_t p0 = uint32_t(seg_lo - p_start);
+            const uint32_t c0 = uint32_t(seg_lo - r_start);
+            const uint32_t len = uint32_t(seg_hi - seg_lo);
+            int64_t acc = 0;
+            for (uint32_t i = 0; i < len; ++i) {
+                acc += int64_t(signed_byte(page_buf[p0 + i])) * int64_t(signed_byte(job.x[c0 + i]));
+            }
+            job.partial_y[r] += acc;
+        }
+        ++telemetry_.fallback_tiles_executed;
+        return true;
+    }
+
+    void finalize_job(ActiveJob& job, GnoJobStatus status, bool publish) {
+        job.desc.status = uint32_t(status);
+        JobRecord rec{};
+        rec.desc = job.desc;
+        rec.published = publish;
+        if (publish) {
+            rec.output = std::move(job.partial_y);
+            ++telemetry_.jobs_completed;
+        } else if (status == GnoJobStatus::Cancelled) {
+            ++telemetry_.jobs_cancelled;
+        }
+        finished_jobs_[job.desc.job_id] = std::move(rec);
+
+        // Unpin immutable version & trigger deferred reclamation if retiring/superseded
+        auto ver = job.version;
+        const uint32_t sidx = job.slot_index;
+        job = ActiveJob{};
+        if (ver && ver->pin_count > 0u) --ver->pin_count;
+
+        auto& slot = slots_[sidx];
+        reclaim_unpinned_versions(slot);
+        if (slot.retiring) try_finalize_retirement(slot);
+    }
+
+    void reclaim_unpinned_versions(ObjectSlot& slot) {
+        auto it = slot.versions.begin();
+        while (it != slot.versions.end()) {
+            const bool is_live_current = (!slot.retiring && (*it == slot.current_version));
+            if (!is_live_current && (*it)->pin_count == 0u) {
+                for (uint64_t eid : (*it)->page_extent_ids) release_extent_ref(eid);
+                it = slot.versions.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    void try_finalize_retirement(ObjectSlot& slot) {
+        reclaim_unpinned_versions(slot);
+        if (!slot.versions.empty()) return; // Still pinned by in-flight job(s)
+        slot.current_version.reset();
+        slot.occupied = false;
+        slot.retiring = false;
+        slot.rights_mask = 0u;
+        slot.num_pages = 0u;
+        if (slot.generation >= kGnoMaxGeneration) {
+            slot.retired_forever = true;
+            ++telemetry_.retired_slots_permanent;
+        } else {
+            ++slot.generation;
+        }
+    }
+
+    StorageArena arena_;
+    std::array<uint32_t, kGnoMaxAsids> asid_epochs_{};
+    std::array<std::array<std::unique_ptr<std::array<GnoCvasPte, kGnoPtLevelSize>>, kGnoPtLevelSize>,
+               kGnoMaxAsids>
+        page_tables_{};
+    std::array<GnoTlbEntry, kGnoTlbEntries> tlb_{};
+    uint64_t tlb_tick_ = 0;
+
+    std::array<ObjectSlot, kGnoMaxObjects> slots_{};
+    std::unordered_map<uint64_t, ExtentRecord> extents_;
+    uint64_t next_extent_id_ = 1u;
+
+    std::array<std::array<ActiveJob, kGnoSchedSlotsPerBand>, kGnoSchedBands> sched_bands_{};
+    uint64_t next_job_id_ = 1u;
+    std::unordered_map<uint64_t, JobRecord> finished_jobs_;
+
+    mutable GnoTelemetry telemetry_{};
+};
+
+} // namespace nse
