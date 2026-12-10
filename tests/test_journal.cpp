@@ -349,6 +349,77 @@ void failed_delta_append(){
     std::cout<<"adaptive journal: actual short delta pwrite, poisoning, recovery and retry PASS\n";
 }
 
+void compaction_and_failure_safety(){
+    Temp temp;const auto path=temp.path/"compact.nsej";
+    Bytes snap(2048,0x3c);
+    for(size_t i=0;i<snap.size();++i)snap[i]=uint8_t((i*17+5)&255);
+    {
+        nse::SnapshotJournal j(path,8192);
+        check(!j.compact(),"empty journal compact must be no-op");
+        j.append(snap);
+        check(!j.compact(),"single canonical record compact must be no-op");
+        for(unsigned step=0;step<8;++step){
+            snap[step*100]^=0xff;
+            j.append_delta(snap);
+        }
+        const uint64_t before_size=fs::file_size(path);
+        check(j.sequence()==9&&before_size>32+72+snap.size(),"pre-compaction history present");
+        check(j.compact(),"multi-record journal must compact");
+        const uint64_t expected_size=32+72+snap.size();
+        check(j.sequence()==1&&j.valid_end()==expected_size&&!j.repaired_tail()&&!j.poisoned(),
+              "post-compaction in-memory state");
+        check(fs::file_size(path)==expected_size,"post-compaction exact file size");
+        check(!j.compact(),"second consecutive compact must be no-op");
+        // Exclusive writer lock must remain active on the replaced inode.
+        rejects([&]{nse::SnapshotJournal other(path,8192);},"lock lost after compaction");
+        // Post-compaction appends (delta and full) must continue seamlessly.
+        snap[0]^=0x55;
+        j.append_delta(snap);
+        check(j.sequence()==2&&j.recover()==snap,"delta append after compaction");
+    }
+    // Reopen and verify wire format is canonical v1 full at record 1.
+    const auto wire=load(path);
+    check(get(wire,32+8,8)==1&&get(wire,32+28,4)==1,"compacted first record is canonical v1 full");
+    {
+        nse::SnapshotJournal reopened(path,8192);
+        check(reopened.sequence()==2&&reopened.recover()==snap&&!reopened.repaired_tail(),"reopen after compaction");
+    }
+    // Ensure no temporary compaction files remain in the parent directory.
+    size_t file_count=0;
+    for(const auto& entry:fs::directory_iterator(temp.path)){(void)entry;++file_count;}
+    check(file_count==1,"leftover temporary file after compaction");
+
+    // Pre-rename write failure (RLIMIT_FSIZE) must leave the original journal
+    // healthy, intact, and free of temporary files.
+    const uint64_t intact_size=fs::file_size(path);
+    const pid_t child=::fork();check(child>=0,"fork compact failure child");
+    if(child==0){
+        try{
+            struct rlimit limit{};
+            if(::getrlimit(RLIMIT_FSIZE,&limit)<0)_exit(21);
+            limit.rlim_cur=64; // smaller than 32+72+2048 so temp write fails with EFBIG
+            if(::setrlimit(RLIMIT_FSIZE,&limit)<0)_exit(22);
+            std::signal(SIGXFSZ,SIG_IGN);
+            nse::SnapshotJournal j(path,8192);
+            rejects([&]{j.compact();},"compact must fail when temp write hits EFBIG");
+            check(!j.poisoned()&&j.sequence()==2&&j.recover()==snap,
+                  "pre-rename compact failure must not poison or alter state");
+            _exit(0);
+        }catch(...){_exit(23);}
+    }
+    int status=0;check(::waitpid(child,&status,0)==child,"wait compact failure child");
+    check(WIFEXITED(status)&&WEXITSTATUS(status)==0,"compact failure child did not pass");
+    check(fs::file_size(path)==intact_size,"original journal altered on failed compact");
+    file_count=0;
+    for(const auto& entry:fs::directory_iterator(temp.path)){(void)entry;++file_count;}
+    check(file_count==1,"leftover temp file after failed compact");
+    {
+        nse::SnapshotJournal reopened(path,8192);
+        check(reopened.sequence()==2&&reopened.recover()==snap,"reopen after failed compact");
+    }
+    std::cout<<"journal compaction: exact v1 rewrite, lock continuity, post-compact delta and EFBIG rollback PASS\n";
+}
+
 void failed_append_poisoning(){
     Temp temp;const auto path=temp.path/"short-write";
     const pid_t child=::fork();check(child>=0,"fork failure-injection child");
@@ -389,7 +460,7 @@ void failed_append_poisoning(){
 
 int main(){
     try{
-        round_trip_and_lock();exhaustive_crash_prefixes();corruption_and_bounds();adaptive_delta();randomized_delta_chain();failed_delta_append();failed_append_poisoning();
+        round_trip_and_lock();exhaustive_crash_prefixes();corruption_and_bounds();adaptive_delta();randomized_delta_chain();failed_delta_append();compaction_and_failure_safety();failed_append_poisoning();
         std::cout<<"snapshot journal PASS\n";return 0;
     }catch(const std::exception& error){std::cerr<<"snapshot journal FAIL: "<<error.what()<<'\n';return 1;}
 }

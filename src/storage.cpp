@@ -343,6 +343,16 @@ void StorageService::erase(const StorageCapability& cap,uint32_t caller){
     slot.live=false;slot.owner=0;slot.current.reset();slot.access.clear();slot.retired=slot.generation==UINT32_MAX;
     commit(c,std::move(next));
 }
+bool StorageService::compact_journal(){
+    auto& c=healthy(control_);
+    if(!c.journal)return false;
+    try{
+        return c.journal->compact();
+    }catch(...){
+        if(c.journal->poisoned())c.poisoned=true;
+        throw;
+    }
+}
 std::shared_ptr<ComputeJob> StorageService::submit(const StorageCapability& cap,uint32_t caller,const std::vector<uint8_t>& x,DispatchOptions options){
     auto& c=healthy(control_);const auto& v=authorize(c,cap,caller,Compute).current;
     if(x.size()!=v->cols)throw std::invalid_argument("compute input shape mismatch");
