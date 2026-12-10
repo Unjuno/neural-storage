@@ -168,3 +168,14 @@ python3 tools/phase_d_eval.py ./build/nse_gno_os_bench .
 ```
 
 See [Phase D architecture, proofs, 10-workload evaluation, and H/T/D/C/U protocol](docs/gno-cvas-adapter.md) and [reproducible results](docs/gno-cvas-results.json). CPU functional simulation and hypothetical analytical GPU model only; no physical GPU timing claim.
+
+### Hybrid Multi-Codec CVAS & Direct Batched GEMM (Phase B/C/D)
+
+`include/nse/gno_hybrid_codec.h` extends `GnoCvasAdapter` with page-local `BlockLz` (16-deep hash-chain LZ77), `BytePlaneLz` (stride-2 de-interleaving for BF16/FP16), `SparsePage` (zero-skipping direct GEMM), and `ExactLowRankPage` (exact integer skeleton $D \cdot M = U V + \Delta$ with shared row-basis accounting), plus `admit_hybrid_object`, `submit_gemm_job` ($K \ge 1$), and `GnoOpcode::DirectGemm`.
+
+```sh
+./build/nse_gno_hybrid_cvas_tests
+python3 tools/phase_d_hybrid_eval.py ./build/nse_gno_hybrid_bench .
+```
+
+See [Hybrid Multi-Codec CVAS report](docs/gno-hybrid-cvas.md) and [reproducible results](docs/gno-hybrid-results.json).
