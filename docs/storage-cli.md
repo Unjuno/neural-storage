@@ -179,3 +179,13 @@ candidates, not measured GPU latency. See [route selection](dispatch.md).
 | D | PASS requires all byte/state/output comparisons and expected rejections. Any incorrect publication, version mix, recovery mismatch or overwrite is FAIL. Unrun hardware/concurrency behavior is UNCERTAIN. |
 | C | An apparent success could omit stale-version jobs, reuse a stale input summary, ignore permission epochs, hide metadata/old pinned allocations, or truncate a committed middle record instead of detecting corruption. |
 | U | Tested integer/state outcomes are exact but finite. The injected truncated append is a model of one fault boundary. Physical GPU execution, live OS integration, device failure distributions and timing uncertainty are not established. |
+
+### Opt-in adaptive journal writes
+
+Prefix a mutating command with `--delta` (for example,
+`nse_store --delta write JOURNAL ASID HANDLE OFFSET INPUT`) to allow a
+smaller checked replacement-run journal record. The first commit is full,
+and full fallback is automatic. The option applies to that invocation only;
+new readers can reopen either record format without a flag. Do not reopen
+a log containing v2 records with an older binary. See
+[format and validation](adaptive-journal-delta.md).

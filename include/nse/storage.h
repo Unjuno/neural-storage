@@ -31,6 +31,8 @@ struct StorageOptions {
     // selected logical working-set estimate (including input/output/scratch).
     // Zero disables retention. This is not a total process/VRAM memory cap.
     uint64_t max_prepared_cache_bytes=0;
+    // Opt in to journal record v2 deltas. Default writes remain v1-compatible.
+    bool journal_delta=false;
 };
 enum class JobStatus { Queued, Prepared, Computed, Completed, Cancelled, Failed };
 namespace storage_detail { struct Control;struct Job; }
@@ -85,6 +87,9 @@ public:
     StorageCapability grant(const StorageCapability&,uint32_t caller_asid,uint32_t target_asid,uint32_t rights);
     void revoke(const StorageCapability&,uint32_t caller_asid,uint32_t target_asid);
     void erase(const StorageCapability&,uint32_t caller_asid);
+    // Atomically compact the backing journal to a single canonical v1 record.
+    // Returns false for in-memory services or when already minimal.
+    bool compact_journal();
     std::shared_ptr<ComputeJob> submit(const StorageCapability&,uint32_t caller_asid,
                                        const std::vector<uint8_t>& input,DispatchOptions options={});
     uint64_t arena_used_bytes() const;

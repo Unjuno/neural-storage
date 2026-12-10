@@ -252,9 +252,9 @@ void limits_and_scheduler(){
     std::cout<<"storage limits: no partial publication, COW capacity and four-priority scheduling PASS\n";
 }
 
-void persistence_and_torn_commit(){
+void persistence_and_torn_commit(bool delta=false){
     TemporaryDirectory temp;const auto path=temp.path/"state.journal";
-    const auto configuration=options(8192,128,4,4);
+    auto configuration=options(8192,128,4,4);configuration.journal_delta=delta;
     std::vector<uint8_t> a(16,5),b(32,17),changed=a;changed[3]=255;
     StorageCapability old_a{},old_guest{},old_b{},current_c{};uint64_t sequence=0;
     {
@@ -506,7 +506,7 @@ void seeded_lifecycle_traces(){
 int main(){
     try{
         storage_roundtrip_and_cow();capability_lifecycle();limits_and_scheduler();
-        persistence_and_torn_commit();persisted_generation_retirement();compact_snapshot_and_cache();seeded_lifecycle_traces();
+        persistence_and_torn_commit();persistence_and_torn_commit(true);persisted_generation_retirement();compact_snapshot_and_cache();seeded_lifecycle_traces();
         std::cout<<"storage PASS\n";return 0;
     }catch(const std::exception& error){std::cerr<<"storage FAIL: "<<error.what()<<'\n';return 1;}
 }

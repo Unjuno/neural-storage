@@ -173,7 +173,10 @@ State deserialize(Control& c,const std::vector<uint8_t>& bytes){
 void commit(Control& c,State&& next){
     if(c.journal){
         const auto bytes=serialize(next);
-        try{c.journal->append(bytes);}catch(...){if(c.journal->poisoned())c.poisoned=true;throw;}
+        try{
+            if(c.options.journal_delta)c.journal->append_delta(bytes);
+            else c.journal->append(bytes);
+        }catch(...){if(c.journal->poisoned())c.poisoned=true;throw;}
     }
     c.state=std::move(next); // no allocation or fallible operation after fsync
     // Conservative invalidation on every successful mutation. In-flight
@@ -339,6 +342,16 @@ void StorageService::erase(const StorageCapability& cap,uint32_t caller){
     State next=c.state;auto& slot=next.slots[uint32_t(cap.handle)];
     slot.live=false;slot.owner=0;slot.current.reset();slot.access.clear();slot.retired=slot.generation==UINT32_MAX;
     commit(c,std::move(next));
+}
+bool StorageService::compact_journal(){
+    auto& c=healthy(control_);
+    if(!c.journal)return false;
+    try{
+        return c.journal->compact();
+    }catch(...){
+        if(c.journal->poisoned())c.poisoned=true;
+        throw;
+    }
 }
 std::shared_ptr<ComputeJob> StorageService::submit(const StorageCapability& cap,uint32_t caller,const std::vector<uint8_t>& x,DispatchOptions options){
     auto& c=healthy(control_);const auto& v=authorize(c,cap,caller,Compute).current;

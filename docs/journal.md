@@ -204,3 +204,11 @@ from the parent process's file-size limit.
 
 Sources: [implementation](../src/journal.cpp), [public API](../include/nse/journal.h),
 and [deterministic independent tests](../tests/test_journal.cpp).
+
+## Opt-in record version 2 extension
+
+The original record-version-1 contract above remains the default writer policy.
+The new reader also supports record version 2 (replacement-run deltas), selected
+explicitly with `append_delta`. See [adaptive journal records](adaptive-journal-delta.md)
+for the normative additional payload layout, bounds, checksums, compatibility
+and proof. Logs containing record version 2 require a new reader.

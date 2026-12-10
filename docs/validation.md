@@ -101,3 +101,16 @@ Preparation peaks, allocator capacity, process RSS and physical GPU VRAM are not
 included in logical-array figures. See [the derivation and H/T/D/C/U protocol](direct-compute.md)
 and [the reproducible counts](direct-work-results.csv).
 
+
+## 2026-12-10: adaptive replacement-run journal
+
+See [adaptive journal](adaptive-journal-delta.md) and
+[paired CLI results](journal-delta-results.jsonl). Local CPU-only
+CMake Release and ordinary Debug each passed all 25 CTest commands
+(43.16 s and 111.29 s respectively, serial CTest; timing not a workload
+performance benchmark). The journal test includes exhaustive new
+record suffix cuts, all single-byte-position bit flips, CRC-reframed
+malformed records, randomized mutation/replay and actual partial write
+failure. The service persistence suite exercises both full and delta
+writer policies. The new paired benchmark runs as a CTest at four
+updates per fixture. GPU and physical power-cut testing remain unverified.
