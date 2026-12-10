@@ -123,6 +123,49 @@ void test_page_cow_and_dedup(){
     std::cout<<"page CoW & dedup: O(K_dirty) pinning, cross-object dedup, zero-residual 0 B, GEMM cache PASS\n";
 }
 
+void test_page_pool_oom_rollback(){
+    // Verify that arena exhaustion inside PagePool::intern never corrupts
+    // unique_page_blocks() or leaks arena bytes across failed create/write.
+    std::mt19937 rng(9911);
+    nse::StorageOptions opt;
+    opt.arena_bytes=8192; // fits at most 2 incompressible 4 KiB pages
+    opt.max_logical_bytes=16384;
+    opt.enable_page_cow_dedup=true;
+
+    StorageService store(opt);
+    std::vector<uint8_t> one_page(4096);
+    for(auto& b:one_page)b=uint8_t(rng());
+    auto cap=store.create_bytes(one_page,16,256,1);
+    check(store.arena_used_bytes()==4096&&store.unique_page_blocks()==1,"initial 1-page arena accounting");
+
+    // Attempt to create a 2-page incompressible object (needs 8192 B; only 4096 B free).
+    std::vector<uint8_t> two_pages(8192);
+    for(auto& b:two_pages)b=uint8_t(rng());
+    rejects([&]{(void)store.create_bytes(two_pages,32,256,2);},"arena overflow on create_bytes must throw");
+    check(store.arena_used_bytes()==4096,"failed create_bytes must roll back partial page allocations");
+    check(store.unique_page_blocks()==1,"failed PagePool::intern must not decrement unique_page_blocks");
+    check(store.read(cap,1,0,one_page.size())==one_page,"existing object intact after OOM create");
+
+    // Fill remaining 4096 B, pin cap, then attempt a write that requires a 3rd page -> OOM.
+    std::vector<uint8_t> second_page(4096);
+    for(auto& b:second_page)b=uint8_t(rng());
+    auto cap2=store.create_bytes(second_page,16,256,2);
+    check(store.arena_used_bytes()==8192&&store.unique_page_blocks()==2,"2-page full arena accounting");
+
+    std::vector<uint8_t> x(256,1);
+    auto pinned=store.submit(cap,1,x);
+    rejects([&]{(void)store.write(cap,1,0,{uint8_t(one_page[0]^0xffu)});},"arena overflow on pinned write must throw");
+    check(store.arena_used_bytes()==8192,"failed write must preserve arena usage");
+    check(store.unique_page_blocks()==2,"failed write must preserve unique_page_blocks");
+    check(store.read(cap,1,0,one_page.size())==one_page,"pinned object intact after OOM write");
+    pinned->cancel();
+
+    store.erase(cap,1);
+    store.erase(cap2,2);
+    check(store.arena_used_bytes()==0&&store.unique_page_blocks()==0,"clean zero state after OOM recovery");
+    std::cout<<"page pool OOM rollback: exact unique_page_blocks and arena accounting PASS\n";
+}
+
 void test_hybrid_codec_and_persistence(){
     TempDir tmp;
     const auto jpath=tmp.path/"paged.journal";
@@ -221,6 +264,7 @@ void test_seeded_paged_lifecycle(){
 int main(){
     try{
         test_page_cow_and_dedup();
+        test_page_pool_oom_rollback();
         test_hybrid_codec_and_persistence();
         test_seeded_paged_lifecycle();
         std::cout<<"page cow dedup suite PASS\n";
