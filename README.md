@@ -157,3 +157,14 @@ See [algorithm, full derivation, bounds and validation](docs/direct-compute.md),
 ## Practical workload validation
 
 `./build/nse_workload_bench .` measures CPU service operations on checked-in source/docs and synthetic matrices, checks exact results, and reports timing ranges and encoded sizes. `python3 tools/cli_real_data.py ./build/nse_store .` verifies independent CLI processes and compares size against independently framed 4 KiB DEFLATE pages. Snapshot writer omits never-used trailing slot records; optional `StorageOptions::max_prepared_cache_bytes` retains one immutable prepared plan within a conservative logical charge. See [practical validation](docs/practical-validation.md). No GPU performance claim.
+
+## GPU-Native OS compressed virtual address space & flat POD ABI (Phase D.1–D.7)
+
+`include/nse/gno_abi.h` and `include/nse/gno_cvas.h` implement the flat POD C/device ABI (zero host pointers, explicit little-endian wire helpers, generation-tagged 64-bit capability handles with wrap-safe permanent slot retirement), a 16-ASID 64×64 Compressed Virtual Address Space (CVAS) with a 64-entry software TLB and ASID-epoch shootdown, refcounted page-granular Copy-on-Write (CoW) updates backed by `StorageArena` (Best-Fit + sliding compaction), a 4-band × 8-slot preemptive tile scheduler with pin-drain retirement and page-boundary cancellation, a GPU-initiated binary command ring, and an explicitly hypothetical analytical async I/O–compute overlap model.
+
+```sh
+./build/nse_gno_adapter_tests
+python3 tools/phase_d_eval.py ./build/nse_gno_os_bench .
+```
+
+See [Phase D architecture, proofs, 10-workload evaluation, and H/T/D/C/U protocol](docs/gno-cvas-adapter.md) and [reproducible results](docs/gno-cvas-results.json). CPU functional simulation and hypothetical analytical GPU model only; no physical GPU timing claim.
