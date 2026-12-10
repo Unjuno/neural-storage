@@ -326,7 +326,10 @@ PackedMatrix encode_bytes(const std::vector<uint8_t>& bytes,uint32_t rows,uint32
         if(!same_model(sampled,candidates[0].model))
             candidates.push_back({sampled,kCoordinateModel});
     }
-    // 3) Optional integer neural entropy (rANS) model trained on up to 4 leading pages.
+    // 3) Page-local Transform + fast LZ77 block codec (zero training cost,
+    // handles text, docs, OS metadata, FP16/BF16/INT8 tensors).
+    candidates.push_back({Model{},kBlockLzModel});
+    // 4) Optional integer neural entropy (rANS) model trained on up to 4 leading pages.
     if(enable_entropy){
         Model entropy{};
         const uint64_t limit=std::min<uint64_t>(page_count,4);
@@ -337,16 +340,19 @@ PackedMatrix encode_bytes(const std::vector<uint8_t>& bytes,uint32_t rows,uint32
         }
         candidates.push_back({entropy,kEntropyModel});
     }
-    const size_t M=candidates.size(); // at most 3
-    std::vector<std::array<uint32_t,4>> sizes(static_cast<size_t>(page_count));
+    const size_t M=candidates.size(); // at most 4
+    std::vector<std::array<uint32_t,5>> sizes(static_cast<size_t>(page_count));
     for(uint64_t p=0;p<page_count;++p){
         const uint64_t at=p*kPageSize;
         const auto n=uint32_t(std::min<uint64_t>(kPageSize,bytes.size()-at));
         sizes[size_t(p)][0]=n;
         for(size_t m=0;m<M;++m){
-            sizes[size_t(p)][m+1]=candidates[m].type==kCoordinateModel
-                ?score_coordinate(candidates[m].model,at,bytes.data()+at,n)
-                :score_page(candidates[m].model,bytes.data()+at,n);
+            if(candidates[m].type==kCoordinateModel)
+                sizes[size_t(p)][m+1]=score_coordinate(candidates[m].model,at,bytes.data()+at,n);
+            else if(candidates[m].type==kBlockLzModel)
+                sizes[size_t(p)][m+1]=score_block_lz(bytes.data()+at,n);
+            else
+                sizes[size_t(p)][m+1]=score_page(candidates[m].model,bytes.data()+at,n);
         }
     }
     uint64_t best_cost=bytes.size();
@@ -382,7 +388,9 @@ PackedMatrix encode_bytes(const std::vector<uint8_t>& bytes,uint32_t rows,uint32
         for(size_t m=0;m<chosen.models.size();++m){
             const auto meta=chosen.types[m]==kCoordinateModel
                 ?encode_coordinate(chosen.models[m],at,src,n,coded)
-                :encode_page(chosen.models[m],src,n,coded);
+                :(chosen.types[m]==kBlockLzModel
+                    ?encode_block_lz(src,n,coded)
+                    :encode_page(chosen.models[m],src,n,coded));
             if(meta.size<best_meta.size){
                 best_meta=meta;best_sel=uint32_t(m)+1;
                 if(meta.size)std::copy_n(coded,meta.size,best_buf);
@@ -503,7 +511,9 @@ StorageCapability StorageService::write(const StorageCapability& cap,uint32_t ca
                 for(uint32_t model=0;model<model_count;++model){
                     const auto candidate=version.metadata.types[model]==kCoordinateModel?
                         encode_coordinate(version.metadata.models[model],a.address,plain,a.length,coded):
-                        encode_page(version.metadata.models[model],plain,a.length,coded);
+                        (version.metadata.types[model]==kBlockLzModel?
+                            encode_block_lz(plain,a.length,coded):
+                            encode_page(version.metadata.models[model],plain,a.length,coded));
                     if(candidate.size<chosen.size){chosen=candidate;selector=model+1;std::copy_n(coded,chosen.size,best);}
                 }
                 v->metadata.pages.push_back({payload_bytes,chosen.size,selector,chosen.crc,0});
@@ -535,7 +545,9 @@ StorageCapability StorageService::write(const StorageCapability& cap,uint32_t ca
             for(uint32_t model=0;model<view.model_count;++model){
                 const auto candidate=view.types[model]==kCoordinateModel?
                     encode_coordinate(view.models[model],a.address,plain,a.length,coded):
-                    encode_page(view.models[model],plain,a.length,coded);
+                    (view.types[model]==kBlockLzModel?
+                        encode_block_lz(plain,a.length,coded):
+                        encode_page(view.models[model],plain,a.length,coded));
                 if(candidate.size<chosen.size){chosen=candidate;selector=model+1;std::copy_n(coded,chosen.size,best);}
             }
             updated.pages.push_back({updated.payload.size(),chosen.size,selector,chosen.crc,0});

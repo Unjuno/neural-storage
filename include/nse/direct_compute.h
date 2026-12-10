@@ -79,6 +79,7 @@ class PreparedMatvec {
             for(uint32_t i=0;i<a.length;++i)tile[i]=a.payload[i];
             return true;
         }
+        if(a.type==kBlockLzModel)return decode_block_lz_body(a.payload,a.meta,tile,a.length);
         if(a.type==kEntropyModel)return decode_page_body(*a.model,a.payload,a.meta,tile,a.length);
         PageHead heads[kBits];
         for(uint32_t b=0;b<kBits;++b)heads[b]=make_page_head(*a.model,b,a.address);

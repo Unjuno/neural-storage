@@ -36,7 +36,7 @@ inline MatvecPlan plan_matvec(uint32_t rows,uint32_t cols,uint64_t payload,uint3
 inline MatvecPlan plan_upload(const PackedMatrix& src,uint32_t rows,uint32_t cols){
     const auto v=src.view();
     if(!valid_packed_view(v,rows,cols))throw std::invalid_argument("invalid packed upload shape");
-    for(uint8_t t:src.types)if(t!=kEntropyModel&&t!=kCoordinateModel)
+    for(uint8_t t:src.types)if(t!=kEntropyModel&&t!=kCoordinateModel&&t!=kBlockLzModel)
         throw std::invalid_argument("invalid packed model type");
     uint64_t offset=0;
     for(uint64_t i=0;i<v.page_count;++i){

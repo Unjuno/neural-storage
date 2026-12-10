@@ -8,7 +8,7 @@
 #define NSE_COORD_HD
 #endif
 namespace nse {
-constexpr uint8_t kEntropyModel=0,kCoordinateModel=1;
+constexpr uint8_t kEntropyModel=0,kCoordinateModel=1,kBlockLzModel=2;
 // Eight threshold neurons, one bias and 24 signed low-address-bit features.
 // Same 200-int16 storage as the entropy model, but a different interpretation.
 NSE_COORD_HD inline int coordinate_feature(uint64_t address,uint32_t j) {
