@@ -14,7 +14,15 @@ namespace nse {
 enum class StructuredKind : uint8_t {
     Dense = 0,
     SparseCSR = 1,
-    ExactLowRank = 2
+    ExactLowRank = 2,
+    BytePlane = 3
+};
+
+enum class BytePlaneCodec : uint8_t {
+    Constant = 0,
+    SparseCSR = 1,
+    ExactLowRank = 2,
+    Dense = 3
 };
 
 enum StructuredFlag : uint8_t {
@@ -67,6 +75,16 @@ struct LowRankDescriptor {
 };
 static_assert(sizeof(LowRankDescriptor) == 48, "LowRankDescriptor ABI must be 48 bytes");
 static_assert(std::is_trivially_copyable_v<LowRankDescriptor>, "LowRankDescriptor must be trivially copyable");
+
+struct BytePlaneDescriptor {
+    uint8_t stride;          // 2 (BF16/FP16/INT16) or 4 (FP32/INT32)
+    uint8_t plane_codec[4];  // BytePlaneCodec per plane (unused entries 0)
+    int8_t const_val[4];     // Constant int8 value when plane_codec[s] == Constant, else 0
+    uint8_t reserved[7];     // Must be 0
+    uint32_t plane_bytes[4]; // Serialized byte length of plane s in payload (0 for Constant)
+};
+static_assert(sizeof(BytePlaneDescriptor) == 32, "BytePlaneDescriptor ABI must be 32 bytes");
+static_assert(std::is_trivially_copyable_v<BytePlaneDescriptor>, "BytePlaneDescriptor must be trivially copyable");
 
 namespace abi_detail {
 
@@ -139,6 +157,11 @@ inline std::vector<uint8_t> encode_header(StructuredBlobHeader h) {
     put_i64(buf, h.denominator);
     put_u64(buf, h.payload_bytes);
     put_u32(buf, h.payload_crc32);
+    // Wire layout strictly matches struct fields:
+    // [0..3] magic, [4..5] version, [6] kind, [7] flags, [8..11] rows, [12..15] cols,
+    // [16..19] rank, [20..23] nnz, [24..31] denominator, [32..39] payload_bytes,
+    // [40..43] payload_crc32, [44..47] header_crc32, [48..55] reserved0, [56..63] reserved1.
+    // header_crc32 covers bytes [0..43] (44 bytes). Reserved fields must be 0.
     const uint32_t hcrc = crc32(buf.data(), buf.size());
     put_u32(buf, hcrc);
     put_u64(buf, h.reserved0);
