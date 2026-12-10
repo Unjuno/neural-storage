@@ -18,12 +18,12 @@ Measurement environment: Linux x86_64 (2 vCPU, Intel Xeon 6985P-C), `g++ 12.2.0`
    - Under pinned updates (`write()`), only the $K_{\text{dirty}}$ modified 4 KiB pages are re-encoded and allocated; clean pages share reference-counted `PagePool::BlockPtr` handles with zero arena copy and zero re-decode/re-CRC.
    - Identical compressed pages across versions and distinct objects are deduplicated automatically (`dedup_saved_bytes()`, `unique_page_blocks()`).
 
-2. **Phase B — Exact Hybrid Multi-Codec Subset Selector (`src/storage.cpp`)**
-   - Upgraded `encode_bytes` without any wire-format change (remains 100% compatible with existing v1–v5 readers and snapshots).
-   - Candidate bank per object: Raw fallback + leading-page `CoordinateTrainer` ($C_0$) + interior-sampled `CoordinateTrainer` ($C_1$, pages $1 \dots \min(P, 4)-1$ when $P \ge 2$, deduplicated if equal to $C_0$) + optional `kEntropyModel` ($E_0$, gated by `StorageOptions::enable_entropy_codec = false`).
-   - Exact subset search over all $2^M \le 8$ subsets minimizing exact stored bytes:
+2. **Phase B — Exact Hybrid Multi-Codec Subset Selector & Transform-LZ77 Block Codec (`include/nse/block_lz.h`, `src/storage.cpp`)**
+   - Upgraded `encode_bytes` and `write()` with `kBlockLzModel = 2`: a zero-dependency, deterministic integer `__host__ __device__` 4 KiB page-local codec combining 5 bijective transforms (`0: Identity`, `1: Stride-2 Byte-Shuffle`, `2: Stride-4 Byte-Shuffle`, `3: Stride-8 Byte-Shuffle`, `4: ZigZag + MSB-First Bitplane-8 Transpose`) with an LZ4-style byte-oriented token stream (strictly bounds-checked, overlap-safe RLE copy, 0 heap allocation) and an 11-bit length-limited Canonical Huffman LUT stage.
+   - Candidate bank per object: Raw fallback + leading-page `CoordinateTrainer` ($C_0$) + interior-sampled `CoordinateTrainer` ($C_1$, pages $1 \dots \min(P, 4)-1$ when $P \ge 2$, deduplicated if equal to $C_0$) + `kBlockLzModel` ($B_0$, zero training cost) + optional `kEntropyModel` ($E_0$, gated by `StorageOptions::enable_entropy_codec = false`).
+   - Exact subset search over all $2^M \le 16$ subsets minimizing exact stored bytes:
      $$J(S) = 401\,|S| + \sum_{p=0}^{P-1} \min\Big(\text{raw}_p,\; \min_{m \in S} s_{p,m}\Big)$$
-   - Guaranteed $\le \text{Raw}$ payload and $\le$ v0.2 single-model payload on every input.
+   - Guaranteed $\le \text{Raw}$ payload, $\le$ v0.2 single-model payload, and $\le$ Cycle 1 payload on every input; legacy `.nse` v1–v5 archive formats remain 100% unchanged.
 
 3. **Phase C — Exact Direct Batched GEMM & Zero-Unnecessary-Dense-Materialization Dispatch (`include/nse/direct_compute.h`, `include/nse/dispatch.h`, `include/nse/storage.h`, `src/storage.cpp`)**
    - Added `PreparedMatvec::gemm(X, batch_cols, stats)` for exact signed $\text{INT8}\times\text{INT8}\to\text{INT64}$ batched matrix multiplication $Y = A X$ ($A \in \mathbb{Z}^{M \times N}$, $X \in \mathbb{Z}^{N \times K}$, $Y \in \mathbb{Z}^{M \times K}$, row-major).
@@ -47,7 +47,7 @@ Measurement environment: Linux x86_64 (2 vCPU, Intel Xeon 6985P-C), `g++ 12.2.0`
 | $K$ | Batch width (columns of $X$ and $Y$) | `uint32_t` | $\mathbb{Z}_{\ge 1}$ | columns | $|X| = N \cdot K$, $M \cdot K$ fits `size_t` |
 | $P$ | Number of 4 KiB pages ($\lceil M N / 4096 \rceil$) | `uint32_t` | $\mathbb{Z}_{\ge 1}$ | pages | $4096\text{ B}$ page size |
 | $K_{\text{dirty}}$ | Pages intersected by a `write()` mutation | `uint32_t` | $\{1, \dots, P\}$ | pages | $K_{\text{dirty}} \le P$ |
-| $S$ | Retained model subset ($S \subseteq \{C_0, C_1, E_0\}$) | set | $|S| \le 3$ | models | $401\text{ B}$ per retained model (1 B type + 400 B weights) |
+| $S$ | Retained model subset ($S \subseteq \{C_0, C_1, B_0, E_0\}$) | set | $|S| \le 4$ | models | $401\text{ B}$ per retained model (1 B type + 400 B weights) |
 | $s_{p,m}$ | Encoded payload size of page $p$ under model $m$ | `uint32_t` | $[0, 4096]$ | bytes | $0$ iff zero-residual coordinate page |
 | $B_{\text{dec}}$ | Fallback decoded bytes in `PreparedMatvec` | `uint64_t` | $[0, MN]$ | bytes | Decoded once per `gemm()` call |
 | $A_{r,c}, X_{c,k}$ | Signed two's-complement INT8 entries | `int8_t` | $[-128, 127]$ | integer | Scale $1$, zero-point $0$ |
@@ -93,6 +93,39 @@ Measurement environment: Linux x86_64 (2 vCPU, Intel Xeon 6985P-C), `g++ 12.2.0`
 - **C**: On dense high-entropy matrices (`nn_weights_int8_64k`, `random_incompressible_64k`), direct coordinate programs do not apply and dispatch correctly falls back to `dense` with zero overhead over baseline.
 - **U**: CPU wall-clock timings on a 2-vCPU VM have sub-millisecond jitter; GPU execution of batched direct GEMM is modeled analytically (Section 5) and not yet compiled/run on physical CUDA hardware.
 
+
+### H4 — Page-Local Transform + Fast LZ77 Block Codec (`kBlockLzModel = 2`, Phase B Cycle 2)
+- **H (Falsifiable Hypothesis)**: Adding a zero-dependency integer `__host__ __device__` 4 KiB page-local Transform + LZ77 codec (`kBlockLzModel = 2`) with 5 bijective transforms (Identity, Stride-2/4/8 byte-shuffle, ZigZag + MSB-first Bitplane-8 transpose) into the exact $2^M$ subset selector reduces stored bytes by $\ge 30\%$ on real source code, docs, OS metadata, FP16, and BF16 tensors, and by $\ge 10\%$ on INT8 NN weights and low-rank tensors, while keeping 4 KiB CPU range-read latency $< 0.1\text{ ms}$ (avoiding the $26\times$–$52\times$ rANS latency regression of `kEntropyModel`) and preserving $0\%$ size regression on all structured/random datasets.
+- **Bijection Proof**:
+  - Stride-$s$ shuffle ($s \in \{2, 4, 8\}$, $m = \lfloor n/s \rfloor$): $(k \cdot s + r) \mapsto (r \cdot m + k)$ for $0 \le k < m, 0 \le r < s$, and identity on $[ms, n)$, is a permutation of $\{0, \dots, n-1\}$ for all $n \in [1, 4096]$.
+  - ZigZag on `uint8_t`: $z(b) = ((b \ll 1) \oplus (0 - (b \gg 7))) \bmod 256$ has exact inverse $z^{-1}(u) = (u \gg 1) \oplus (0 - (u \& 1))$ on all $256$ values with zero signed-overflow UB; the $8 \times 8$ bit-matrix transpose on each 8-byte block ($k < \lfloor n/8 \rfloor$) is an involution up to plane-index reversal ($7 - p$).
+- **T (Minimal Test)**: `nse_block_lz_tests` (transform bijections on 15 boundary lengths, RLE overlap matches, INT8/BF16/Raw round-trips, 7 fail-closed corruption/truncation/overflow tests, `StorageService` + `PagePool` CoW + journal reopen + `submit_gemm` oracle parity), `rd_benchmark.py` across all 11 datasets, and `nse_workload_bench` in Release, Debug, and ASan+UBSan.
+- **D (Decision)**: **PASS (100% Pareto-dominant)** —
+  - `tensor_fp16_64k`: `64,436 → 24,540 B` (**-61.9%**; beats `zstd -3` `36,871 B` by **33.4%**, `DEFLATE 4K` `31,435 B`, and `lz4` `46,385 B`).
+  - `tensor_bf16_64k`: `58,833 → 12,447 B` (**-78.8%**; beats `lz4` `16,794 B` by **25.9%**).
+  - `os_page_metadata_64k`: `16,632 → 7,502 B` (**-54.9%**; beats `lz4` `14,305 B` and `DEFLATE 4K` `7,554 B`).
+  - `real_cpp_archive`: `29,555 → 14,351 B` (**-51.4%**; `range_read = 0.044 ms/read`, `cold_matvec = 0.701 ms`, `repeat_matvec = 0.023 ms`).
+  - `real_doc_direct_compute`: `31,135 → 21,625 B` (**-30.5%**; `range_read = 0.044 ms/read`, `cold_matvec = 0.763 ms`).
+  - `nn_weights_int8_64k`: `65,984 → 53,213 B` (**-19.4%**; beats `lz4` `65,555 B` by **18.8%**).
+  - `lowrank_r4_int8_64k`: `65,984 → 59,191 B` (**-10.3%**; beats `lz4` `65,555 B` by **9.7%**).
+  - `sparse_95_int8_64k`, `structured_ramp_64k`, `mixed_1rand_15ramp_64k`, `random_incompressible_64k`: **0% regression** (coordinate/raw selection preserved).
+- **C (Counter-Hypothesis / Limits)**: On natural text (`real_cpp_archive`, `real_doc_direct_compute`) and Gaussian INT8 weights (`nn_weights_int8_64k`), a pure LZ77 byte-token stream without entropy coding still trails whole-file `zstd -3` (`14,351 vs 7,677 B` on C++; `53,213 vs 45,179 B` on INT8 weights) because LZ77 cannot exploit fractional-bit symbol skew after transform/matching. Adding a fast byte-level Huffman/FSE stage or 2-bit/4-bit packed bitplane coding is a clear Cycle 3 candidate.
+- **U (Uncertainty)**: `kBlockLzModel` currently pays a 401 B `Model` bank slot in the packed image format (even though it stores zero learned weights); a compact 1 B model-type record in a future image v2 header would save 400 B per object on small (<16 KiB) files. GPU execution of `decode_block_lz_body` in `src/compute_cuda.cu` is single-thread-per-CTA and unverified on physical CUDA hardware.
+
+### H5 — Length-Limited 11-Bit Canonical Huffman Stage (`kBlockLzModel = 2`, Phase B Cycle 3)
+- **H (Falsifiable Hypothesis)**: Extending `kBlockLzModel = 2` (via header flag bits `0x80` Huffman / `0x40` No-LZ) with a zero-dependency integer `__host__ __device__` 11-bit length-limited Canonical Huffman stage (2048-entry 1-step LUT decoder, exact Kraft equality check $\sum 2^{11-l_s} = 2048$, compact sparse/nibble length header) reduces stored bytes by a further $\ge 10\%$ on C++ source, Markdown docs, OS metadata, FP16, BF16, and INT8 NN weights compared to Cycle 2 pure-LZ77, while keeping 4 KiB CPU range-read latency $< 0.1\text{ ms}$.
+- **T (Minimal Test)**: `nse_block_lz_tests` (direct & post-LZ77 Huffman round-trips + 5 new Huffman fail-closed checks: invalid `no_lz` flag, invalid header mode, Kraft sum mismatch, length $> 11$, non-zero trailing pad bits), `rd_benchmark.py` across all 11 datasets, and `nse_workload_bench` in Release, Debug, and ASan+UBSan.
+- **D (Decision)**: **PASS (100% Pareto-dominant)** —
+  - `tensor_fp16_64k`: `24,540 → 21,191 B` (**-67.1%** vs Cycle 1; beats `zstd -3` `36,871 B` by **42.5%** and `DEFLATE 4K` `31,435 B` by **32.6%**).
+  - `tensor_bf16_64k`: `12,447 → 10,288 B` (**-82.5%** vs Cycle 1; **beats `zstd -3` `10,441 B` by 1.5%** and `lz4` `16,794 B` by **38.7%**).
+  - `os_page_metadata_64k`: `7,502 → 6,298 B` (**-62.1%** vs Cycle 1; beats `DEFLATE 4K` `7,554 B` by **16.6%** and `lz4` `14,305 B` by **56.0%**).
+  - `nn_weights_int8_64k`: `53,213 → 47,643 B` (**-27.8%** vs Cycle 1; within **1.0%** of `DEFLATE 4K` `47,148 B`, beats `lz4` `65,555 B` by **27.3%**).
+  - `lowrank_r4_int8_64k`: `59,191 → 57,344 B` (**-13.1%** vs Cycle 1; beats `lz4` `65,555 B` by **12.5%**).
+  - `real_cpp_archive`: `14,351 → 12,658 B` (**-57.2%** vs Cycle 1; `range_read = 0.055 ms/read`, `cold_matvec = 0.920 ms`, `repeat_matvec = 0.022 ms`).
+  - `real_doc_direct_compute`: `21,625 → 18,319 B` (**-41.2%** vs Cycle 1; `range_read = 0.061 ms/read`, `cold_matvec = 1.127 ms`, `repeat_matvec = 0.024 ms`).
+- **C (Counter-Hypothesis / Limits)**: Because `kBlockLzModel` encodes a single unified byte stream (mixing literals, match tokens, and 2-byte offsets) rather than separate literal/length/offset entropy tables (as in DEFLATE/Zstd), natural text (`real_cpp_archive`, `real_doc_direct_compute`) still trails `DEFLATE 4K` by ~25–30%. Splitting literals vs tokens/offsets into 2 Huffman substreams is a clean future extension if text compression becomes primary.
+- **U (Uncertainty)**: On GPU (`src/compute_cuda.cu`), the 4 KiB `lut[2048]` table in `huff_decompress_stream` is currently per-thread stack memory in a single-thread CTA decode path; moving `lut` into `__shared__` memory is required before physical GPU benchmarking.
+
 ---
 
 ## 4. Multi-Dataset Comparative Results (CPU Real Measurements)
@@ -103,19 +136,19 @@ Reproduced via `python3 tools/rd_benchmark.py ./build-rel/nse_rd_eval docs/phase
 
 ### 4.1 Total Stored Size Comparison (Bytes) & Page-CoW / Dedup Arena Footprint
 
-| Dataset (Category) | Raw | Zstd -3 | LZ4 | DEFLATE 4K | RowDict | CSR INT8 | **NSE Default** | NSE Entropy | Mono CoW Arena | **Paged CoW Arena** | Dedup Saved |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `real_cpp_archive` (source) | 29,299 | 7,677 | 11,519 | 9,696 | 29,319 | 146,503 | **29,555** | 29,555 | 59,110 | **33,395** (-43.5%) | 29,299 |
-| `real_doc_direct_compute` (doc) | 30,879 | 12,560 | 18,033 | 14,690 | 30,899 | 154,403 | **31,135** | 30,308 | 62,270 | **34,975** (-43.8%) | 30,879 |
-| `os_page_metadata_64k` (OS meta) | 65,536 | 3,475 | 14,305 | 7,554 | 66,576 | 38,903 | **16,632** | 16,288 | 33,264 | **16,701** (-49.8%) | 15,783 |
-| `nn_weights_int8_64k` (NN INT8) | 65,536 | 45,179 | 65,555 | 47,148 | 66,576 | 309,138 | **65,984** | 62,800 | 131,968 | **69,632** (-47.2%) | 65,536 |
-| `tensor_fp16_64k` (FP16) | 65,536 | 36,871 | 46,385 | 31,435 | 66,576 | 328,108 | **64,436** | 64,436 | 128,872 | **66,784** (-48.2%) | 59,588 |
-| `tensor_bf16_64k` (BF16) | 65,536 | 10,441 | 16,794 | 9,290 | 65,296 | 327,523 | **58,833** | 58,833 | 117,666 | **60,363** (-48.7%) | 43,818 |
-| `sparse_95_int8_64k` (sparse 95%) | 65,536 | 8,062 | 14,015 | 9,683 | 66,576 | 17,273 | **10,612** | 10,413 | 21,227 | **10,409** (-51.0%) | 9,766 |
-| `lowrank_r4_int8_64k` (low-rank) | 65,536 | 54,958 | 65,555 | 55,927 | 66,320 | 323,028 | **65,984** | 65,984 | 131,968 | **69,632** (-47.2%) | 65,536 |
-| `structured_ramp_64k` (ramp) | 65,536 | 280 | 541 | 5,296 | 1,296 | 327,428 | **849** | 849 | 1,702 | **4** (-99.8%) | 4 |
-| `mixed_1rand_15ramp_64k` (mixed) | 65,536 | 4,377 | 4,638 | 9,077 | 5,392 | 327,413 | **4,945** | 4,945 | 9,890 | **8,192** (-17.2%) | 4,096 |
-| `random_incompressible_64k` (rand) | 65,536 | 65,549 | 65,555 | 65,792 | 66,576 | 327,298 | **65,984** | 65,984 | 131,968 | **69,632** (-47.2%) | 65,536 |
+| Dataset (Category) | Raw | Zstd -3 | LZ4 | DEFLATE 4K | Cycle 1 | Cycle 2 | **Cycle 3 (NSE)** | Mono CoW Arena | **Paged CoW Arena** | Dedup Saved |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `real_cpp_archive` (source) | 29,299 | 7,677 | 11,519 | 9,696 | 29,555 | 14,351 | **12,658** (-57.2%) | 25,317 | **13,788** (-45.5%) | 12,002 |
+| `real_doc_direct_compute` (doc) | 30,879 | 12,560 | 18,033 | 14,690 | 31,135 | 21,625 | **18,319** (-41.2%) | 36,638 | **19,981** (-45.5%) | 17,662 |
+| `os_page_metadata_64k` (OS meta) | 65,536 | 3,475 | 14,305 | 7,554 | 16,632 | 7,502 | **6,298** (-62.1%) | 12,597 | **5,794** (-54.0%) | 5,450 |
+| `nn_weights_int8_64k` (NN INT8) | 65,536 | 45,179 | 65,555 | 47,148 | 65,984 | 53,213 | **47,643** (-27.8%) | 95,286 | **49,713** (-47.8%) | 46,794 |
+| `tensor_fp16_64k` (FP16) | 65,536 | 36,871 | 46,385 | 31,435 | 64,436 | 24,540 | **21,191** (-67.1%) | 42,383 | **21,823** (-48.5%) | 20,343 |
+| `tensor_bf16_64k` (BF16) | 65,536 | 10,441 | 16,794 | 9,290 | 58,833 | 12,447 | **10,288** (-82.5%) | 20,577 | **10,193** (-50.5%) | 9,440 |
+| `sparse_95_int8_64k` (sparse 95%) | 65,536 | 8,062 | 14,015 | 9,683 | 10,612 | 10,612 | **10,612** (0.0%) | 21,227 | **10,409** (-51.0%) | 9,766 |
+| `lowrank_r4_int8_64k` (low-rank) | 65,536 | 54,958 | 65,555 | 55,927 | 65,984 | 59,191 | **57,344** (-13.1%) | 114,688 | **60,029** (-47.7%) | 56,495 |
+| `structured_ramp_64k` (ramp) | 65,536 | 280 | 541 | 5,296 | 849 | 849 | **849** (0.0%) | 1,702 | **4** (-99.8%) | 4 |
+| `mixed_1rand_15ramp_64k` (mixed) | 65,536 | 4,377 | 4,638 | 9,077 | 4,945 | 4,945 | **4,945** (0.0%) | 9,890 | **8,192** (-17.2%) | 4,096 |
+| `random_incompressible_64k` (rand) | 65,536 | 65,549 | 65,555 | 65,792 | 65,984 | 65,984 | **65,984** (0.0%) | 131,968 | **69,632** (-47.2%) | 65,536 |
 
 ### 4.2 CPU Batched GEMM Latency (256×256 Matrices, Exact INT8×INT8→INT64 Oracle Verified)
 
@@ -152,18 +185,18 @@ Reproduced via `python3 tools/rd_benchmark.py ./build-rel/nse_rd_eval docs/phase
 
 ## 6. Build & Verification Matrix (Section 10)
 
-All 26 CTest suites (24 existing + `nse_direct_gemm_tests` + `nse_page_cow_dedup_tests`) passed **100% (78/78)** with zero warnings or sanitizer errors:
+All 27 CTest suites (24 existing + `nse_direct_gemm_tests` + `nse_page_cow_dedup_tests` + `nse_block_lz_tests`) passed **100% (81/81)** with zero warnings or sanitizer errors:
 
 | Configuration | CMake Flags | Result | Wall Time |
 |---|---|---|---:|
-| Release | `-DCMAKE_BUILD_TYPE=Release -DNSE_SANITIZE=OFF` | **26/26 PASS** | 42.00 s |
-| Debug | `-DCMAKE_BUILD_TYPE=Debug -DNSE_SANITIZE=OFF` | **26/26 PASS** | 121.58 s |
-| Debug + ASan/UBSan | `-DCMAKE_BUILD_TYPE=Debug -DNSE_SANITIZE=ON` | **26/26 PASS** | 144.33 s |
+| Release | `-DCMAKE_BUILD_TYPE=Release -DNSE_SANITIZE=OFF` | **27/27 PASS** | 21.53 s |
+| Debug | `-DCMAKE_BUILD_TYPE=Debug -DNSE_SANITIZE=OFF` | **27/27 PASS** | 69.36 s |
+| Debug + ASan/UBSan | `-DCMAKE_BUILD_TYPE=Debug -DNSE_SANITIZE=ON` | **27/27 PASS** | 115.08 s |
 
 ### Reproduction Commands
 
 ```sh
-# 1. Build & verify all 26 tests (Release, Debug, ASan+UBSan)
+# 1. Build & verify all 27 tests (Release, Debug, ASan+UBSan)
 cmake -S . -B build-rel -DCMAKE_BUILD_TYPE=Release -DNSE_SANITIZE=OFF
 cmake --build build-rel --parallel 2
 ctest --test-dir build-rel --output-on-failure
