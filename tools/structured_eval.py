@@ -124,6 +124,8 @@ def main():
             candidates = [rec["raw_bytes"], rec["sparse_bytes"], rec["nse_v5_bytes"]]
             if rec["lowrank_ok"] and rec["lowrank_bytes"] > 0:
                 candidates.append(rec["lowrank_bytes"])
+            if rec.get("byte_plane_ok") and rec.get("byte_plane_bytes", 0) > 0:
+                candidates.append(rec["byte_plane_bytes"])
             rec["nse_best_lossless_bytes"] = min(candidates)
             rec["cpu_speedup_k16"] = round(rec["cpu_dense_k16_ms"] / max(1e-9, rec["cpu_auto_k16_ms"]), 3)
             rec["mac_reduction_k16"] = round(rec["dense_macs_k16"] / max(1, rec["effective_macs_k16"]), 3)
@@ -137,11 +139,12 @@ def main():
     out_json.write_text(json.dumps(report, indent=2) + "\n")
 
     # Print concise summary table
-    print(f"{'Split':5} {'Name':24} {'Raw':>6} {'zstd':>6} {'lz4':>6} {'z4K':>6} {'v5':>6} {'SpCSR':>6} {'LowRk':>6} {'Route':13} {'MACx':>6} {'CPU16x':>6}")
+    print(f"{'Split':5} {'Name':24} {'Raw':>6} {'zstd':>6} {'z4K':>6} {'v5':>6} {'SpCSR':>6} {'LowRk':>6} {'BPln':>6} {'Route':13} {'MACx':>6} {'CPU16x':>6}")
     for r in rows:
         lr_s = str(r["lowrank_bytes"]) if r["lowrank_ok"] else "-"
-        print(f"{r['split']:5} {r['name']:24} {r['raw_bytes']:6d} {r['zstd_bytes']:6d} {r['lz4_bytes']:6d} "
-              f"{r['zlib_4k_framed_bytes']:6d} {r['nse_v5_bytes']:6d} {r['sparse_bytes']:6d} {lr_s:>6} "
+        bp_s = str(r["byte_plane_bytes"]) if r.get("byte_plane_ok") else "-"
+        print(f"{r['split']:5} {r['name']:24} {r['raw_bytes']:6d} {r['zstd_bytes']:6d} "
+              f"{r['zlib_4k_framed_bytes']:6d} {r['nse_v5_bytes']:6d} {r['sparse_bytes']:6d} {lr_s:>6} {bp_s:>6} "
               f"{r['selected_route']:13} {r['mac_reduction_k16']:6.1f} {r['cpu_speedup_k16']:6.2f}")
 
 

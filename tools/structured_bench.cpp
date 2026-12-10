@@ -132,6 +132,20 @@ std::vector<uint8_t> make_bf16_lowrank_tensor(uint32_t M, uint32_t N, uint32_t s
     return a;
 }
 
+// INT32-like tensor / OS counter table (4 bytes/element: upper 2 bytes zero, byte 2 sparse, byte 3 low-rank)
+std::vector<uint8_t> make_int32_structured_tensor(uint32_t M, uint32_t N, uint32_t seed) {
+    std::mt19937 rng(seed);
+    std::vector<uint8_t> a(size_t(M) * N, 0);
+    auto low = make_lowrank(M, N / 4, 2, 3, 3, 0.01, seed);
+    for (uint32_t i = 0; i < M; ++i) {
+        for (uint32_t j = 0; j < N / 4; ++j) {
+            if ((rng() % 25) == 0) a[size_t(i) * N + 4 * j + 2] = uint8_t(1 + (rng() % 15));
+            a[size_t(i) * N + 4 * j + 3] = low[size_t(i) * (N / 4) + j];
+        }
+    }
+    return a;
+}
+
 struct Case {
     std::string split;
     std::string name;
@@ -159,6 +173,11 @@ void eval_case(const Case& c, const fs::path& dump_dir) {
     const uint32_t lr_res_nnz = has_lr ? lr.nnz_residual() : 0;
     const int64_t lr_denom = has_lr ? lr.denominator() : 0;
 
+    nse::BytePlaneMatrix bp_mat;
+    const bool has_bp = nse::BytePlaneMatrix::try_encode(c.data.data(), c.rows, c.cols, bp_mat, 8, 16);
+    const uint64_t bp_bytes = has_bp ? bp_mat.serialized_bytes() : 0;
+    const uint32_t bp_stride = has_bp ? bp_mat.stride() : 0;
+
     // Evaluate batch K = 1 and K = 16
     constexpr uint32_t kBatch = 16;
     std::mt19937 rng(20261210u);
@@ -174,13 +193,13 @@ void eval_case(const Case& c, const fs::path& dump_dir) {
         std::unique_ptr<nse::StructuredDispatch> ptr;
         prep_ms = timed_ms([&] {
             ptr = std::make_unique<nse::StructuredDispatch>(
-                nse::StructuredDispatch::prepare_raw(c.data, c.rows, c.cols, {UINT64_MAX, kBatch, 8, true, true}));
+                nse::StructuredDispatch::prepare_raw(c.data, c.rows, c.cols, {UINT64_MAX, kBatch, 8, true, true, true}));
         });
         return std::move(*ptr);
     }();
 
     // Measure hot GEMM K=16 (median of 5 runs) vs Dense baseline
-    auto sd_dense = nse::StructuredDispatch::prepare_raw(c.data, c.rows, c.cols, {UINT64_MAX, kBatch, 8, false, false});
+    auto sd_dense = nse::StructuredDispatch::prepare_raw(c.data, c.rows, c.cols, {UINT64_MAX, kBatch, 8, false, false, false});
     std::vector<double> t_auto16, t_dense16, t_auto1, t_dense1;
     nse::StructuredGemmStats st16{};
     for (int rep = 0; rep < 5; ++rep) {
@@ -213,6 +232,9 @@ void eval_case(const Case& c, const fs::path& dump_dir) {
               << ",\"lowrank_rank\":" << lr_rank
               << ",\"lowrank_res_nnz\":" << lr_res_nnz
               << ",\"lowrank_denom\":" << lr_denom
+              << ",\"byte_plane_ok\":" << (has_bp ? "true" : "false")
+              << ",\"byte_plane_bytes\":" << bp_bytes
+              << ",\"byte_plane_stride\":" << bp_stride
               << ",\"selected_route\":\"" << nse::structured_route_name(sd16.route()) << "\""
               << ",\"selected_stored_bytes\":" << sd16.stored_bytes()
               << ",\"selected_working_bytes\":" << sd16.working_bytes()
@@ -273,6 +295,7 @@ int main(int argc, char** argv) {
         cases.push_back({"test", "nn_lowrank_r6_test", "lowrank_nn_weights", 256, 256, make_lowrank(256, 256, 6, 2, 2, 0.0, 9005)});
         cases.push_back({"test", "nn_lora_r4_out3_test", "lowrank_outlier_nn", 256, 256, make_lowrank(256, 256, 4, 3, 3, 0.03, 9006)});
         cases.push_back({"test", "bf16_structured_test", "bf16_tensor", 256, 256, make_bf16_lowrank_tensor(256, 256, 9007)});
+        cases.push_back({"test", "int32_structured_test", "int32_tensor", 256, 256, make_int32_structured_tensor(256, 256, 9010)});
         cases.push_back({"test", "nn_dense_gauss_test", "dense_nn_negative", 256, 256, make_dense_gaussian_nn(256, 256, 9008)});
         {
             std::mt19937 rng(9009);
