@@ -44,6 +44,14 @@ constexpr uint32_t kGnoExtentValid = 1u << 0;
 constexpr uint32_t kGnoExtentCowShared = 1u << 1;
 constexpr uint32_t kGnoExtentDirectCompiled = 1u << 2;
 
+// Page-local codec modes stored in GnoExtentDesc::codec_mode (backward-compatible with kRaw/kNeural)
+constexpr uint8_t kGnoCodecRaw = 0u;
+constexpr uint8_t kGnoCodecNeural = 1u;
+constexpr uint8_t kGnoCodecBlockLz = 2u;
+constexpr uint8_t kGnoCodecBytePlaneLz = 3u;
+constexpr uint8_t kGnoCodecSparsePage = 4u;
+constexpr uint8_t kGnoCodecLowRankPage = 5u;
+
 // Tensor element type / layout constants
 constexpr uint16_t kGnoElemInt8 = 1u;
 constexpr uint16_t kGnoLayoutRowMajor = 1u;
@@ -66,7 +74,8 @@ enum class GnoOpcode : uint32_t {
     DirectMatvec = 3,
     RevokeEpoch = 4,
     CompactArena = 5,
-    RetireObject = 6
+    RetireObject = 6,
+    DirectGemm = 7
 };
 
 // 64-bit generation-tagged capability handle matching GNO-MM v3.8:
@@ -97,9 +106,9 @@ struct GnoExtentDesc {
     uint32_t crc32;            // CRC-32 of uncompressed logical bytes
     uint32_t content_version;  // Immutable content version this extent belongs to
     uint32_t flags;            // kGnoExtent* bitmask
-    uint16_t model_slot;       // 0 = raw, 1..N = 1-based model index
-    uint8_t codec_mode;        // 0 = kRaw, 1 = kNeural
-    uint8_t model_type;        // 0 = kEntropyModel, 1 = kCoordinateModel
+    uint16_t model_slot;       // 0 = raw/non-neural, 1..N = 1-based model index
+    uint8_t codec_mode;        // kGnoCodec* (0=Raw, 1=Neural, 2=BlockLz, 3=BytePlaneLz, 4=SparsePage, 5=LowRankPage)
+    uint8_t model_type;        // 0 = kEntropyModel, 1 = kCoordinateModel (when codec_mode == kGnoCodecNeural)
 };
 static_assert(sizeof(GnoExtentDesc) == 32, "GnoExtentDesc ABI size");
 static_assert(alignof(GnoExtentDesc) == 8, "GnoExtentDesc ABI align");
@@ -173,7 +182,7 @@ static_assert(alignof(GnoTileJobDesc) == 8, "GnoTileJobDesc ABI align");
 static_assert(std::is_standard_layout<GnoTileJobDesc>::value && std::is_trivially_copyable<GnoTileJobDesc>::value,
               "GnoTileJobDesc must be flat POD");
 
-// GPU-initiated binary command ring entry (64 B, matching GNO-SELF stride).
+// GPU-initiated binary command ring entry (56 B flat POD).
 struct GnoCommandEntry {
     uint32_t abi_magic;     // Must equal kGnoAbiMagic
     uint32_t abi_version;   // Must equal kGnoAbiVersion
@@ -181,7 +190,7 @@ struct GnoCommandEntry {
     uint32_t asid;
     GnoHandle handle;
     uint64_t arg0;          // e.g. byte offset / page index / priority band
-    uint64_t arg1;          // e.g. byte length / flags
+    uint64_t arg1;          // e.g. byte length / batch_cols / flags
     uint64_t arg2;          // e.g. auxiliary parameter
     uint32_t status;        // 0 = OK, nonzero = error code
     uint32_t reserved;      // Must be 0

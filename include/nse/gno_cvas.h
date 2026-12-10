@@ -3,6 +3,7 @@
 #include "compute.h"
 #include "coordinate.h"
 #include "gno_abi.h"
+#include "gno_hybrid_codec.h"
 #include "storage_arena.h"
 #include <algorithm>
 #include <array>
@@ -33,6 +34,9 @@ struct GnoTelemetry {
     uint64_t stale_handle_rejections = 0;
     uint64_t crc_rejections = 0;
     uint64_t direct_tiles_executed = 0;
+    uint64_t direct_neural_tiles = 0;
+    uint64_t direct_sparse_tiles = 0;
+    uint64_t direct_lowrank_tiles = 0;
     uint64_t fallback_tiles_executed = 0;
     uint64_t jobs_submitted = 0;
     uint64_t jobs_completed = 0;
@@ -282,6 +286,284 @@ public:
         auto& slot = slots_[slot_idx];
         slot.occupied = true;
         slot.retiring = false;
+        slot.hybrid_codecs_enabled = false;
+        slot.owner_asid = asid;
+        slot.rights_mask = rights_mask;
+        slot.base_vpn = base_vpn;
+        slot.num_pages = num_pages;
+        slot.current_version = ver;
+        slot.versions.push_back(ver);
+
+        const uint32_t cur_epoch = asid_epochs_[asid];
+        for (uint32_t p = 0; p < num_pages; ++p) {
+            map_pte(asid, base_vpn + p, ver->page_extent_ids[p], cur_epoch, rights_mask);
+        }
+        return GnoHandle::make(slot.generation, slot_idx);
+    }
+
+    struct CodecSummary {
+        uint32_t raw_pages = 0;
+        uint32_t neural_pages = 0;
+        uint32_t block_lz_pages = 0;
+        uint32_t byte_plane_lz_pages = 0;
+        uint32_t sparse_pages = 0;
+        uint32_t lowrank_pages = 0;
+        uint64_t arena_payload_bytes = 0;
+        uint64_t shared_basis_bytes = 0;
+        uint64_t total_compressed_bytes() const noexcept {
+            return arena_payload_bytes + shared_basis_bytes;
+        }
+    };
+
+    CodecSummary object_codec_summary(GnoHandle h, uint32_t asid) const {
+        const auto& slot = resolve_live_slot(h, asid, kGnoRightsNone);
+        const auto& ver = *slot.current_version;
+        CodecSummary cs{};
+        cs.shared_basis_bytes = ver.lowrank_basis.byte_size();
+        for (uint64_t eid : ver.page_extent_ids) {
+            const auto& rec = extents_.at(eid);
+            cs.arena_payload_bytes += rec.desc.compressed_bytes;
+            switch (rec.desc.codec_mode) {
+                case kGnoCodecRaw: ++cs.raw_pages; break;
+                case kGnoCodecNeural: ++cs.neural_pages; break;
+                case kGnoCodecBlockLz: ++cs.block_lz_pages; break;
+                case kGnoCodecBytePlaneLz: ++cs.byte_plane_lz_pages; break;
+                case kGnoCodecSparsePage: ++cs.sparse_pages; break;
+                case kGnoCodecLowRankPage: ++cs.lowrank_pages; break;
+                default: break;
+            }
+        }
+        return cs;
+    }
+
+    // ========================================================================
+    // Phase B/C/D: Hybrid Multi-Codec Auto-Admission (Pareto-Aware Per-Page)
+    // Evaluates Neural (Coordinate/Entropy), ExactLowRankPage (with shared V),
+    // SparsePage, BytePlaneLz (BF16/FP16 stride-2), BlockLz, and Raw.
+    // Accounts for shared_basis_bytes in total size before adopting LowRank.
+    // Verifies every encoded page against plaintext + CRC-32 before arena alloc.
+    // ========================================================================
+    GnoHandle admit_hybrid_object(uint32_t asid, const std::vector<uint8_t>& plain,
+                                  uint32_t rows, uint32_t cols, uint32_t rights_mask,
+                                  const std::vector<Model>& models = {},
+                                  const std::vector<uint8_t>& types = {},
+                                  uint32_t requested_base_vpn = UINT32_MAX) {
+        if (asid >= kGnoMaxAsids) throw std::invalid_argument("invalid ASID");
+        if (!rows || !cols) throw std::invalid_argument("empty matrix shape");
+        const uint64_t logical_bytes = uint64_t(rows) * uint64_t(cols);
+        if (logical_bytes != plain.size())
+            throw std::invalid_argument("plain logical_bytes mismatch");
+        if (models.size() != types.size())
+            throw std::invalid_argument("model/type count mismatch");
+        const uint32_t num_pages = uint32_t((logical_bytes + kGnoPageSize - 1u) / kGnoPageSize);
+        if (num_pages > kGnoPagesPerAsid)
+            throw std::invalid_argument("object exceeds ASID 4096-page limit");
+
+        uint32_t slot_idx = UINT32_MAX;
+        for (uint32_t i = 0; i < kGnoMaxObjects; ++i) {
+            if (!slots_[i].occupied && !slots_[i].retired_forever && slots_[i].versions.empty()) {
+                slot_idx = i;
+                break;
+            }
+        }
+        if (slot_idx == UINT32_MAX) throw std::runtime_error("object slot table exhausted");
+
+        const uint32_t base_vpn = find_free_vpn_range(asid, num_pages, requested_base_vpn);
+        if (base_vpn == UINT32_MAX) throw std::runtime_error("ASID virtual address space exhausted");
+
+        // Fit optional exact integer low-rank basis (only for row-aligned pages)
+        gno_hybrid::GnoLowRankBasis cand_basis =
+            gno_hybrid::fit_exact_lowrank_basis(plain.data(), rows, cols, 4u);
+
+        struct EncodedPageCand {
+            std::vector<uint8_t> payload;
+            uint32_t crc = 0;
+            uint16_t model_slot = 0;
+            uint8_t codec_mode = kGnoCodecRaw;
+            uint8_t model_type = 0;
+            bool direct_compiled = false;
+            BitProgram prog{};
+        };
+
+        auto encode_one_page = [&](uint32_t p, const gno_hybrid::GnoLowRankBasis* lr_basis) -> EncodedPageCand {
+            const uint64_t p_addr = uint64_t(p) * kGnoPageSize;
+            const uint32_t plen = page_byte_len(logical_bytes, p);
+            const uint8_t* src = plain.data() + p_addr;
+            const uint32_t page_crc = crc32(src, plen);
+
+            EncodedPageCand best{};
+            best.payload.assign(src, src + plen);
+            best.crc = page_crc;
+            best.codec_mode = kGnoCodecRaw;
+
+            auto consider = [&](const uint8_t* data, uint32_t sz, uint8_t cmode,
+                                uint16_t mslot, uint8_t mtype, bool is_direct,
+                                const BitProgram* bp) {
+                const bool strictly_smaller = sz < best.payload.size();
+                const bool tie_better_direct =
+                    (sz == best.payload.size()) && is_direct && !best.direct_compiled;
+                if (strictly_smaller || tie_better_direct) {
+                    best.payload.assign(data, data + sz);
+                    best.codec_mode = cmode;
+                    best.model_slot = mslot;
+                    best.model_type = mtype;
+                    best.direct_compiled = is_direct;
+                    if (bp) best.prog = *bp;
+                }
+            };
+
+            // 1. Neural candidates (Coordinate / Entropy)
+            std::array<uint8_t, kGnoPageSize> nbuf{};
+            for (size_t m = 0; m < models.size(); ++m) {
+                PageMeta cm = (types[m] == kCoordinateModel)
+                                  ? encode_coordinate(models[m], p_addr, src, plen, nbuf.data())
+                                  : encode_page(models[m], src, plen, nbuf.data());
+                if (cm.mode == kNeural) {
+                    BitProgram bp{};
+                    const bool comp = (types[m] == kCoordinateModel) &&
+                                      compile_bit_program(models[m], p_addr, bp);
+                    consider(nbuf.data(), cm.size, kGnoCodecNeural, uint16_t(m + 1u),
+                             types[m], comp, comp ? &bp : nullptr);
+                }
+            }
+
+            // 2. Exact SparsePage (direct zero-skipping GEMM)
+            std::vector<uint8_t> tmp;
+            if (gno_hybrid::encode_sparse_page(src, plen, tmp)) {
+                consider(tmp.data(), uint32_t(tmp.size()), kGnoCodecSparsePage, 0u, 0u, true, nullptr);
+            }
+
+            // 3. Exact LowRankPage (direct projection-reusing GEMM)
+            if (lr_basis && lr_basis->valid && (p_addr % cols == 0u) && (plen % cols == 0u)) {
+                if (gno_hybrid::encode_lowrank_page(*lr_basis, src, plen, tmp)) {
+                    consider(tmp.data(), uint32_t(tmp.size()), kGnoCodecLowRankPage, 0u, 0u, true, nullptr);
+                }
+            }
+
+            // 4. 2-byte stride BytePlaneLz (BF16/FP16)
+            if (gno_hybrid::encode_byte_plane_lz(src, plen, tmp)) {
+                consider(tmp.data(), uint32_t(tmp.size()), kGnoCodecBytePlaneLz, 0u, 0u, false, nullptr);
+            }
+
+            // 5. Page-local BlockLz (general source/docs/structured bytes)
+            if (gno_hybrid::encode_block_lz(src, plen, tmp)) {
+                consider(tmp.data(), uint32_t(tmp.size()), kGnoCodecBlockLz, 0u, 0u, false, nullptr);
+            }
+            return best;
+        };
+
+        // Evaluate total compressed bytes without LowRank vs with LowRank (counting shared V!)
+        std::vector<EncodedPageCand> chosen_no_lr(num_pages);
+        uint64_t bytes_no_lr = 0;
+        for (uint32_t p = 0; p < num_pages; ++p) {
+            chosen_no_lr[p] = encode_one_page(p, nullptr);
+            bytes_no_lr += chosen_no_lr[p].payload.size();
+        }
+
+        bool use_lr = false;
+        std::vector<EncodedPageCand> chosen_with_lr;
+        if (cand_basis.valid) {
+            chosen_with_lr.resize(num_pages);
+            uint64_t bytes_with_lr = cand_basis.byte_size();
+            uint32_t lr_pages_used = 0;
+            for (uint32_t p = 0; p < num_pages; ++p) {
+                chosen_with_lr[p] = encode_one_page(p, &cand_basis);
+                bytes_with_lr += chosen_with_lr[p].payload.size();
+                if (chosen_with_lr[p].codec_mode == kGnoCodecLowRankPage) ++lr_pages_used;
+            }
+            if (lr_pages_used > 0u && bytes_with_lr < bytes_no_lr) {
+                use_lr = true;
+            }
+        }
+
+        auto& chosen = use_lr ? chosen_with_lr : chosen_no_lr;
+        gno_hybrid::GnoLowRankBasis final_basis = use_lr ? std::move(cand_basis) : gno_hybrid::GnoLowRankBasis{};
+
+        // Phase 1: Round-trip verify every encoded page BEFORE arena allocation
+        std::array<uint8_t, kGnoPageSize> verify_buf{};
+        for (uint32_t p = 0; p < num_pages; ++p) {
+            const uint64_t p_addr = uint64_t(p) * kGnoPageSize;
+            const uint32_t plen = page_byte_len(logical_bytes, p);
+            const auto& cp = chosen[p];
+            const uint8_t* ptr = cp.payload.empty() ? nullptr : cp.payload.data();
+            bool ok = false;
+            switch (cp.codec_mode) {
+                case kGnoCodecRaw:
+                    ok = (cp.payload.size() == plen) && (std::memcmp(ptr, plain.data() + p_addr, plen) == 0);
+                    break;
+                case kGnoCodecNeural: {
+                    const PageMeta meta{uint32_t(cp.payload.size()), kNeural, cp.crc};
+                    const uint32_t mi = cp.model_slot - 1u;
+                    ok = (cp.model_type == kCoordinateModel)
+                             ? decode_coordinate(models[mi], p_addr, ptr, meta, verify_buf.data(), plen)
+                             : decode_page(models[mi], ptr, meta, verify_buf.data(), plen);
+                    ok = ok && (std::memcmp(verify_buf.data(), plain.data() + p_addr, plen) == 0);
+                    break;
+                }
+                case kGnoCodecBlockLz:
+                    ok = gno_hybrid::decode_block_lz(ptr, uint32_t(cp.payload.size()), verify_buf.data(), plen) &&
+                         (std::memcmp(verify_buf.data(), plain.data() + p_addr, plen) == 0);
+                    break;
+                case kGnoCodecBytePlaneLz:
+                    ok = gno_hybrid::decode_byte_plane_lz(ptr, uint32_t(cp.payload.size()), verify_buf.data(), plen) &&
+                         (std::memcmp(verify_buf.data(), plain.data() + p_addr, plen) == 0);
+                    break;
+                case kGnoCodecSparsePage:
+                    ok = gno_hybrid::decode_sparse_page(ptr, uint32_t(cp.payload.size()), verify_buf.data(), plen) &&
+                         (std::memcmp(verify_buf.data(), plain.data() + p_addr, plen) == 0);
+                    break;
+                case kGnoCodecLowRankPage:
+                    ok = gno_hybrid::decode_lowrank_page(final_basis, ptr, uint32_t(cp.payload.size()),
+                                                         verify_buf.data(), plen) &&
+                         (std::memcmp(verify_buf.data(), plain.data() + p_addr, plen) == 0);
+                    break;
+                default:
+                    ok = false;
+                    break;
+            }
+            if (!ok) {
+                ++telemetry_.crc_rejections;
+                throw std::runtime_error("hybrid admission round-trip verification failed");
+            }
+        }
+
+        // Phase 2: Allocate compressed extents in StorageArena with rollback on OOM
+        std::vector<uint64_t> allocated_ids;
+        allocated_ids.reserve(num_pages);
+        try {
+            for (uint32_t p = 0; p < num_pages; ++p) {
+                const auto& cp = chosen[p];
+                const uint32_t plen = page_byte_len(logical_bytes, p);
+                const uint8_t* ptr = cp.payload.empty() ? nullptr : cp.payload.data();
+                const uint32_t flags =
+                    kGnoExtentValid | (cp.direct_compiled ? kGnoExtentDirectCompiled : 0u);
+                const bool has_bp = (cp.codec_mode == kGnoCodecNeural) && cp.direct_compiled;
+                const uint64_t eid = alloc_extent_record(
+                    ptr, uint32_t(cp.payload.size()), plen, cp.crc, 1u, flags,
+                    cp.model_slot, cp.codec_mode, cp.model_type, has_bp, cp.prog);
+                allocated_ids.push_back(eid);
+            }
+        } catch (...) {
+            for (uint64_t eid : allocated_ids) release_extent_ref(eid);
+            throw;
+        }
+
+        // Phase 3: Publish immutable version 1 and CVAS PTEs
+        auto ver = std::make_shared<VersionSnapshot>();
+        ver->content_version = 1u;
+        ver->rows = rows;
+        ver->cols = cols;
+        ver->logical_bytes = logical_bytes;
+        ver->models = models;
+        ver->types = types;
+        ver->lowrank_basis = std::move(final_basis);
+        ver->page_extent_ids = std::move(allocated_ids);
+        ver->pin_count = 0u;
+
+        auto& slot = slots_[slot_idx];
+        slot.occupied = true;
+        slot.retiring = false;
+        slot.hybrid_codecs_enabled = true;
         slot.owner_asid = asid;
         slot.rights_mask = rights_mask;
         slot.base_vpn = base_vpn;
@@ -451,15 +733,55 @@ public:
             }
         }
 
+        uint8_t best_codec = best_model ? kGnoCodecNeural : kGnoCodecRaw;
+        bool best_direct = best_compiled;
+        std::vector<uint8_t> best_hybrid_buf;
+        auto consider_hybrid = [&](const std::vector<uint8_t>& cand, uint8_t cmode, bool is_direct) {
+            const uint32_t sz = uint32_t(cand.size());
+            if (sz < best_meta.size || (sz == best_meta.size && is_direct && !best_direct)) {
+                best_meta.size = sz;
+                best_codec = cmode;
+                best_model = 0u;
+                best_mtype = 0u;
+                best_compiled = false;
+                best_direct = is_direct;
+                best_hybrid_buf = cand;
+            }
+        };
+        if (slot.hybrid_codecs_enabled) {
+        std::vector<uint8_t> htmp;
+        if (gno_hybrid::encode_sparse_page(new_page_bytes.data(), expected_len, htmp)) {
+            consider_hybrid(htmp, kGnoCodecSparsePage, true);
+        }
+        if (old_ver->lowrank_basis.valid && (page_addr % old_ver->cols == 0u) &&
+            (expected_len % old_ver->cols == 0u) &&
+            gno_hybrid::encode_lowrank_page(old_ver->lowrank_basis, new_page_bytes.data(), expected_len, htmp)) {
+            consider_hybrid(htmp, kGnoCodecLowRankPage, true);
+        }
+        if (gno_hybrid::encode_byte_plane_lz(new_page_bytes.data(), expected_len, htmp)) {
+            consider_hybrid(htmp, kGnoCodecBytePlaneLz, false);
+        }
+        if (gno_hybrid::encode_block_lz(new_page_bytes.data(), expected_len, htmp)) {
+            consider_hybrid(htmp, kGnoCodecBlockLz, false);
+        }
+        }
+
         const uint32_t next_ver_num = old_ver->content_version + 1u;
         const uint32_t flags =
-            kGnoExtentValid | (best_compiled ? kGnoExtentDirectCompiled : 0u);
-        const uint8_t* payload_ptr = best_model ? best_buf.data() : new_page_bytes.data();
+            kGnoExtentValid | (best_direct ? kGnoExtentDirectCompiled : 0u);
+        const uint8_t* payload_ptr = nullptr;
+        if (best_codec == kGnoCodecRaw) {
+            payload_ptr = new_page_bytes.data();
+        } else if (best_codec == kGnoCodecNeural) {
+            payload_ptr = best_meta.size ? best_buf.data() : nullptr;
+        } else {
+            payload_ptr = best_hybrid_buf.data();
+        }
 
         // Allocate ONLY the single new page extent (throws before mutation on OOM).
         const uint64_t new_eid = alloc_extent_record(
             payload_ptr, best_meta.size, expected_len, best_meta.crc,
-            next_ver_num, flags, best_model, best_model ? kNeural : kRaw,
+            next_ver_num, flags, best_model, best_codec,
             best_mtype, best_compiled, best_prog);
 
         auto new_ver = std::make_shared<VersionSnapshot>();
@@ -469,6 +791,7 @@ public:
         new_ver->logical_bytes = old_ver->logical_bytes;
         new_ver->models = old_ver->models;
         new_ver->types = old_ver->types;
+        new_ver->lowrank_basis = old_ver->lowrank_basis;
         new_ver->page_extent_ids = old_ver->page_extent_ids;
         new_ver->page_extent_ids[page_idx] = new_eid;
         new_ver->pin_count = 0u;
@@ -582,10 +905,18 @@ public:
     // ========================================================================
     uint64_t submit_matvec_job(GnoHandle h, uint32_t asid, uint32_t priority_band,
                                const std::vector<uint8_t>& x) {
+        return submit_gemm_job(h, asid, priority_band, x, 1u);
+    }
+
+    // Batched direct GEMM: X is row-major (cols x batch_cols), output is row-major (rows x batch_cols).
+    uint64_t submit_gemm_job(GnoHandle h, uint32_t asid, uint32_t priority_band,
+                             const std::vector<uint8_t>& X, uint32_t batch_cols) {
         if (priority_band >= kGnoSchedBands) throw std::invalid_argument("invalid priority band");
+        if (batch_cols == 0u) throw std::invalid_argument("batch_cols must be positive");
         auto& slot = resolve_live_slot_mut(h, asid, kGnoRightsCompute);
         auto ver = slot.current_version;
-        if (x.size() != ver->cols) throw std::invalid_argument("input vector length mismatch");
+        if (X.size() != size_t(ver->cols) * size_t(batch_cols))
+            throw std::invalid_argument("input matrix size mismatch");
 
         // Find free slot in requested band
         auto& band = sched_bands_[priority_band];
@@ -605,13 +936,51 @@ public:
         job.active = true;
         job.slot_index = h.slot();
         job.base_vpn = slot.base_vpn;
+        job.batch_cols = batch_cols;
         job.version = ver;
-        job.x = x;
-        job.prefix_x.assign(ver->cols + 1u, 0);
-        for (uint32_t c = 0; c < ver->cols; ++c) {
-            job.prefix_x[c + 1u] = job.prefix_x[c] + int64_t(signed_byte(x[c]));
+        job.x = X;
+
+        // Precompute input prefix sums ONLY if any page uses BitProgram direct evaluation
+        bool need_prefix = false;
+        bool need_lr_proj = false;
+        for (uint64_t eid : ver->page_extent_ids) {
+            const auto& rec = extents_.at(eid);
+            if (rec.has_bit_program && rec.desc.codec_mode == kGnoCodecNeural &&
+                rec.desc.model_type == kCoordinateModel) {
+                need_prefix = true;
+            } else if (rec.desc.codec_mode == kGnoCodecLowRankPage) {
+                need_lr_proj = true;
+            }
         }
-        job.partial_y.assign(ver->rows, 0);
+        if (need_prefix) {
+            const size_t stride = size_t(ver->cols) + 1u;
+            job.prefix_x.assign(size_t(batch_cols) * stride, 0);
+            for (uint32_t c = 0; c < ver->cols; ++c) {
+                const uint8_t* xrow = X.data() + size_t(c) * batch_cols;
+                for (uint32_t k = 0; k < batch_cols; ++k) {
+                    job.prefix_x[size_t(k) * stride + c + 1u] =
+                        job.prefix_x[size_t(k) * stride + c] + int64_t(signed_byte(xrow[k]));
+                }
+            }
+        }
+        if (need_lr_proj && ver->lowrank_basis.valid) {
+            const uint32_t r = ver->lowrank_basis.rank;
+            const uint32_t cols = ver->cols;
+            job.lowrank_proj.assign(size_t(r) * batch_cols, 0);
+            for (uint32_t t = 0; t < r; ++t) {
+                const int8_t* vt = ver->lowrank_basis.V.data() + size_t(t) * cols;
+                int64_t* pt = job.lowrank_proj.data() + size_t(t) * batch_cols;
+                for (uint32_t c = 0; c < cols; ++c) {
+                    const int64_t vc = int64_t(vt[c]);
+                    if (vc == 0) continue;
+                    const uint8_t* xrow = X.data() + size_t(c) * batch_cols;
+                    for (uint32_t k = 0; k < batch_cols; ++k) {
+                        pt[k] += vc * int64_t(signed_byte(xrow[k]));
+                    }
+                }
+            }
+        }
+        job.partial_y.assign(size_t(ver->rows) * batch_cols, 0);
 
         GnoTileJobDesc& d = job.desc;
         d.job_id = jid;
@@ -753,6 +1122,13 @@ public:
                     cmd.status = 0u;
                     return 0u;
                 }
+                case GnoOpcode::DirectGemm: {
+                    if (!in_buf || !out_job_id) { cmd.status = 2u; return 2u; }
+                    *out_job_id = submit_gemm_job(cmd.handle, cmd.asid, uint32_t(cmd.arg0),
+                                                  *in_buf, uint32_t(cmd.arg1));
+                    cmd.status = 0u;
+                    return 0u;
+                }
                 case GnoOpcode::RevokeEpoch: {
                     revoke_asid_epoch(cmd.asid);
                     cmd.status = 0u;
@@ -810,6 +1186,7 @@ private:
         uint64_t logical_bytes = 0;
         std::vector<Model> models;
         std::vector<uint8_t> types;
+        gno_hybrid::GnoLowRankBasis lowrank_basis;
         std::vector<uint64_t> page_extent_ids;
         uint32_t pin_count = 0;
     };
@@ -820,6 +1197,7 @@ private:
         bool occupied = false;
         bool retiring = false;
         bool retired_forever = false;
+        bool hybrid_codecs_enabled = false;
         uint32_t owner_asid = 0;
         uint32_t rights_mask = 0;
         uint32_t base_vpn = 0;
@@ -832,10 +1210,12 @@ private:
         bool active = false;
         uint32_t slot_index = 0;
         uint32_t base_vpn = 0;
+        uint32_t batch_cols = 1;
         GnoTileJobDesc desc{};
         std::shared_ptr<VersionSnapshot> version;
         std::vector<uint8_t> x;
         std::vector<int64_t> prefix_x;
+        std::vector<int64_t> lowrank_proj;
         std::vector<int64_t> partial_y;
     };
 
@@ -983,24 +1363,44 @@ private:
                                uint64_t page_addr, uint8_t* out) const {
         const auto& rec = extents_.at(eid);
         const uint8_t* ptr = rec.has_arena_extent ? arena_.data(rec.arena_extent) : nullptr;
-        const PageMeta meta{rec.desc.compressed_bytes, rec.desc.codec_mode, rec.desc.crc32};
         const uint32_t len = rec.desc.logical_bytes;
-        if (!rec.desc.model_slot) {
-            if (len != rec.desc.compressed_bytes || !ptr) return false;
-            std::memcpy(out, ptr, len);
-            return crc32(out, len) == rec.desc.crc32;
+        switch (rec.desc.codec_mode) {
+            case kGnoCodecRaw: {
+                if (len != rec.desc.compressed_bytes || !ptr) return false;
+                std::memcpy(out, ptr, len);
+                return crc32(out, len) == rec.desc.crc32;
+            }
+            case kGnoCodecNeural: {
+                if (!rec.desc.model_slot || rec.desc.model_slot > ver.models.size()) return false;
+                const PageMeta meta{rec.desc.compressed_bytes, kNeural, rec.desc.crc32};
+                const uint32_t mi = rec.desc.model_slot - 1u;
+                if (rec.desc.model_type == kCoordinateModel) {
+                    return decode_coordinate(ver.models[mi], page_addr, ptr, meta, out, len);
+                }
+                return decode_page(ver.models[mi], ptr, meta, out, len);
+            }
+            case kGnoCodecBlockLz:
+                return gno_hybrid::decode_block_lz(ptr, rec.desc.compressed_bytes, out, len) &&
+                       (crc32(out, len) == rec.desc.crc32);
+            case kGnoCodecBytePlaneLz:
+                return gno_hybrid::decode_byte_plane_lz(ptr, rec.desc.compressed_bytes, out, len) &&
+                       (crc32(out, len) == rec.desc.crc32);
+            case kGnoCodecSparsePage:
+                return gno_hybrid::decode_sparse_page(ptr, rec.desc.compressed_bytes, out, len) &&
+                       (crc32(out, len) == rec.desc.crc32);
+            case kGnoCodecLowRankPage:
+                return gno_hybrid::decode_lowrank_page(ver.lowrank_basis, ptr, rec.desc.compressed_bytes,
+                                                       out, len) &&
+                       (crc32(out, len) == rec.desc.crc32);
+            default:
+                return false;
         }
-        const uint32_t mi = rec.desc.model_slot - 1u;
-        if (rec.desc.model_type == kCoordinateModel) {
-            return decode_coordinate(ver.models[mi], page_addr, ptr, meta, out, len);
-        }
-        return decode_page(ver.models[mi], ptr, meta, out, len);
     }
 
     // Exact direct evaluation of BitProgram over [p0, p1) mapped to columns [c0, c1)
     // using O(1) prefix-sum interval differences, zero 4 KiB page decode.
     static int64_t eval_bit_program_segment(const BitProgram& prog,
-                                            const std::vector<int64_t>& prefix_x,
+                                            const int64_t* prefix_x,
                                             uint32_t p0, uint32_t p1, uint32_t c0) noexcept {
         int64_t acc = int64_t(prog.constant) * (prefix_x[c0 + (p1 - p0)] - prefix_x[c0]);
         for (uint32_t k = 0; k < kPageBits; ++k) {
@@ -1027,6 +1427,7 @@ private:
         const auto& ver = *job.version;
         const uint64_t eid = ver.page_extent_ids[page_idx];
         const auto& rec = extents_.at(eid);
+        const uint32_t K = job.batch_cols;
 
         // Exercise CVAS/TLB translation when object is still mapped (non-retiring)
         if (!slots_[job.slot_index].retiring) {
@@ -1039,18 +1440,30 @@ private:
         const uint32_t first_row = uint32_t(p_start / ver.cols);
         const uint32_t last_row = uint32_t((p_end - 1u) / ver.cols);
 
-        if (rec.has_bit_program && rec.desc.model_type == kCoordinateModel) {
-            // Direct compressed-domain execution (no 4 KiB plaintext allocation)
-            for (uint32_t r = first_row; r <= last_row; ++r) {
-                const uint64_t r_start = uint64_t(r) * ver.cols;
-                const uint64_t seg_lo = std::max(p_start, r_start);
-                const uint64_t seg_hi = std::min(p_end, r_start + ver.cols);
-                const uint32_t p0 = uint32_t(seg_lo - p_start);
-                const uint32_t p1 = uint32_t(seg_hi - p_start);
-                const uint32_t c0 = uint32_t(seg_lo - r_start);
-                job.partial_y[r] += eval_bit_program_segment(rec.program, job.prefix_x, p0, p1, c0);
+        // Route 1: Direct BitProgram coordinate execution (zero 4 KiB decode)
+        if (rec.has_bit_program && rec.desc.codec_mode == kGnoCodecNeural &&
+            rec.desc.model_type == kCoordinateModel) {
+            bool is_zero_prog = (rec.program.constant == 0);
+            for (uint32_t bk = 0; is_zero_prog && bk < kPageBits; ++bk) {
+                if (rec.program.coefficient[bk] != 0) is_zero_prog = false;
             }
-            // Apply sparse residual corrections directly from compressed arena bytes
+            if (!is_zero_prog) {
+                const size_t pstride = size_t(ver.cols) + 1u;
+                for (uint32_t r = first_row; r <= last_row; ++r) {
+                    const uint64_t r_start = uint64_t(r) * ver.cols;
+                    const uint64_t seg_lo = std::max(p_start, r_start);
+                    const uint64_t seg_hi = std::min(p_end, r_start + ver.cols);
+                    const uint32_t p0 = uint32_t(seg_lo - p_start);
+                    const uint32_t p1 = uint32_t(seg_hi - p_start);
+                    const uint32_t c0 = uint32_t(seg_lo - r_start);
+                    int64_t* yrow = job.partial_y.data() + size_t(r) * K;
+                    for (uint32_t k = 0; k < K; ++k) {
+                        yrow[k] += eval_bit_program_segment(rec.program,
+                                                            job.prefix_x.data() + size_t(k) * pstride,
+                                                            p0, p1, c0);
+                    }
+                }
+            }
             if (rec.desc.compressed_bytes > 0u) {
                 const uint8_t* in = arena_.data(rec.arena_extent);
                 const uint32_t sz = rec.desc.compressed_bytes;
@@ -1059,10 +1472,20 @@ private:
                     const uint64_t gpos = p_start + off;
                     const uint32_t r = uint32_t(gpos / ver.cols);
                     const uint32_t c = uint32_t(gpos % ver.cols);
-                    const int pred_s = eval_bit_program(rec.program, off);
-                    const uint8_t pred_u = uint8_t(int8_t(pred_s));
-                    const int actual_s = signed_byte(uint8_t(pred_u ^ xr));
-                    job.partial_y[r] += int64_t(actual_s - pred_s) * int64_t(signed_byte(job.x[c]));
+                    int64_t delta = 0;
+                    if (is_zero_prog) {
+                        delta = int64_t(signed_byte(xr));
+                    } else {
+                        const int pred_s = eval_bit_program(rec.program, off);
+                        const uint8_t pred_u = uint8_t(int8_t(pred_s));
+                        const int actual_s = signed_byte(uint8_t(pred_u ^ xr));
+                        delta = int64_t(actual_s - pred_s);
+                    }
+                    int64_t* yrow = job.partial_y.data() + size_t(r) * K;
+                    const uint8_t* xrow = job.x.data() + size_t(c) * K;
+                    for (uint32_t k = 0; k < K; ++k) {
+                        yrow[k] += delta * int64_t(signed_byte(xrow[k]));
+                    }
                 };
                 if (in[0] == kPatchList) {
                     for (uint32_t pos = 1; pos + 2 < sz; pos += 3) {
@@ -1080,10 +1503,36 @@ private:
                 }
             }
             ++telemetry_.direct_tiles_executed;
+            ++telemetry_.direct_neural_tiles;
             return true;
         }
 
-        // Checked page-decode fallback (raw, entropy, or unsupported nonlinear coordinate)
+        // Route 2: Direct zero-skipping SparsePage GEMM (zero 4 KiB decode)
+        if (rec.desc.codec_mode == kGnoCodecSparsePage && rec.has_arena_extent) {
+            gno_hybrid::direct_gemm_sparse_page(
+                arena_.data(rec.arena_extent), rec.desc.compressed_bytes,
+                p_start, ver.cols, job.x.data(), K, job.partial_y.data());
+            ++telemetry_.direct_tiles_executed;
+            ++telemetry_.direct_sparse_tiles;
+            return true;
+        }
+
+        // Route 3: Direct ExactLowRankPage GEMM reusing job-level P = V * X (zero 4 KiB decode)
+        if (rec.desc.codec_mode == kGnoCodecLowRankPage && rec.has_arena_extent &&
+            ver.lowrank_basis.valid && !job.lowrank_proj.empty()) {
+            const bool ok = gno_hybrid::direct_gemm_lowrank_page(
+                ver.lowrank_basis, arena_.data(rec.arena_extent), rec.desc.compressed_bytes,
+                first_row, job.lowrank_proj.data(), job.x.data(), K, job.partial_y.data());
+            if (!ok) {
+                ++telemetry_.crc_rejections;
+                return false;
+            }
+            ++telemetry_.direct_tiles_executed;
+            ++telemetry_.direct_lowrank_tiles;
+            return true;
+        }
+
+        // Route 4: Checked page-decode fallback (Raw, BlockLz, BytePlaneLz, Entropy, nonlinear)
         std::array<uint8_t, kGnoPageSize> page_buf{};
         if (!decode_extent_checked(eid, ver, p_start, page_buf.data())) {
             ++telemetry_.crc_rejections;
@@ -1096,11 +1545,14 @@ private:
             const uint32_t p0 = uint32_t(seg_lo - p_start);
             const uint32_t c0 = uint32_t(seg_lo - r_start);
             const uint32_t len = uint32_t(seg_hi - seg_lo);
-            int64_t acc = 0;
+            int64_t* yrow = job.partial_y.data() + size_t(r) * K;
             for (uint32_t i = 0; i < len; ++i) {
-                acc += int64_t(signed_byte(page_buf[p0 + i])) * int64_t(signed_byte(job.x[c0 + i]));
+                const int64_t a = int64_t(signed_byte(page_buf[p0 + i]));
+                const uint8_t* xrow = job.x.data() + size_t(c0 + i) * K;
+                for (uint32_t k = 0; k < K; ++k) {
+                    yrow[k] += a * int64_t(signed_byte(xrow[k]));
+                }
             }
-            job.partial_y[r] += acc;
         }
         ++telemetry_.fallback_tiles_executed;
         return true;
