@@ -25,6 +25,7 @@ void expect_throw(F&& f, const char* msg) {
     if (!threw) throw std::runtime_error(msg);
 }
 
+// Independent naive exact dense oracle: INT8 x INT8 -> INT64, row-major X (N x K)
 std::vector<int64_t> dense_oracle(const std::vector<uint8_t>& a, const std::vector<uint8_t>& x,
                                   uint32_t rows, uint32_t cols, uint32_t k_cols) {
     std::vector<int64_t> y(size_t(rows) * k_cols, 0);
@@ -64,6 +65,7 @@ std::vector<uint8_t> make_sparse_matrix(uint32_t rows, uint32_t cols, double den
     return out;
 }
 
+// Build exact rank-r integer matrix A = U * V^T with values staying strictly in [-128, 127].
 std::vector<uint8_t> make_exact_lowrank(uint32_t rows, uint32_t cols, uint32_t rank,
                                         int u_bound, int v_bound, uint32_t seed) {
     std::mt19937 rng(seed);
@@ -85,15 +87,17 @@ std::vector<uint8_t> make_exact_lowrank(uint32_t rows, uint32_t cols, uint32_t r
 }
 
 void test_edge_cases() {
+    // 1x1 extreme negative (-128 * -128 = +16384)
     {
-        std::vector<uint8_t> a = {0x80};
-        std::vector<uint8_t> x = {0x80};
+        std::vector<uint8_t> a = {0x80}; // -128
+        std::vector<uint8_t> x = {0x80}; // -128
         auto sp = nse::SparseCsrMatrix::encode(a.data(), 1, 1);
         check(sp.reconstruct() == a, "1x1 sparse reconstruct");
         check(sp.gemm(x.data(), 1) == dense_oracle(a, x, 1, 1, 1), "1x1 sparse gemm");
         auto sd = nse::StructuredDispatch::prepare_raw(a, 1, 1);
         check(sd.matvec(x) == dense_oracle(a, x, 1, 1, 1), "1x1 dispatch matvec");
     }
+    // All zeros
     {
         std::vector<uint8_t> a(64 * 128, 0);
         auto x = make_random_bytes(128 * 4, 11);
@@ -105,6 +109,7 @@ void test_edge_cases() {
         auto sp2 = nse::SparseCsrMatrix::deserialize(blob.data(), blob.size());
         check(sp2.reconstruct() == a, "all-zero roundtrip");
     }
+    // All -128 and all +127 (rank-1 constant matrices)
     for (uint8_t fill : {uint8_t(0x80), uint8_t(0x7f)}) {
         std::vector<uint8_t> a(37 * 53, fill);
         auto x = make_random_bytes(53 * 5, 22 + fill);
@@ -114,9 +119,10 @@ void test_edge_cases() {
         check(lr.reconstruct() == a, "const lowrank reconstruct");
         check(lr.gemm(x.data(), 5) == dense_oracle(a, x, 37, 53, 5), "const lowrank gemm");
     }
+    // Sign-bit crossing outlier: rank-1 +127 with a single -128 outlier (R = -255!)
     {
-        std::vector<uint8_t> a(32 * 64, 0x7f);
-        a[7 * 64 + 13] = 0x80;
+        std::vector<uint8_t> a(32 * 64, 0x7f); // +127
+        a[7 * 64 + 13] = 0x80; // -128 -> delta = -255
         auto x = make_random_bytes(64 * 8, 99);
         nse::ExactLowRankMatrix lr;
         check(nse::ExactLowRankMatrix::try_encode(a.data(), 32, 64, lr, 4), "sign-crossing lowrank");
@@ -130,12 +136,15 @@ void test_edge_cases() {
 }
 
 void test_non_unimodular_exact_skeleton() {
+    // Construct an exact rank-2 matrix whose pivot core has det != +/-1 (e.g., det = 6 or 10)
+    // U has entries in {-6..6}, V has entries in {-5..5}, ensuring no clipping in [-128, 127].
     const uint32_t M = 64, N = 96, R = 3;
     std::mt19937 rng(20261210);
     std::uniform_int_distribution<int> ud(-3, 3), vd(-3, 3);
     std::vector<int> U(M * R), V(N * R);
-    for (auto& u : U) u = ud(rng) * 2;
+    for (auto& u : U) u = ud(rng) * 2; // even entries force non-unit core determinants!
     for (auto& v : V) v = vd(rng);
+    // Guarantee full rank-3 with non-unimodular core on first 3 rows/cols
     U[0] = 2; U[1] = 0; U[2] = 0;
     U[3] = 0; U[4] = 4; U[5] = 0;
     U[6] = 0; U[7] = 0; U[8] = 6;
@@ -175,6 +184,7 @@ void test_non_unimodular_exact_skeleton() {
 void test_lowrank_plus_sparse_outliers() {
     const uint32_t M = 128, N = 128, R = 4;
     auto a = make_exact_lowrank(M, N, R, 3, 3, 777);
+    // Inject 2% sparse outliers across full INT8 range
     std::mt19937 rng(888);
     std::uniform_int_distribution<uint32_t> pos(0, M * N - 1);
     std::uniform_int_distribution<int> val(-128, 127);
@@ -196,6 +206,7 @@ void test_lowrank_plus_sparse_outliers() {
 }
 
 void test_dispatch_routing_and_budgets() {
+    // 1. 96% sparse matrix -> SparseCSR wins
     {
         const uint32_t M = 128, N = 128;
         auto a = make_sparse_matrix(M, N, 0.04, 101);
@@ -204,6 +215,7 @@ void test_dispatch_routing_and_budgets() {
         auto x = make_random_bytes(N * 8, 102);
         check(sd.gemm(x.data(), 8) == dense_oracle(a, x, M, N, 8), "sparse dispatch exact");
 
+        // Tight budget that rejects Dense (16384 + IO) but admits SparseCSR
         const uint64_t tight_budget = sd.working_bytes();
         auto sd_tight = nse::StructuredDispatch::prepare_raw(a, M, N, {tight_budget, 8, 6, true, true});
         check(sd_tight.route() == nse::StructuredRoute::SparseCSR, "tight budget admits SparseCSR");
@@ -211,6 +223,7 @@ void test_dispatch_routing_and_budgets() {
             (void)nse::StructuredDispatch::prepare_raw(a, M, N, {tight_budget - 1, 8, 6, true, true});
         }, "budget below minimum throws length_error");
     }
+    // 2. Uniform random incompressible matrix -> Dense fallback (negative control)
     {
         const uint32_t M = 64, N = 128;
         auto a = make_random_bytes(M * N, 303);
@@ -219,6 +232,7 @@ void test_dispatch_routing_and_budgets() {
         auto x = make_random_bytes(N * 4, 304);
         check(sd.gemm(x.data(), 4) == dense_oracle(a, x, M, N, 4), "random dense fallback exact");
     }
+    // 3. Repeated rows -> Dictionary wins
     {
         const uint32_t M = 64, N = 128;
         auto base = make_random_bytes(4 * N, 404);
@@ -238,11 +252,13 @@ void test_serialization_and_corruption() {
     auto sp = nse::SparseCsrMatrix::encode(sp_data.data(), 32, 48);
     auto sp_blob = sp.serialize();
 
+    // Truncation at every byte up to full size - 1
     for (size_t cut = 0; cut < sp_blob.size(); ++cut) {
         expect_throw([&] {
             (void)nse::SparseCsrMatrix::deserialize(sp_blob.data(), cut);
         }, "truncated sparse blob must throw");
     }
+    // Single-bit flip at sampled positions across header and payload
     for (size_t pos = 0; pos < sp_blob.size(); pos += 7) {
         auto bad = sp_blob;
         bad[pos] ^= 0x01u;
@@ -251,8 +267,9 @@ void test_serialization_and_corruption() {
         }, "bit-flipped sparse blob must throw");
     }
 
+    // Same for ExactLowRank
     auto lr_data = make_exact_lowrank(32, 48, 3, 2, 2, 602);
-    lr_data[5] ^= 0x55;
+    lr_data[5] ^= 0x55; // force non-empty residual
     nse::ExactLowRankMatrix lr;
     check(nse::ExactLowRankMatrix::try_encode(lr_data.data(), 32, 48, lr, 4), "corrupt fixture encode");
     auto lr_blob = lr.serialize();
@@ -268,6 +285,7 @@ void test_serialization_and_corruption() {
             (void)nse::ExactLowRankMatrix::deserialize(bad.data(), bad.size());
         }, "bit-flipped lowrank blob must throw");
     }
+    // Cross-kind rejection
     expect_throw([&] {
         (void)nse::ExactLowRankMatrix::deserialize(sp_blob.data(), sp_blob.size());
     }, "lowrank deserializer must reject sparse blob");
@@ -300,11 +318,13 @@ void test_256_randomized_property_suite() {
         auto x = make_random_bytes(size_t(cols) * k_cols, 5000u + t);
         const auto ref = dense_oracle(a, x, rows, cols, k_cols);
 
+        // Check SparseCSR roundtrip + GEMM
         auto sp = nse::SparseCsrMatrix::encode(a.data(), rows, cols);
         auto sp_rt = nse::SparseCsrMatrix::deserialize(sp.serialize().data(), sp.serialize().size());
         check(sp_rt.reconstruct() == a, "prop sparse reconstruct");
         check(sp_rt.gemm(x.data(), k_cols) == ref, "prop sparse gemm");
 
+        // Check ExactLowRank roundtrip + GEMM whenever it succeeds
         nse::ExactLowRankMatrix lr;
         if (nse::ExactLowRankMatrix::try_encode(a.data(), rows, cols, lr, 4)) {
             auto blob = lr.serialize();
@@ -313,9 +333,129 @@ void test_256_randomized_property_suite() {
             check(lr_rt.gemm(x.data(), k_cols) == ref, "prop lowrank gemm");
         }
 
+        // Check unified StructuredDispatch
         auto sd = nse::StructuredDispatch::prepare_raw(a, rows, cols, {UINT64_MAX, k_cols, 4, true, true});
         check(sd.gemm(x.data(), k_cols) == ref, "prop dispatch gemm");
     }
+}
+
+
+void test_resident_budget_and_runtime_batch_enforcement() {
+    // 128x128 identity matrix prepared at K=1 with exact working_bytes budget:
+    // Verify resident_bytes() is accounted for (col_idx is 4B in RAM, not 2B wire width)
+    // and that gemm() rejects K=100 exceeding max_working_bytes before allocating.
+    const uint32_t N = 128;
+    std::vector<uint8_t> eye(size_t(N) * N, 0);
+    for (uint32_t i = 0; i < N; ++i) eye[size_t(i) * N + i] = 1;
+
+    auto sp = nse::SparseCsrMatrix::encode(eye.data(), N, N);
+    // Resident arrays: (129*4) + (128*4) + 128 = 1156 B vs serialized payload: (129*4)+(128*2)+128 = 900 B (+64 hdr = 964 B)
+    check(sp.resident_bytes() > sp.serialized_bytes(), "CSR resident_bytes reflects 4B col_idx");
+
+    auto sd_unbounded = nse::StructuredDispatch::prepare_raw(eye, N, N, {UINT64_MAX, 1, 4, true, true, true});
+    check(sd_unbounded.route() == nse::StructuredRoute::SparseCSR, "identity selects SparseCSR");
+    const uint64_t exact_ws = sd_unbounded.working_bytes();
+    check(exact_ws == sd_unbounded.runtime_working_bytes(1), "prepare working_bytes matches runtime_working_bytes(1)");
+    check(exact_ws >= sp.resident_bytes() + N + N * sizeof(int64_t), "working_bytes includes full resident arrays + I/O");
+
+    // Preparing with budget = exact_ws - 1 must fail for SparseCSR (and Dense is even larger)
+    bool threw_prep = false;
+    try {
+        (void)nse::StructuredDispatch::prepare_raw(eye, N, N, {exact_ws - 1, 1, 4, false, true, false});
+    } catch (const std::length_error&) {
+        threw_prep = true;
+    }
+    check(threw_prep, "prepare rejects budget smaller than actual resident working set");
+
+    // Preparing with exact_ws succeeds for K=1, then gemm with K=100 must throw std::length_error
+    auto sd_tight = nse::StructuredDispatch::prepare_raw(eye, N, N, {exact_ws, 1, 4, false, true, false});
+    auto x1 = make_random_bytes(N, 701);
+    check(sd_tight.gemm(x1.data(), 1) == dense_oracle(eye, x1, N, N, 1), "tight budget K=1 succeeds");
+
+    auto x100 = make_random_bytes(size_t(N) * 100, 702);
+    bool threw_runtime = false;
+    try {
+        (void)sd_tight.gemm(x100.data(), 100);
+    } catch (const std::length_error&) {
+        threw_runtime = true;
+    }
+    check(threw_runtime, "gemm rejects runtime batch K=100 exceeding max_working_bytes");
+}
+
+void test_byte_plane_bf16_and_int32_and_corruption() {
+    // 1. Stride-2 BF16-like matrix: constant exponent 0x3f + rank-2/1% outlier mantissa
+    const uint32_t M = 64, N = 64;
+    auto mant = make_exact_lowrank(M, N / 2, 2, 3, 3, 801);
+    mant[7] = uint8_t(int8_t(-120));
+    mant[511] = uint8_t(int8_t(125));
+    std::vector<uint8_t> bf16(size_t(M) * N);
+    for (uint32_t i = 0; i < M; ++i) {
+        for (uint32_t j = 0; j < N / 2; ++j) {
+            bf16[size_t(i) * N + 2 * j] = 0x3f;
+            bf16[size_t(i) * N + 2 * j + 1] = mant[size_t(i) * (N / 2) + j];
+        }
+    }
+
+    nse::BytePlaneMatrix bp;
+    check(nse::BytePlaneMatrix::try_encode(bf16.data(), M, N, bp, 4, 8), "BF16 BytePlane encodes");
+    check(bp.stride() == 2, "BF16 selects stride 2");
+    check(bp.plane_codec(0) == nse::BytePlaneCodec::Constant, "BF16 plane 0 is Constant");
+    check(bp.plane_codec(1) == nse::BytePlaneCodec::ExactLowRank, "BF16 plane 1 is ExactLowRank");
+    check(bp.reconstruct() == bf16, "BF16 BytePlane lossless reconstruct");
+    check(bp.serialized_bytes() < bf16.size() / 4, "BF16 BytePlane achieves >4x compression");
+
+    auto blob = bp.serialize();
+    auto bp_rt = nse::BytePlaneMatrix::deserialize(blob.data(), blob.size());
+    check(bp_rt.reconstruct() == bf16, "BF16 BytePlane deserialize reconstruct");
+
+    for (uint32_t K : {1u, 16u}) {
+        auto x = make_random_bytes(size_t(N) * K, 810u + K);
+        const auto ref = dense_oracle(bf16, x, M, N, K);
+        nse::StructuredGemmStats st{};
+        check(bp_rt.gemm(x.data(), K, &st) == ref, "BF16 BytePlane exact GEMM");
+        check(st.effective_macs() * 5 < st.dense_macs, "BF16 BytePlane reduces MACs >5x");
+
+        auto sd = nse::StructuredDispatch::prepare_raw(bf16, M, N, {UINT64_MAX, K, 4, true, true, true});
+        check(sd.route() == nse::StructuredRoute::BytePlane, "StructuredDispatch selects BytePlane on BF16");
+        check(sd.gemm(x.data(), K) == ref, "StructuredDispatch BytePlane exact GEMM");
+    }
+
+    // 2. Stride-4 INT32-like matrix: planes 0,1 = Constant(0), plane 2 = Sparse, plane 3 = Dense
+    std::mt19937 rng(820);
+    std::vector<uint8_t> i32(size_t(M) * N, 0);
+    for (uint32_t i = 0; i < M; ++i) {
+        for (uint32_t j = 0; j < N / 4; ++j) {
+            if ((rng() % 20) == 0) i32[size_t(i) * N + 4 * j + 2] = uint8_t(1 + (rng() % 10));
+            i32[size_t(i) * N + 4 * j + 3] = uint8_t(rng() & 0xffu);
+        }
+    }
+    nse::BytePlaneMatrix bp4;
+    check(nse::BytePlaneMatrix::try_encode(i32.data(), M, N, bp4, 4, 4), "INT32 BytePlane encodes");
+    check(bp4.stride() == 4, "INT32 selects stride 4");
+    auto bp4_rt = nse::BytePlaneMatrix::deserialize(bp4.serialize().data(), bp4.serialize().size());
+    check(bp4_rt.reconstruct() == i32, "INT32 BytePlane reconstruct");
+    auto x4 = make_random_bytes(size_t(N) * 8, 821);
+    check(bp4_rt.gemm(x4.data(), 8) == dense_oracle(i32, x4, M, N, 8), "INT32 BytePlane exact GEMM");
+
+    // 3. Corruption rejection on BytePlane blob (truncation + bit flips + cross-kind)
+    for (size_t trunc : {size_t(0), size_t(63), size_t(64), size_t(95), blob.size() - 1}) {
+        bool threw = false;
+        try { (void)nse::BytePlaneMatrix::deserialize(blob.data(), trunc); }
+        catch (const std::exception&) { threw = true; }
+        check(threw, "BytePlane rejects truncated blob");
+    }
+    for (size_t pos : {size_t(0), size_t(6), size_t(64), size_t(75), blob.size() - 1}) {
+        auto bad = blob;
+        bad[pos] ^= 0x40u;
+        bool threw = false;
+        try { (void)nse::BytePlaneMatrix::deserialize(bad.data(), bad.size()); }
+        catch (const std::exception&) { threw = true; }
+        check(threw, "BytePlane rejects bit-flipped blob");
+    }
+    bool wrong_kind = false;
+    try { (void)nse::SparseCsrMatrix::deserialize(blob.data(), blob.size()); }
+    catch (const std::exception&) { wrong_kind = true; }
+    check(wrong_kind, "SparseCSR rejects BytePlane blob");
 }
 
 void test_gpu_simulator_invariants() {
@@ -339,6 +479,8 @@ int main() {
         test_dispatch_routing_and_budgets();
         test_serialization_and_corruption();
         test_256_randomized_property_suite();
+        test_resident_budget_and_runtime_batch_enforcement();
+        test_byte_plane_bf16_and_int32_and_corruption();
         test_gpu_simulator_invariants();
         std::cout << "structured compute tests: all edge, skeleton, outlier, corruption, and 256 randomized property checks PASS\n";
         return 0;
