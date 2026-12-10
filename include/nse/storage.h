@@ -40,6 +40,12 @@ struct StorageOptions {
     // Default false avoids paying ~35 ms CPU training and 26x read-latency overhead
     // when entropy coding yields marginal (<15%) savings on unstructured text/random data.
     bool enable_entropy_codec=false;
+    // Phase B.5 compute-aware Pareto codec weight (per-mille of logical page
+    // bytes, 0..1000). Default 0 minimizes exact stored bytes. Positive values
+    // add (lambda/1000)*page_len cost to non-direct codecs so compute-heavy
+    // matrices retain direct-computable Coordinate pages unless another codec
+    // saves more than lambda/1000 of the page size.
+    uint32_t direct_compute_bonus_permille=0;
 };
 enum class JobStatus { Queued, Prepared, Computed, Completed, Cancelled, Failed };
 namespace storage_detail { struct Control;struct Job; }
