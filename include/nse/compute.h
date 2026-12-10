@@ -1,4 +1,5 @@
 #pragma once
+#include "block_lz.h"
 #include "coordinate.h"
 #include <cstddef>
 #include <vector>
@@ -70,6 +71,7 @@ NSE_COMPUTE_HD inline bool access_tile(const PackedView& v,uint64_t page,TileAcc
     a.type=v.types[d.selector-1];a.model=v.models+d.selector-1;
     if(a.type==kEntropyModel)return d.size>=4&&d.size<n;
     if(a.type==kCoordinateModel)return d.size<n&&(!d.size||d.size>=3);
+    if(a.type==kBlockLzModel)return d.size>=2&&d.size<n;
     return false;
 }
 NSE_COMPUTE_HD inline bool decode_tile(const TileAccess& a,uint8_t* out){
@@ -77,9 +79,9 @@ NSE_COMPUTE_HD inline bool decode_tile(const TileAccess& a,uint8_t* out){
         for(uint32_t i=0;i<a.length;++i)out[i]=a.payload[i];
         return crc32(out,a.length)==a.meta.crc;
     }
-    return a.type==kCoordinateModel?
-           decode_coordinate(*a.model,a.address,a.payload,a.meta,out,a.length):
-           decode_page(*a.model,a.payload,a.meta,out,a.length);
+    if(a.type==kCoordinateModel)return decode_coordinate(*a.model,a.address,a.payload,a.meta,out,a.length);
+    if(a.type==kBlockLzModel)return decode_block_lz(a.payload,a.meta,out,a.length);
+    return decode_page(*a.model,a.payload,a.meta,out,a.length);
 }
 // CPU oracle for the fused operation. No whole-matrix plaintext allocation.
 // Output is invalid as a whole if any status is zero or this returns false.

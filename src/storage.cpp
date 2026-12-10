@@ -1,7 +1,9 @@
 #include "nse/storage.h"
 #include "nse/storage_arena.h"
 #include "nse/storage_image.h"
+#include "nse/page_pool.h"
 #include "nse/journal.h"
+#include "nse/train.h"
 #include <atomic>
 #include <cstring>
 #include <map>
@@ -11,21 +13,72 @@ namespace nse { namespace storage_detail {
 struct Version {
     std::shared_ptr<StorageArena> arena;
     StorageArena::Extent extent{};
-    PackedMatrix metadata; // payload is kept only in the arena image
-    uint64_t payload_offset=0,payload_bytes=0,number=0;
+    // Used when enable_page_cow_dedup is true: each page's compressed payload
+    // is stored as a content-addressed, reference-counted immutable block.
+    std::vector<PagePool::BlockPtr> page_blocks;
+    bool paged_mode=false;
+    PackedMatrix metadata; // payload is kept only in the arena image or page_blocks
+    uint64_t payload_offset=0,payload_bytes=0,stored_image_bytes=0,number=0;
     uint32_t rows=0,cols=0;
     ~Version(){if(extent.token)arena->release(extent);}
     PackedView view() const {
+        if(paged_mode)throw std::logic_error("contiguous view unavailable in paged CoW mode");
         const auto* base=arena->data(extent);
         return {payload_bytes?base+payload_offset:nullptr,metadata.pages.data(),metadata.models.data(),
                 metadata.types.data(),payload_bytes,metadata.logical_bytes,metadata.pages.size(),
                 uint32_t(metadata.models.size())};
     }
+    bool page_access(uint64_t page,TileAccess& out) const {
+        if(page>=metadata.pages.size())return false;
+        const auto& desc=metadata.pages[size_t(page)];
+        const uint64_t address=page*kPageSize;
+        const uint32_t length=uint32_t(std::min<uint64_t>(kPageSize,metadata.logical_bytes-address));
+        const uint8_t* payload_ptr=nullptr;
+        if(desc.size){
+            if(paged_mode){
+                if(page>=page_blocks.size()||!page_blocks[size_t(page)]||
+                   page_blocks[size_t(page)]->size()!=desc.size)return false;
+                payload_ptr=page_blocks[size_t(page)]->data();
+            }else{
+                payload_ptr=arena->data(extent)+payload_offset+desc.offset;
+            }
+        }
+        const bool is_neural=desc.selector!=0;
+        if(is_neural&&desc.selector>metadata.models.size())return false;
+        out={payload_ptr,is_neural?&metadata.models[desc.selector-1]:nullptr,
+             {desc.size,is_neural?kNeural:kRaw,desc.crc},address,length,
+             is_neural?metadata.types[desc.selector-1]:uint8_t(0)};
+        return true;
+    }
     PackedMatrix packed() const {
         PackedMatrix out=metadata;
-        const auto v=view();
-        if(payload_bytes)out.payload.assign(v.payload,v.payload+payload_bytes);
+        if(!paged_mode){
+            const auto v=view();
+            if(payload_bytes)out.payload.assign(v.payload,v.payload+payload_bytes);
+            return out;
+        }
+        out.payload.reserve(size_t(payload_bytes));
+        for(size_t i=0;i<out.pages.size();++i){
+            out.pages[i].offset=out.payload.size();
+            const uint32_t sz=out.pages[i].size;
+            if(sz){
+                const uint8_t* p=page_blocks[i]->data();
+                out.payload.insert(out.payload.end(),p,p+sz);
+            }
+        }
         return out;
+    }
+    std::vector<uint8_t> image_bytes() const {
+        if(!paged_mode)return arena->read(extent);
+        return encode_packed_image(packed(),rows,cols);
+    }
+    uint64_t stored_bytes() const noexcept{
+        return paged_mode?stored_image_bytes:extent.length;
+    }
+    uint64_t arena_offset() const noexcept{
+        if(!paged_mode)return extent.offset;
+        for(const auto& b:page_blocks)if(b&&b->extent.token)return b->extent.offset;
+        return 0;
     }
 };
 struct Access { uint64_t epoch=1;uint32_t rights=0; };
@@ -39,6 +92,7 @@ struct State { std::vector<Slot> slots;uint64_t next_content=1; };
 struct Control {
     StorageOptions options;
     std::shared_ptr<StorageArena> arena;
+    std::shared_ptr<PagePool> page_pool;
     std::unique_ptr<SnapshotJournal> journal;
     State state;
     uint64_t session=0;
@@ -46,13 +100,14 @@ struct Control {
     std::weak_ptr<const Version> cached_version;
     std::shared_ptr<const PreparedDispatch> cached_plan;
     uint64_t cached_budget=0;
-    void clear_cache() noexcept {cached_version.reset();cached_plan.reset();cached_budget=0;}
+    uint32_t cached_batch=0;
+    void clear_cache() noexcept {cached_version.reset();cached_plan.reset();cached_budget=0;cached_batch=0;}
 };
 struct Job {
     std::weak_ptr<Control> control;
     std::shared_ptr<const Version> version;
     StorageCapability cap{};
-    uint32_t caller=0;
+    uint32_t caller=0,batch_cols=1;
     DispatchOptions options;
     std::vector<uint8_t> input;
     std::shared_ptr<const PreparedDispatch> prepared;
@@ -121,18 +176,52 @@ std::vector<uint8_t> serialize(const State& state){
         const auto& s=state.slots[index];
         w.put(s.generation,4);w.put(s.live,4);w.put(s.retired,4);w.put(s.live?s.owner:0,4);
         w.put(s.live?s.current->number:0,8);w.put(s.access.size(),4);w.put(0,4);
-        const auto image=s.live?s.current->arena->read(s.current->extent):std::vector<uint8_t>{};
+        const auto image=s.live?s.current->image_bytes():std::vector<uint8_t>{};
         w.put(image.size(),8);
         for(const auto& a:s.access){w.put(a.first,4);w.put(a.second.rights,4);w.put(a.second.epoch,8);}
         w.add(image);
     }
     w.put(storage_image_detail::crc(w.bytes.data(),w.bytes.size()),4);return w.bytes;
 }
+std::shared_ptr<const Version> make_version_paged(Control& c,const PackedMatrix& packed,
+                                                  uint32_t rows,uint32_t cols,uint64_t number){
+    const auto plan=plan_upload(packed,rows,cols);
+    storage_image_detail::verify_pages(packed,rows,cols);
+    auto v=std::make_shared<Version>();
+    v->arena=c.arena;v->paged_mode=true;v->number=number;
+    v->rows=rows;v->cols=cols;v->payload_bytes=plan.payload_bytes;
+    v->stored_image_bytes=storage_image_detail::image_size(
+        plan.page_count,uint32_t(packed.models.size()),plan.payload_bytes);
+    v->metadata.logical_bytes=packed.logical_bytes;
+    v->metadata.models=packed.models;v->metadata.types=packed.types;
+    v->metadata.pages=packed.pages;
+    v->page_blocks.reserve(packed.pages.size());
+    for(const auto& p:packed.pages){
+        const uint8_t* ptr=p.size?(packed.payload.data()+p.offset):nullptr;
+        v->page_blocks.push_back(c.page_pool->intern(ptr,p.size));
+    }
+    return v;
+}
 std::shared_ptr<const Version> make_version(Control& c,const std::vector<uint8_t>& bytes,uint64_t number){
     auto image=decode_packed_image(bytes,c.options.max_logical_bytes);
+    if(c.options.enable_page_cow_dedup){
+        auto v=std::make_shared<Version>();
+        v->arena=c.arena;v->paged_mode=true;v->number=number;
+        v->rows=image.rows;v->cols=image.cols;
+        v->payload_bytes=image.packed.payload.size();
+        v->stored_image_bytes=bytes.size();
+        v->page_blocks.reserve(image.packed.pages.size());
+        for(const auto& p:image.packed.pages){
+            const uint8_t* ptr=p.size?(image.packed.payload.data()+p.offset):nullptr;
+            v->page_blocks.push_back(c.page_pool->intern(ptr,p.size));
+        }
+        std::vector<uint8_t>().swap(image.packed.payload);
+        v->metadata=std::move(image.packed);
+        return v;
+    }
     auto v=std::make_shared<Version>();v->arena=c.arena;v->number=number;
     v->rows=image.rows;v->cols=image.cols;v->payload_offset=image.payload_offset;
-    v->payload_bytes=image.packed.payload.size();
+    v->payload_bytes=image.packed.payload.size();v->stored_image_bytes=bytes.size();
     std::vector<uint8_t>().swap(image.packed.payload);v->metadata=std::move(image.packed);
     v->extent=c.arena->allocate(bytes);return v;
 }
@@ -185,42 +274,147 @@ uint64_t version_number(State& state){
     return state.next_content++;
 }
 std::vector<uint8_t> read_version(const Version& version,uint64_t offset,uint64_t length){
-    const auto v=version.view();
-    if(offset>v.logical_bytes||length>v.logical_bytes-offset||length>SIZE_MAX)
+    if(offset>version.metadata.logical_bytes||length>version.metadata.logical_bytes-offset||length>SIZE_MAX)
         throw std::invalid_argument("object read range rejected");
     std::vector<uint8_t> out(size_t(length),0);uint8_t tile[kPageSize];uint64_t copied=0;
     while(copied<length){
         const uint64_t address=offset+copied;TileAccess a{};
-        if(!access_tile(v,address/kPageSize,a)||!decode_tile_fast_cpu(a,tile))throw std::runtime_error("stored page failed CRC");
+        if(!version.page_access(address/kPageSize,a)||!decode_tile_fast_cpu(a,tile))
+            throw std::runtime_error("stored page failed CRC");
         const uint64_t begin=address-a.address,n=std::min<uint64_t>(a.length-begin,length-copied);
         std::copy_n(tile+begin,size_t(n),out.data()+copied);copied+=n;
     }
     return out;
 }
-PackedMatrix encode_bytes(const std::vector<uint8_t>& bytes,uint32_t rows,uint32_t cols){
+bool same_model(const Model& a,const Model& b){
+    return std::memcmp(&a,&b,sizeof(Model))==0;
+}
+// Exact bounded hybrid multi-codec selector:
+// Evaluates Raw, leading-page Coordinate, interior-sampled Coordinate (when >=2
+// pages), and leading-page Integer Neural Entropy (rANS). Selects the exact
+// subset S minimizing 401*|S| + sum_p min(raw_p, min_{m in S} coded_size(p,m)).
+// Guaranteed never larger than Raw or single-coordinate v0.2 on any input.
+PackedMatrix encode_bytes(const std::vector<uint8_t>& bytes,uint32_t rows,uint32_t cols,bool enable_entropy=false){
     if(!rows||!cols||uint64_t(rows)*cols!=bytes.size())throw std::invalid_argument("object byte shape mismatch");
     PackedMatrix raw;raw.logical_bytes=bytes.size();raw.payload=bytes;
+    const uint64_t page_count=bytes.size()/kPageSize+(bytes.size()%kPageSize!=0);
+    raw.pages.reserve(size_t(page_count));
     for(uint64_t at=0;at<bytes.size();at+=kPageSize){
         const auto n=uint32_t(std::min<uint64_t>(kPageSize,bytes.size()-at));
         raw.pages.push_back({at,n,0,crc32(bytes.data()+at,n),0});
     }
     if(bytes.size()<=401)return raw;
-    CoordinateTrainer trainer;trainer.add(0,bytes.data(),uint32_t(std::min<uint64_t>(kPageSize,bytes.size())));
-    PackedMatrix neural;neural.logical_bytes=bytes.size();neural.models={trainer.fit()};neural.types={kCoordinateModel};
-    uint8_t coded[kPageSize];
-    for(uint64_t at=0;at<bytes.size();at+=kPageSize){
-        const auto n=uint32_t(std::min<uint64_t>(kPageSize,bytes.size()-at));
-        const auto meta=encode_coordinate(neural.models[0],at,bytes.data()+at,n,coded);
-        neural.pages.push_back({neural.payload.size(),meta.size,meta.mode==kNeural?1u:0u,meta.crc,0});
-        if(meta.size)neural.payload.insert(neural.payload.end(),coded,coded+meta.size);
+    struct Candidate { Model model; uint8_t type; };
+    std::vector<Candidate> candidates;
+    // 1) Leading-page coordinate model (matches v0.2 baseline candidate).
+    {
+        CoordinateTrainer trainer;
+        trainer.add(0,bytes.data(),uint32_t(std::min<uint64_t>(kPageSize,bytes.size())));
+        candidates.push_back({trainer.fit(),kCoordinateModel});
     }
-    return neural.payload.size()+401<raw.payload.size()?std::move(neural):std::move(raw);
+    // 2) Interior-sampled coordinate model for mixed objects whose page 0 is
+    // unstructured (e.g., header/random page followed by structured pages).
+    if(page_count>=2){
+        CoordinateTrainer trainer;
+        const uint64_t limit=std::min<uint64_t>(page_count,4);
+        for(uint64_t p=1;p<limit;++p){
+            const uint64_t at=p*kPageSize;
+            const auto n=uint32_t(std::min<uint64_t>(kPageSize,bytes.size()-at));
+            trainer.add(at,bytes.data()+at,n);
+        }
+        const Model sampled=trainer.fit();
+        if(!same_model(sampled,candidates[0].model))
+            candidates.push_back({sampled,kCoordinateModel});
+    }
+    // 3) Page-local Transform + fast LZ77 block codec (zero training cost,
+    // handles text, docs, OS metadata, FP16/BF16/INT8 tensors).
+    candidates.push_back({Model{},kBlockLzModel});
+    // 4) Optional integer neural entropy (rANS) model trained on up to 4 leading pages.
+    if(enable_entropy){
+        Model entropy{};
+        const uint64_t limit=std::min<uint64_t>(page_count,4);
+        for(uint64_t p=0;p<limit;++p){
+            const uint64_t at=p*kPageSize;
+            const auto n=uint32_t(std::min<uint64_t>(kPageSize,bytes.size()-at));
+            train_page(entropy,bytes.data()+at,n);
+        }
+        candidates.push_back({entropy,kEntropyModel});
+    }
+    const size_t M=candidates.size(); // at most 4
+    std::vector<std::array<uint32_t,5>> sizes(static_cast<size_t>(page_count));
+    for(uint64_t p=0;p<page_count;++p){
+        const uint64_t at=p*kPageSize;
+        const auto n=uint32_t(std::min<uint64_t>(kPageSize,bytes.size()-at));
+        sizes[size_t(p)][0]=n;
+        for(size_t m=0;m<M;++m){
+            if(candidates[m].type==kCoordinateModel)
+                sizes[size_t(p)][m+1]=score_coordinate(candidates[m].model,at,bytes.data()+at,n);
+            else if(candidates[m].type==kBlockLzModel)
+                sizes[size_t(p)][m+1]=score_block_lz(bytes.data()+at,n);
+            else
+                sizes[size_t(p)][m+1]=score_page(candidates[m].model,bytes.data()+at,n);
+        }
+    }
+    uint64_t best_cost=bytes.size();
+    uint32_t best_mask=0,best_models=0;
+    for(uint32_t mask=1;mask<(1u<<M);++mask){
+        uint32_t kcount=0;
+        for(size_t m=0;m<M;++m)if(mask&(1u<<m))++kcount;
+        uint64_t cost=uint64_t(kcount)*401;
+        for(uint64_t p=0;p<page_count;++p){
+            uint32_t best_p=sizes[size_t(p)][0];
+            for(size_t m=0;m<M;++m)
+                if((mask&(1u<<m))&&sizes[size_t(p)][m+1]<best_p)best_p=sizes[size_t(p)][m+1];
+            cost+=best_p;
+        }
+        if(cost<best_cost||(cost==best_cost&&kcount<best_models)){
+            best_cost=cost;best_mask=mask;best_models=kcount;
+        }
+    }
+    if(!best_mask)return raw;
+    PackedMatrix chosen;chosen.logical_bytes=bytes.size();
+    chosen.pages.reserve(size_t(page_count));
+    for(size_t m=0;m<M;++m)if(best_mask&(1u<<m)){
+        chosen.models.push_back(candidates[m].model);
+        chosen.types.push_back(candidates[m].type);
+    }
+    uint8_t coded[kPageSize],best_buf[kPageSize];
+    for(uint64_t p=0;p<page_count;++p){
+        const uint64_t at=p*kPageSize;
+        const auto n=uint32_t(std::min<uint64_t>(kPageSize,bytes.size()-at));
+        const uint8_t* src=bytes.data()+at;
+        PageMeta best_meta{n,kRaw,raw.pages[size_t(p)].crc};
+        uint32_t best_sel=0;
+        for(size_t m=0;m<chosen.models.size();++m){
+            const auto meta=chosen.types[m]==kCoordinateModel
+                ?encode_coordinate(chosen.models[m],at,src,n,coded)
+                :(chosen.types[m]==kBlockLzModel
+                    ?encode_block_lz(src,n,coded)
+                    :encode_page(chosen.models[m],src,n,coded));
+            if(meta.size<best_meta.size){
+                best_meta=meta;best_sel=uint32_t(m)+1;
+                if(meta.size)std::copy_n(coded,meta.size,best_buf);
+            }
+        }
+        chosen.pages.push_back({chosen.payload.size(),best_meta.size,best_sel,best_meta.crc,0});
+        if(best_sel){
+            if(best_meta.size)chosen.payload.insert(chosen.payload.end(),best_buf,best_buf+best_meta.size);
+        }else{
+            chosen.payload.insert(chosen.payload.end(),src,src+n);
+        }
+    }
+    return chosen;
 }
 StorageCapability replace(Control& c,const StorageCapability& cap,uint32_t caller,const PackedMatrix& packed){
     const auto& current=authorize(c,cap,caller,Write);
     State next=c.state;const auto id=version_number(next);
-    auto image=encode_packed_image(packed,current.current->rows,current.current->cols);
-    next.slots[uint32_t(cap.handle)].current=make_version(c,image,id);
+    if(c.options.enable_page_cow_dedup){
+        next.slots[uint32_t(cap.handle)].current=
+            make_version_paged(c,packed,current.current->rows,current.current->cols,id);
+    }else{
+        auto image=encode_packed_image(packed,current.current->rows,current.current->cols);
+        next.slots[uint32_t(cap.handle)].current=make_version(c,image,id);
+    }
     commit(c,std::move(next));return issue(c,cap.handle,caller);
 }
 } // storage_detail
@@ -231,7 +425,9 @@ StorageService::StorageService(StorageOptions options,const std::filesystem::pat
        options.max_logical_bytes>1024ull*1024*1024||!options.max_objects||options.max_objects>4096||
        !options.max_grants||options.max_grants>256)throw std::invalid_argument("unsupported storage simulation limits");
     auto c=std::make_shared<Control>();c->options=options;c->session=fresh_session();
-    c->arena=std::make_shared<StorageArena>(options.arena_bytes);c->state.slots.resize(options.max_objects);
+    c->arena=std::make_shared<StorageArena>(options.arena_bytes);
+    if(options.enable_page_cow_dedup)c->page_pool=std::make_shared<PagePool>(c->arena);
+    c->state.slots.resize(options.max_objects);
     if(!path.empty()){
         const uint64_t metadata=64+uint64_t(options.max_objects)*(40+uint64_t(options.max_grants)*16);
         c->journal=std::make_unique<SnapshotJournal>(path,checked_byte_add(options.arena_bytes,metadata));
@@ -253,13 +449,16 @@ StorageCapability StorageService::create(const PackedMatrix& packed,uint32_t row
     if(s.generation==UINT32_MAX)throw std::overflow_error("object generation exhausted");
     ++s.generation;s.live=true;s.owner=owner;s.access={{owner,{1,AllRights}}};
     const auto version=version_number(next);
-    s.current=make_version(c,encode_packed_image(packed,rows,cols),version);
+    if(c.options.enable_page_cow_dedup)
+        s.current=make_version_paged(c,packed,rows,cols,version);
+    else
+        s.current=make_version(c,encode_packed_image(packed,rows,cols),version);
     const auto h=handle(index,s);commit(c,std::move(next));return issue(c,h,owner);
 }
 StorageCapability StorageService::create_bytes(const std::vector<uint8_t>& bytes,uint32_t rows,uint32_t cols,uint32_t owner){
     auto& c=healthy(control_);
     if(bytes.size()>c.options.max_logical_bytes)throw std::invalid_argument("object exceeds logical limit");
-    return create(encode_bytes(bytes,rows,cols),rows,cols,owner);
+    return create(encode_bytes(bytes,rows,cols,c.options.enable_entropy_codec),rows,cols,owner);
 }
 StorageCapability StorageService::capability(uint64_t h,uint32_t caller) const{return issue(healthy(control_),h,caller);}
 std::vector<StorageCapability> StorageService::list(uint32_t caller) const{
@@ -270,18 +469,71 @@ std::vector<StorageCapability> StorageService::list(uint32_t caller) const{
 }
 StorageInfo StorageService::info(const StorageCapability& cap,uint32_t caller) const{
     auto& c=healthy(control_);const auto& s=authorize(c,cap,caller,0);const auto& v=*s.current;
-    return {cap.handle,v.number,v.metadata.logical_bytes,v.extent.length,v.extent.offset,v.rows,v.cols,s.owner,0};
+    return {cap.handle,v.number,v.metadata.logical_bytes,v.stored_bytes(),v.arena_offset(),v.rows,v.cols,s.owner,0};
 }
 std::vector<uint8_t> StorageService::read(const StorageCapability& cap,uint32_t caller,uint64_t offset,uint64_t length) const{
     auto& c=healthy(control_);return read_version(*authorize(c,cap,caller,Read).current,offset,length);
 }
 StorageCapability StorageService::write(const StorageCapability& cap,uint32_t caller,uint64_t offset,const std::vector<uint8_t>& bytes){
     auto& c=healthy(control_);const auto& version=*authorize(c,cap,caller,Write).current;
-    const auto view=version.view();
-    if(offset>view.logical_bytes||bytes.size()>view.logical_bytes-offset)throw std::invalid_argument("object write range rejected");
+    const uint64_t logical=version.metadata.logical_bytes;
+    if(offset>logical||bytes.size()>logical-offset)throw std::invalid_argument("object write range rejected");
     if(bytes.empty())return issue(c,cap.handle,caller);
+    const uint64_t stop=offset+bytes.size();
+    const uint64_t page_count=version.metadata.pages.size();
+    const uint32_t model_count=uint32_t(version.metadata.models.size());
+    uint8_t plain[kPageSize],coded[kPageSize],best[kPageSize];
+
+    if(c.options.enable_page_cow_dedup){
+        // O(K_dirty) page-granular Copy-on-Write: clean pages are shared by
+        // refcount without arena allocation, byte copy, or redundant re-decode.
+        State next=c.state;const auto id=version_number(next);
+        auto v=std::make_shared<Version>();
+        v->arena=c.arena;v->paged_mode=true;v->number=id;
+        v->rows=version.rows;v->cols=version.cols;
+        v->metadata.logical_bytes=logical;
+        v->metadata.models=version.metadata.models;
+        v->metadata.types=version.metadata.types;
+        v->metadata.pages.reserve(size_t(page_count));
+        v->page_blocks.reserve(size_t(page_count));
+        uint64_t payload_bytes=0;
+        for(uint64_t page=0;page<page_count;++page){
+            const uint64_t addr=page*kPageSize;
+            const uint32_t len=uint32_t(std::min<uint64_t>(kPageSize,logical-addr));
+            if(addr<stop&&offset<addr+len){
+                TileAccess a{};
+                if(!version.page_access(page,a)||!decode_tile_fast_cpu(a,plain))
+                    throw std::runtime_error("stored page failed CRC");
+                const auto lo=std::max(offset,a.address),hi=std::min(stop,a.address+a.length);
+                std::copy_n(bytes.data()+lo-offset,size_t(hi-lo),plain+lo-a.address);
+                PageMeta chosen{a.length,kRaw,crc32(plain,a.length)};uint32_t selector=0;
+                std::copy_n(plain,a.length,best);
+                for(uint32_t model=0;model<model_count;++model){
+                    const auto candidate=version.metadata.types[model]==kCoordinateModel?
+                        encode_coordinate(version.metadata.models[model],a.address,plain,a.length,coded):
+                        (version.metadata.types[model]==kBlockLzModel?
+                            encode_block_lz(plain,a.length,coded):
+                            encode_page(version.metadata.models[model],plain,a.length,coded));
+                    if(candidate.size<chosen.size){chosen=candidate;selector=model+1;std::copy_n(coded,chosen.size,best);}
+                }
+                v->metadata.pages.push_back({payload_bytes,chosen.size,selector,chosen.crc,0});
+                v->page_blocks.push_back(c.page_pool->intern(chosen.size?best:nullptr,chosen.size));
+                payload_bytes+=chosen.size;
+            }else{
+                const auto& old=version.metadata.pages[size_t(page)];
+                v->metadata.pages.push_back({payload_bytes,old.size,old.selector,old.crc,0});
+                v->page_blocks.push_back(version.page_blocks[size_t(page)]);
+                payload_bytes+=old.size;
+            }
+        }
+        v->payload_bytes=payload_bytes;
+        v->stored_image_bytes=storage_image_detail::image_size(page_count,model_count,payload_bytes);
+        next.slots[uint32_t(cap.handle)].current=std::move(v);
+        commit(c,std::move(next));return issue(c,cap.handle,caller);
+    }
+
+    const auto view=version.view();
     PackedMatrix updated=version.metadata;updated.pages.clear();
-    uint8_t plain[kPageSize],coded[kPageSize],best[kPageSize];const uint64_t stop=offset+bytes.size();
     for(uint64_t page=0;page<view.page_count;++page){
         TileAccess a{};if(!access_tile(view,page,a))throw std::logic_error("stored descriptor invalid");
         if(a.address<stop&&offset<a.address+a.length){
@@ -293,7 +545,9 @@ StorageCapability StorageService::write(const StorageCapability& cap,uint32_t ca
             for(uint32_t model=0;model<view.model_count;++model){
                 const auto candidate=view.types[model]==kCoordinateModel?
                     encode_coordinate(view.models[model],a.address,plain,a.length,coded):
-                    encode_page(view.models[model],plain,a.length,coded);
+                    (view.types[model]==kBlockLzModel?
+                        encode_block_lz(plain,a.length,coded):
+                        encode_page(view.models[model],plain,a.length,coded));
                 if(candidate.size<chosen.size){chosen=candidate;selector=model+1;std::copy_n(coded,chosen.size,best);}
             }
             updated.pages.push_back({updated.payload.size(),chosen.size,selector,chosen.crc,0});
@@ -308,7 +562,7 @@ StorageCapability StorageService::write(const StorageCapability& cap,uint32_t ca
 }
 StorageCapability StorageService::optimize(const StorageCapability& cap,uint32_t caller){
     auto& c=healthy(control_);const auto& v=*authorize(c,cap,caller,Write).current;
-    const auto bytes=read_version(v,0,v.metadata.logical_bytes);const auto packed=encode_bytes(bytes,v.rows,v.cols);
+    const auto bytes=read_version(v,0,v.metadata.logical_bytes);const auto packed=encode_bytes(bytes,v.rows,v.cols,c.options.enable_entropy_codec);
     const auto old=plan_matvec(v.rows,v.cols,v.payload_bytes,uint32_t(v.metadata.models.size()));
     if(plan_upload(packed,v.rows,v.cols).packed_bytes>=old.packed_bytes)return issue(c,cap.handle,caller);
     return replace(c,cap,caller,packed);
@@ -341,14 +595,40 @@ void StorageService::erase(const StorageCapability& cap,uint32_t caller){
     commit(c,std::move(next));
 }
 std::shared_ptr<ComputeJob> StorageService::submit(const StorageCapability& cap,uint32_t caller,const std::vector<uint8_t>& x,DispatchOptions options){
+    return submit_gemm(cap,caller,x,1,options);
+}
+std::shared_ptr<ComputeJob> StorageService::submit_gemm(const StorageCapability& cap,uint32_t caller,
+                                                        const std::vector<uint8_t>& x,uint32_t batch_cols,
+                                                        DispatchOptions options){
     auto& c=healthy(control_);const auto& v=authorize(c,cap,caller,Compute).current;
-    if(x.size()!=v->cols)throw std::invalid_argument("compute input shape mismatch");
-    auto job=std::make_shared<Job>();job->control=control_;job->version=v;job->cap=cap;job->caller=caller;job->input=x;job->options=options;
+    if(!batch_cols||x.size()!=uint64_t(v->cols)*batch_cols)throw std::invalid_argument("compute input shape mismatch");
+    options.batch_cols=batch_cols;
+    auto job=std::make_shared<Job>();job->control=control_;job->version=v;job->cap=cap;
+    job->caller=caller;job->batch_cols=batch_cols;job->input=x;job->options=options;
     return std::shared_ptr<ComputeJob>(new ComputeJob(std::move(job)));
 }
 uint64_t StorageService::arena_used_bytes() const{return healthy(control_).arena->used_bytes();}
 uint64_t StorageService::current_object_bytes() const{
-    uint64_t bytes=0;for(const auto& slot:healthy(control_).state.slots)if(slot.live)bytes+=slot.current->extent.length;return bytes;
+    uint64_t bytes=0;for(const auto& slot:healthy(control_).state.slots)if(slot.live)bytes+=slot.current->stored_bytes();return bytes;
+}
+uint64_t StorageService::dedup_saved_bytes() const{
+    const auto& c=healthy(control_);
+    if(!c.options.enable_page_cow_dedup)return 0;
+    uint64_t referenced=0,unique_bytes=0;
+    std::set<const PagePool::Block*> seen;
+    for(const auto& slot:c.state.slots){
+        if(!slot.live)continue;
+        for(const auto& b:slot.current->page_blocks){
+            if(!b||!b->size())continue;
+            referenced+=b->size();
+            if(seen.insert(b.get()).second)unique_bytes+=b->size();
+        }
+    }
+    return referenced>unique_bytes?referenced-unique_bytes:0;
+}
+uint64_t StorageService::unique_page_blocks() const{
+    const auto& c=healthy(control_);
+    return c.page_pool?c.page_pool->unique_blocks():0;
 }
 uint64_t StorageService::prepared_cache_charge() const{
     const auto& c=healthy(control_);
@@ -364,6 +644,7 @@ void ComputeJob::cancel() noexcept{if(!terminal()){job_->status=JobStatus::Cance
 const std::string& ComputeJob::error() const noexcept{return job_->error;}
 uint64_t ComputeJob::content_version() const noexcept{return job_->cap.content_version;}
 bool ComputeJob::reused_preparation() const noexcept{return job_->reused;}
+uint32_t ComputeJob::batch_cols() const noexcept{return job_->batch_cols;}
 ComputeRoute ComputeJob::route() const{if(!job_->has_route)throw std::logic_error("job not prepared");return job_->route;}
 const std::vector<int64_t>& ComputeJob::result() const{
     if(status()!=JobStatus::Completed)throw std::logic_error("job output is not published");
@@ -378,12 +659,11 @@ void ComputeJob::step(){
     try{
         if(status()==JobStatus::Queued){
             // Authorization is checked above even on a cache hit. Reuse
-            // only the same immutable version and exact selection budget.
-            // A queued old-version job is allowed to finish, but may not
-            // install a new cache entry for a no-longer-current version.
+            // only the same immutable version, exact selection budget and batch width.
             auto& control=healthy(c);
             if(control.cached_plan&&control.cached_version.lock()==job_->version&&
-               control.cached_budget==job_->options.max_working_bytes){
+               control.cached_budget==job_->options.max_working_bytes&&
+               control.cached_batch==job_->options.batch_cols){
                 job_->prepared=control.cached_plan;job_->reused=true;
             }else{
                 auto packed=job_->version->packed();
@@ -394,12 +674,16 @@ void ComputeJob::step(){
                    resolve(control,job_->cap.handle).current==job_->version){
                     control.cached_version=job_->version;
                     control.cached_budget=job_->options.max_working_bytes;
+                    control.cached_batch=job_->options.batch_cols;
                     control.cached_plan=job_->prepared;
                 }
             }
             job_->route=job_->prepared->route();job_->has_route=true;job_->status=JobStatus::Prepared;
         }else if(status()==JobStatus::Prepared){
-            job_->staged=job_->prepared->matvec(job_->input);job_->status=JobStatus::Computed;
+            job_->staged=job_->batch_cols==1
+                ?job_->prepared->matvec(job_->input)
+                :job_->prepared->gemm(job_->input,job_->batch_cols);
+            job_->status=JobStatus::Computed;
         }else{
             job_->result=std::move(job_->staged);job_->status=JobStatus::Completed;job_->release();
         }

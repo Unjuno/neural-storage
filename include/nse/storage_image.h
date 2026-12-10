@@ -109,7 +109,7 @@ inline PackedImage decode_packed_image(const std::vector<uint8_t>& image,
         throw std::invalid_argument("packed image body CRC rejected");
     for(uint32_t model=0;model<models;++model){
         const auto type=image[header_size+size_t(model)*401];
-        if(type!=kEntropyModel&&type!=kCoordinateModel)throw std::invalid_argument("packed image model type rejected");
+        if(type!=kEntropyModel&&type!=kCoordinateModel&&type!=kBlockLzModel)throw std::invalid_argument("packed image model type rejected");
     }
     const uint64_t directory=header_size+uint64_t(models)*401;
     uint64_t next_offset=0;
@@ -125,7 +125,8 @@ inline PackedImage decode_packed_image(const std::vector<uint8_t>& image,
         }else{
             const auto type=image[header_size+size_t(selector-1)*401];
             if((type==kEntropyModel&&(size<4||size>=n))||
-               (type==kCoordinateModel&&(size>=n||(size&&size<3))))
+               (type==kCoordinateModel&&(size>=n||(size&&size<3)))||
+               (type==kBlockLzModel&&(size<2||size>=n)))
                 throw std::invalid_argument("packed image codec size rejected");
         }
         next_offset+=size;

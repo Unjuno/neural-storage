@@ -102,6 +102,8 @@ inline bool decode_tile_fast_cpu(const TileAccess& a,uint8_t* out){
             for(uint32_t b=0;b<kBits;++b)heads[b]=make_page_head(*a.model,b,a.address);
             for(uint32_t i=0;i<a.length;++i)out[i]=predict_page(heads,i);
             if(!apply_coordinate_residual(a.payload,a.meta,out,a.length))return false;
+        }else if(a.type==kBlockLzModel){
+            if(!decode_block_lz_body(a.payload,a.meta,out,a.length))return false;
         }else if(a.type==kEntropyModel){
             if(!decode_page_body(*a.model,a.payload,a.meta,out,a.length))return false;
         }else return false;

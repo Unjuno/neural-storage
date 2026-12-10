@@ -36,6 +36,8 @@ __device__ bool load_tile(PackedView v,uint64_t page,uint8_t* tile,TileAccess& a
         for(uint32_t i=threadIdx.x;i<a.length;i+=blockDim.x)tile[i]=predict_page(heads,i);
         __syncthreads();
         if(threadIdx.x==0)ok=apply_coordinate_residual(a.payload,a.meta,tile,a.length)?1:0;
+    }else if(a.type==kBlockLzModel){
+        if(threadIdx.x==0)ok=decode_block_lz_body(a.payload,a.meta,tile,a.length)?1:0;
     }else if(threadIdx.x==0)ok=decode_page_body(*a.model,a.payload,a.meta,tile,a.length)?1:0;
     __syncthreads();
     const bool decoded=ok!=0;
