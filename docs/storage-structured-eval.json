@@ -1,0 +1,13 @@
+{
+  "measurement_type": "CPU_MEASURED_SERVICE_END_TO_END",
+  "batch_cols": 16,
+  "hot_iters": 100,
+  "results": [
+    {"dataset": "bf16_dense_mantissa_heldout", "route": "BytePlane", "rows": 256, "cols": 256, "cache_bytes": 72144, "auto_cold_ms": 22.3338, "auto_hot_ms": 0.1371, "dense_cold_ms": 3.0360, "dense_hot_ms": 0.2571, "hot_speedup": 1.8757, "breakeven_calls": 161, "cache_hits": 100, "hot_calls": 100},
+    {"dataset": "bf16_structured_heldout", "route": "ExactLowRank", "rows": 256, "cols": 256, "cache_bytes": 51904, "auto_cold_ms": 181.4745, "auto_hot_ms": 0.0136, "dense_cold_ms": 2.9296, "dense_hot_ms": 0.2652, "hot_speedup": 19.4416, "breakeven_calls": 710, "cache_hits": 100, "hot_calls": 100},
+    {"dataset": "int32_structured_heldout", "route": "SparseCSR", "rows": 256, "cols": 256, "cache_bytes": 50412, "auto_cold_ms": 144.9174, "auto_hot_ms": 0.0130, "dense_cold_ms": 2.4876, "dense_hot_ms": 0.2521, "hot_speedup": 19.4502, "breakeven_calls": 596, "cache_hits": 100, "hot_calls": 100},
+    {"dataset": "nn_lora_r4_out3_heldout", "route": "ExactLowRank", "rows": 256, "cols": 256, "cache_bytes": 46086, "auto_cold_ms": 139.9547, "auto_hot_ms": 0.0208, "dense_cold_ms": 1.5480, "dense_hot_ms": 0.2619, "hot_speedup": 12.6080, "breakeven_calls": 575, "cache_hits": 100, "hot_calls": 100},
+    {"dataset": "nn_pruned_98_heldout", "route": "SparseCSR", "rows": 256, "cols": 256, "cache_bytes": 44607, "auto_cold_ms": 217.1457, "auto_hot_ms": 0.0077, "dense_cold_ms": 2.6062, "dense_hot_ms": 0.2582, "hot_speedup": 33.4490, "breakeven_calls": 857, "cache_hits": 100, "hot_calls": 100},
+    {"dataset": "random_incompressible_neg", "route": "Dense", "rows": 256, "cols": 256, "cache_bytes": 102640, "auto_cold_ms": 21.2974, "auto_hot_ms": 0.2629, "dense_cold_ms": 1.4911, "dense_hot_ms": 0.2602, "hot_speedup": 0.9896, "breakeven_calls": -1, "cache_hits": 100, "hot_calls": 100}
+  ]
+}

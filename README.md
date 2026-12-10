@@ -169,3 +169,14 @@ python3 tools/structured_eval.py build . docs/structured-eval-results.json
 ```
 
 On held-out $256\times 256$ test matrices, `ExactLowRank` achieves **5.5×–60.2×** lossless compression (**3.7×–12.6×** smaller than `zstd -3`) and **7.0×–13.1×** faster hot CPU GEMM ($K=16$) with exact `int64_t` parity; `BytePlane` achieves **11.8×–20.2×** lossless compression (**1.34×–1.60×** smaller than `zstd -3`) and **14.4×–18.2×** faster hot CPU GEMM on structured BF16 and INT32 tensors; `SparseCSR` achieves **9.4×–43.2×** faster hot CPU GEMM on 90%–98% pruned weights and OS metadata. Dense Gaussian weights, random data, and source/docs fall back cleanly to `dense` with zero regression. CPU timings are measured on x86_64; GPU numbers are explicitly labeled hypothetical simulations. See [structured direct compute specification and H/T/D/C/U validation](docs/structured-direct-compute.md) and `docs/structured-eval-results.json`.
+
+## Service-level batched structured GEMM & plan reuse (Phase C.2 / D.3 / D.5)
+
+`StorageService::submit_gemm` integrates the 6-route `StructuredDispatch` into the 3-phase `ComputeJob` / `StorageScheduler` lifecycle with a mutually exclusive, budget-enforced (`max_prepared_cache_bytes`) immutable plan cache and $K$-amortized batched cost modeling (`SparseCSR` / `ExactLowRank` index reuse across $K$, `Direct` per-column gather/scatter accounting).
+
+```sh
+./build/nse_storage_structured_tests
+./build/nse_storage_structured_bench --k 16 --iters 100
+```
+
+On held-out $256\times 256$ objects at $K=16$ (100 hot calls, 100/100 cache hits, exact `int64_t` parity), end-to-end CPU `StorageService::submit_gemm` achieves **1.88×** (`BytePlane` on full-rank-mantissa BF16, break-even 161 calls), **12.61×–19.44×** (`ExactLowRank` on LoRA + outliers and structured BF16), and **19.45×–33.45×** (`SparseCSR` on structured INT32 and 98%-pruned weights) hot speedup over Dense-forced `submit_gemm`, while incompressible random data falls back cleanly to `Dense` (0.99×). Cold prepare overhead (~22–217 ms) makes single-use or write-heavy workloads below break-even slower than Dense. See [service-level structured GEMM & H5 validation](docs/storage-structured-gemm.md) and `docs/storage-structured-eval.json`.
