@@ -157,3 +157,15 @@ See [algorithm, full derivation, bounds and validation](docs/direct-compute.md),
 ## Practical workload validation
 
 `./build/nse_workload_bench .` measures CPU service operations on checked-in source/docs and synthetic matrices, checks exact results, and reports timing ranges and encoded sizes. `python3 tools/cli_real_data.py ./build/nse_store .` verifies independent CLI processes and compares size against independently framed 4 KiB DEFLATE pages. Snapshot writer omits never-used trailing slot records; optional `StorageOptions::max_prepared_cache_bytes` retains one immutable prepared plan within a conservative logical charge. See [practical validation](docs/practical-validation.md). No GPU performance claim.
+
+## Exact sparse & integer low-rank direct compute (Phase B.3 / C / D.7)
+
+`include/nse/structured_abi.h` and `include/nse/structured_compute.h` add flat, pointer-free POD descriptors (`StructuredBlobHeader` 64 B, `SparseCsrDescriptor` 32 B, `LowRankDescriptor` 48 B) with dual CRC-32 checks, lossless `SparseCsrMatrix` and `ExactLowRankMatrix` ($A = \frac{1}{D} U V^T + R$ via `__int128` Bareiss skeleton + deterministic RPCA/masked-ALS), a unified 5-route batch-aware `StructuredDispatch` (`direct`, `dictionary`, `sparse_csr`, `exact_lowrank`, `dense`), and a hypothetical GPU GEMM/Tensor-Core analytical simulator.
+
+```sh
+./build/nse_structured_compute_tests
+./build/nse_structured_bench .
+python3 tools/structured_eval.py build . docs/structured-eval-results.json
+```
+
+On held-out $256\times 256$ INT8 test matrices, `ExactLowRank` achieves **5.5×–60.2×** lossless compression (**3.7×–12.6×** smaller than `zstd -3`) and **6.7×–13.4×** faster hot CPU GEMM ($K=16$) with exact `int64_t` parity; `SparseCSR` achieves **9.2×–43.0×** faster hot CPU GEMM on 90%–98% pruned weights and OS metadata. Dense Gaussian weights, random data, and source/docs fall back cleanly to `dense` with zero regression. CPU timings are measured on x86_64; GPU numbers are explicitly labeled hypothetical simulations. See [structured direct compute specification and H/T/D/C/U validation](docs/structured-direct-compute.md) and `docs/structured-eval-results.json`.
