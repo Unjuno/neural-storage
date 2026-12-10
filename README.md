@@ -157,3 +157,14 @@ See [algorithm, full derivation, bounds and validation](docs/direct-compute.md),
 ## Practical workload validation
 
 `./build/nse_workload_bench .` measures CPU service operations on checked-in source/docs and synthetic matrices, checks exact results, and reports timing ranges and encoded sizes. `python3 tools/cli_real_data.py ./build/nse_store .` verifies independent CLI processes and compares size against independently framed 4 KiB DEFLATE pages. Snapshot writer omits never-used trailing slot records; optional `StorageOptions::max_prepared_cache_bytes` retains one immutable prepared plan within a conservative logical charge. See [practical validation](docs/practical-validation.md). No GPU performance claim.
+
+## Nonlinear algebraic-interval direct compute (Phase C.3 / C.4 / C.6)
+
+`include/nse/nonlinear_program.h` and `include/nse/nonlinear_compute.h` extend exact direct computation beyond one-bit-per-head coordinate models to multi-bit nonlinear threshold heads (up to 8 essential address bits per head, e.g., AND/OR/Majority/2D block masks/step thresholds) using exact essential-bit support reduction, complement simplification, common nonlinear subexpression merging, and optional fused piecewise-constant interval reduction. `PreparedNonlinearMatvec` adds batched exact INT8/INT64 GEMM (`matmul_col_major`) and zero-dummy-execution analytical work estimation (`estimate_work`); `ZeroMaterializationDispatch` provably skips full plaintext materialization when direct work strictly beats the `cols + rows` dictionary lower bound within budget. Existing `BitProgram`, `PreparedMatvec`, `PreparedDispatch`, and all legacy wire formats remain unchanged.
+
+```sh
+./build/nse_nonlinear_tests
+python3 tools/phase_c_eval.py ./build/nse_nonlinear_bench .
+```
+
+See [mathematical proofs, 12-dataset empirical evaluation, and H/T/D/C/U protocol](docs/nonlinear-direct-compute.md) and [reproducible results](docs/nonlinear-direct-results.json). CPU functional reference and hypothetical analytical GPU simulation only; no physical GPU timing claim.
