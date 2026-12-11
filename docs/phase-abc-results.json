@@ -21,29 +21,29 @@
         "deflate_4k_page": 9696,
         "row_dict": 29319,
         "csr_int8": 146503,
-        "nse_default": 12658,
-        "nse_entropy": 12658
+        "nse_default": 12012,
+        "nse_entropy": 12012
       },
       "nse_default": {
         "logical_B": 29299,
         "rows": 1,
         "cols": 29299,
-        "stored_B": 12658,
-        "ratio": 0.432,
-        "create_ms": 17.054,
-        "mono_pinned_arena_B": 25317,
-        "paged_pinned_arena_B": 13788,
-        "dedup_saved_B": 12002,
-        "mono_write_ms": 1.863,
-        "paged_write_ms": 0.768
+        "stored_B": 12012,
+        "ratio": 0.41,
+        "create_ms": 47.149,
+        "mono_pinned_arena_B": 24025,
+        "paged_pinned_arena_B": 13056,
+        "dedup_saved_B": 11356,
+        "mono_write_ms": 3.989,
+        "paged_write_ms": 2.96
       },
       "nse_entropy": {
         "logical_B": 29299,
         "rows": 1,
         "cols": 29299,
-        "stored_B": 12658,
-        "ratio": 0.432,
-        "create_ms": 49.255,
+        "stored_B": 12012,
+        "ratio": 0.41,
+        "create_ms": 79.576,
         "mono_pinned_arena_B": 0,
         "paged_pinned_arena_B": 0,
         "dedup_saved_B": 0,
@@ -66,29 +66,29 @@
         "deflate_4k_page": 14690,
         "row_dict": 30899,
         "csr_int8": 154403,
-        "nse_default": 18319,
-        "nse_entropy": 18319
+        "nse_default": 16998,
+        "nse_entropy": 16998
       },
       "nse_default": {
         "logical_B": 30879,
         "rows": 1,
         "cols": 30879,
-        "stored_B": 18319,
-        "ratio": 0.5933,
-        "create_ms": 22.042,
-        "mono_pinned_arena_B": 36638,
-        "paged_pinned_arena_B": 19981,
-        "dedup_saved_B": 17662,
-        "mono_write_ms": 2.34,
-        "paged_write_ms": 0.827
+        "stored_B": 16998,
+        "ratio": 0.5505,
+        "create_ms": 55.835,
+        "mono_pinned_arena_B": 33997,
+        "paged_pinned_arena_B": 18487,
+        "dedup_saved_B": 16342,
+        "mono_write_ms": 4.573,
+        "paged_write_ms": 3.328
       },
       "nse_entropy": {
         "logical_B": 30879,
         "rows": 1,
         "cols": 30879,
-        "stored_B": 18319,
-        "ratio": 0.5933,
-        "create_ms": 56.671,
+        "stored_B": 16998,
+        "ratio": 0.5505,
+        "create_ms": 90.218,
         "mono_pinned_arena_B": 0,
         "paged_pinned_arena_B": 0,
         "dedup_saved_B": 0,
@@ -111,29 +111,29 @@
         "deflate_4k_page": 7554,
         "row_dict": 66576,
         "csr_int8": 38903,
-        "nse_default": 6298,
-        "nse_entropy": 6298
+        "nse_default": 5083,
+        "nse_entropy": 5083
       },
       "nse_default": {
         "logical_B": 65536,
         "rows": 256,
         "cols": 256,
-        "stored_B": 6298,
-        "ratio": 0.0961,
-        "create_ms": 18.571,
-        "mono_pinned_arena_B": 12597,
-        "paged_pinned_arena_B": 5794,
-        "dedup_saved_B": 5450,
-        "mono_write_ms": 2.336,
-        "paged_write_ms": 0.314
+        "stored_B": 5083,
+        "ratio": 0.0776,
+        "create_ms": 44.548,
+        "mono_pinned_arena_B": 10166,
+        "paged_pinned_arena_B": 4494,
+        "dedup_saved_B": 4234,
+        "mono_write_ms": 2.605,
+        "paged_write_ms": 1.065
       },
       "nse_entropy": {
         "logical_B": 65536,
         "rows": 256,
         "cols": 256,
-        "stored_B": 6298,
-        "ratio": 0.0961,
-        "create_ms": 47.512,
+        "stored_B": 5083,
+        "ratio": 0.0776,
+        "create_ms": 74.14,
         "mono_pinned_arena_B": 0,
         "paged_pinned_arena_B": 0,
         "dedup_saved_B": 0,
@@ -145,32 +145,32 @@
           "K": 1,
           "route": "dense",
           "reused": 1,
-          "cold_ms": 2.463,
-          "hot_ms": 0.053,
-          "hot_ms_per_col": 0.053
+          "cold_ms": 1.752,
+          "hot_ms": 0.051,
+          "hot_ms_per_col": 0.051
         },
         {
           "K": 4,
           "route": "dense",
           "reused": 1,
-          "cold_ms": 2.588,
-          "hot_ms": 0.175,
-          "hot_ms_per_col": 0.044
+          "cold_ms": 1.869,
+          "hot_ms": 0.167,
+          "hot_ms_per_col": 0.042
         },
         {
           "K": 16,
           "route": "dense",
           "reused": 1,
-          "cold_ms": 2.892,
-          "hot_ms": 0.522,
-          "hot_ms_per_col": 0.033
+          "cold_ms": 2.144,
+          "hot_ms": 0.511,
+          "hot_ms_per_col": 0.032
         },
         {
           "K": 32,
           "route": "dense",
           "reused": 1,
-          "cold_ms": 3.383,
-          "hot_ms": 1.004,
+          "cold_ms": 2.647,
+          "hot_ms": 0.979,
           "hot_ms_per_col": 0.031
         }
       ]
@@ -198,12 +198,12 @@
         "cols": 256,
         "stored_B": 47643,
         "ratio": 0.727,
-        "create_ms": 33.347,
+        "create_ms": 80.74,
         "mono_pinned_arena_B": 95286,
         "paged_pinned_arena_B": 49713,
         "dedup_saved_B": 46794,
-        "mono_write_ms": 3.364,
-        "paged_write_ms": 0.538
+        "mono_write_ms": 4.66,
+        "paged_write_ms": 2.057
       },
       "nse_entropy": {
         "logical_B": 65536,
@@ -211,7 +211,7 @@
         "cols": 256,
         "stored_B": 47643,
         "ratio": 0.727,
-        "create_ms": 98.11,
+        "create_ms": 145.338,
         "mono_pinned_arena_B": 0,
         "paged_pinned_arena_B": 0,
         "dedup_saved_B": 0,
@@ -223,33 +223,33 @@
           "K": 1,
           "route": "dense",
           "reused": 1,
-          "cold_ms": 2.315,
-          "hot_ms": 0.057,
-          "hot_ms_per_col": 0.057
+          "cold_ms": 2.353,
+          "hot_ms": 0.053,
+          "hot_ms_per_col": 0.053
         },
         {
           "K": 4,
           "route": "dense",
           "reused": 1,
-          "cold_ms": 2.435,
-          "hot_ms": 0.175,
-          "hot_ms_per_col": 0.044
+          "cold_ms": 2.454,
+          "hot_ms": 0.172,
+          "hot_ms_per_col": 0.043
         },
         {
           "K": 16,
           "route": "dense",
           "reused": 1,
-          "cold_ms": 2.792,
-          "hot_ms": 0.513,
-          "hot_ms_per_col": 0.032
+          "cold_ms": 2.813,
+          "hot_ms": 0.529,
+          "hot_ms_per_col": 0.033
         },
         {
           "K": 32,
           "route": "dense",
           "reused": 1,
-          "cold_ms": 3.243,
-          "hot_ms": 1.07,
-          "hot_ms_per_col": 0.033
+          "cold_ms": 3.226,
+          "hot_ms": 1.007,
+          "hot_ms_per_col": 0.031
         }
       ]
     },
@@ -267,29 +267,29 @@
         "deflate_4k_page": 31435,
         "row_dict": 66576,
         "csr_int8": 328108,
-        "nse_default": 21191,
-        "nse_entropy": 21191
+        "nse_default": 6005,
+        "nse_entropy": 6005
       },
       "nse_default": {
         "logical_B": 65536,
         "rows": 256,
         "cols": 256,
-        "stored_B": 21191,
-        "ratio": 0.3233,
-        "create_ms": 40.11,
-        "mono_pinned_arena_B": 42383,
-        "paged_pinned_arena_B": 21823,
-        "dedup_saved_B": 20343,
-        "mono_write_ms": 3.586,
-        "paged_write_ms": 0.818
+        "stored_B": 6005,
+        "ratio": 0.0916,
+        "create_ms": 82.212,
+        "mono_pinned_arena_B": 12016,
+        "paged_pinned_arena_B": 5489,
+        "dedup_saved_B": 5162,
+        "mono_write_ms": 3.778,
+        "paged_write_ms": 2.285
       },
       "nse_entropy": {
         "logical_B": 65536,
         "rows": 256,
         "cols": 256,
-        "stored_B": 21191,
-        "ratio": 0.3233,
-        "create_ms": 68.557,
+        "stored_B": 6005,
+        "ratio": 0.0916,
+        "create_ms": 111.186,
         "mono_pinned_arena_B": 0,
         "paged_pinned_arena_B": 0,
         "dedup_saved_B": 0,
@@ -301,7 +301,7 @@
           "K": 1,
           "route": "dense",
           "reused": 1,
-          "cold_ms": 2.88,
+          "cold_ms": 1.825,
           "hot_ms": 0.053,
           "hot_ms_per_col": 0.053
         },
@@ -309,24 +309,24 @@
           "K": 4,
           "route": "dense",
           "reused": 1,
-          "cold_ms": 3.035,
-          "hot_ms": 0.171,
+          "cold_ms": 1.974,
+          "hot_ms": 0.172,
           "hot_ms_per_col": 0.043
         },
         {
           "K": 16,
           "route": "dense",
           "reused": 1,
-          "cold_ms": 3.336,
-          "hot_ms": 0.519,
+          "cold_ms": 2.336,
+          "hot_ms": 0.516,
           "hot_ms_per_col": 0.032
         },
         {
           "K": 32,
           "route": "dense",
           "reused": 1,
-          "cold_ms": 3.805,
-          "hot_ms": 1.006,
+          "cold_ms": 2.683,
+          "hot_ms": 0.979,
           "hot_ms_per_col": 0.031
         }
       ]
@@ -345,29 +345,29 @@
         "deflate_4k_page": 9290,
         "row_dict": 65296,
         "csr_int8": 327523,
-        "nse_default": 10288,
-        "nse_entropy": 10288
+        "nse_default": 4349,
+        "nse_entropy": 4349
       },
       "nse_default": {
         "logical_B": 65536,
         "rows": 256,
         "cols": 256,
-        "stored_B": 10288,
-        "ratio": 0.157,
-        "create_ms": 32.924,
-        "mono_pinned_arena_B": 20577,
-        "paged_pinned_arena_B": 10193,
-        "dedup_saved_B": 9440,
-        "mono_write_ms": 2.631,
-        "paged_write_ms": 0.686
+        "stored_B": 4349,
+        "ratio": 0.0664,
+        "create_ms": 58.138,
+        "mono_pinned_arena_B": 8698,
+        "paged_pinned_arena_B": 3709,
+        "dedup_saved_B": 3500,
+        "mono_write_ms": 3.283,
+        "paged_write_ms": 1.862
       },
       "nse_entropy": {
         "logical_B": 65536,
         "rows": 256,
         "cols": 256,
-        "stored_B": 10288,
-        "ratio": 0.157,
-        "create_ms": 54.072,
+        "stored_B": 4349,
+        "ratio": 0.0664,
+        "create_ms": 80.433,
         "mono_pinned_arena_B": 0,
         "paged_pinned_arena_B": 0,
         "dedup_saved_B": 0,
@@ -379,32 +379,32 @@
           "K": 1,
           "route": "dictionary",
           "reused": 1,
-          "cold_ms": 2.225,
-          "hot_ms": 0.05,
-          "hot_ms_per_col": 0.05
+          "cold_ms": 1.667,
+          "hot_ms": 0.054,
+          "hot_ms_per_col": 0.054
         },
         {
           "K": 4,
           "route": "dictionary",
           "reused": 1,
-          "cold_ms": 2.361,
-          "hot_ms": 0.182,
-          "hot_ms_per_col": 0.045
+          "cold_ms": 1.927,
+          "hot_ms": 0.165,
+          "hot_ms_per_col": 0.041
         },
         {
           "K": 16,
           "route": "dictionary",
           "reused": 1,
-          "cold_ms": 2.648,
-          "hot_ms": 0.521,
-          "hot_ms_per_col": 0.033
+          "cold_ms": 2.13,
+          "hot_ms": 0.507,
+          "hot_ms_per_col": 0.032
         },
         {
           "K": 32,
           "route": "dictionary",
           "reused": 1,
-          "cold_ms": 3.143,
-          "hot_ms": 0.985,
+          "cold_ms": 2.566,
+          "hot_ms": 0.991,
           "hot_ms_per_col": 0.031
         }
       ]
@@ -432,12 +432,12 @@
         "cols": 256,
         "stored_B": 10612,
         "ratio": 0.1619,
-        "create_ms": 41.073,
+        "create_ms": 121.885,
         "mono_pinned_arena_B": 21227,
         "paged_pinned_arena_B": 10409,
         "dedup_saved_B": 9766,
-        "mono_write_ms": 3.722,
-        "paged_write_ms": 1.55
+        "mono_write_ms": 7.888,
+        "paged_write_ms": 3.491
       },
       "nse_entropy": {
         "logical_B": 65536,
@@ -445,7 +445,7 @@
         "cols": 256,
         "stored_B": 10413,
         "ratio": 0.1589,
-        "create_ms": 102.152,
+        "create_ms": 242.169,
         "mono_pinned_arena_B": 0,
         "paged_pinned_arena_B": 0,
         "dedup_saved_B": 0,
@@ -457,33 +457,33 @@
           "K": 1,
           "route": "direct",
           "reused": 1,
-          "cold_ms": 2.466,
-          "hot_ms": 0.004,
-          "hot_ms_per_col": 0.004
+          "cold_ms": 6.828,
+          "hot_ms": 0.005,
+          "hot_ms_per_col": 0.005
         },
         {
           "K": 4,
           "route": "direct",
           "reused": 1,
-          "cold_ms": 2.44,
-          "hot_ms": 0.013,
+          "cold_ms": 4.156,
+          "hot_ms": 0.014,
           "hot_ms_per_col": 0.003
         },
         {
           "K": 16,
           "route": "direct",
           "reused": 1,
-          "cold_ms": 2.416,
-          "hot_ms": 0.031,
+          "cold_ms": 4.809,
+          "hot_ms": 0.032,
           "hot_ms_per_col": 0.002
         },
         {
           "K": 32,
           "route": "direct",
           "reused": 1,
-          "cold_ms": 2.465,
-          "hot_ms": 0.06,
-          "hot_ms_per_col": 0.002
+          "cold_ms": 4.808,
+          "hot_ms": 2.092,
+          "hot_ms_per_col": 0.065
         }
       ]
     },
@@ -510,12 +510,12 @@
         "cols": 256,
         "stored_B": 57344,
         "ratio": 0.875,
-        "create_ms": 33.475,
+        "create_ms": 147.172,
         "mono_pinned_arena_B": 114688,
         "paged_pinned_arena_B": 60029,
         "dedup_saved_B": 56495,
-        "mono_write_ms": 3.394,
-        "paged_write_ms": 0.554
+        "mono_write_ms": 4.857,
+        "paged_write_ms": 2.113
       },
       "nse_entropy": {
         "logical_B": 65536,
@@ -523,7 +523,7 @@
         "cols": 256,
         "stored_B": 57344,
         "ratio": 0.875,
-        "create_ms": 101.496,
+        "create_ms": 263.163,
         "mono_pinned_arena_B": 0,
         "paged_pinned_arena_B": 0,
         "dedup_saved_B": 0,
@@ -535,33 +535,33 @@
           "K": 1,
           "route": "dictionary",
           "reused": 1,
-          "cold_ms": 2.287,
-          "hot_ms": 0.057,
-          "hot_ms_per_col": 0.057
+          "cold_ms": 4.329,
+          "hot_ms": 0.051,
+          "hot_ms_per_col": 0.051
         },
         {
           "K": 4,
           "route": "dictionary",
           "reused": 1,
-          "cold_ms": 2.442,
-          "hot_ms": 0.188,
-          "hot_ms_per_col": 0.047
+          "cold_ms": 6.928,
+          "hot_ms": 0.207,
+          "hot_ms_per_col": 0.052
         },
         {
           "K": 16,
           "route": "dictionary",
           "reused": 1,
-          "cold_ms": 2.899,
-          "hot_ms": 0.783,
-          "hot_ms_per_col": 0.049
+          "cold_ms": 5.763,
+          "hot_ms": 0.499,
+          "hot_ms_per_col": 0.031
         },
         {
           "K": 32,
           "route": "dictionary",
           "reused": 1,
-          "cold_ms": 3.275,
-          "hot_ms": 1.044,
-          "hot_ms_per_col": 0.033
+          "cold_ms": 7.744,
+          "hot_ms": 2.007,
+          "hot_ms_per_col": 0.063
         }
       ]
     },
@@ -588,12 +588,12 @@
         "cols": 256,
         "stored_B": 849,
         "ratio": 0.013,
-        "create_ms": 32.146,
+        "create_ms": 39.819,
         "mono_pinned_arena_B": 1702,
         "paged_pinned_arena_B": 4,
         "dedup_saved_B": 4,
-        "mono_write_ms": 4.277,
-        "paged_write_ms": 1.627
+        "mono_write_ms": 3.913,
+        "paged_write_ms": 1.36
       },
       "nse_entropy": {
         "logical_B": 65536,
@@ -601,7 +601,7 @@
         "cols": 256,
         "stored_B": 849,
         "ratio": 0.013,
-        "create_ms": 92.636,
+        "create_ms": 163.854,
         "mono_pinned_arena_B": 0,
         "paged_pinned_arena_B": 0,
         "dedup_saved_B": 0,
@@ -613,7 +613,7 @@
           "K": 1,
           "route": "dictionary",
           "reused": 1,
-          "cold_ms": 2.701,
+          "cold_ms": 6.732,
           "hot_ms": 0.001,
           "hot_ms_per_col": 0.001
         },
@@ -621,7 +621,7 @@
           "K": 4,
           "route": "dictionary",
           "reused": 1,
-          "cold_ms": 2.688,
+          "cold_ms": 4.68,
           "hot_ms": 0.001,
           "hot_ms_per_col": 0.0
         },
@@ -629,7 +629,7 @@
           "K": 16,
           "route": "dictionary",
           "reused": 1,
-          "cold_ms": 2.737,
+          "cold_ms": 6.687,
           "hot_ms": 0.003,
           "hot_ms_per_col": 0.0
         },
@@ -637,7 +637,7 @@
           "K": 32,
           "route": "dictionary",
           "reused": 1,
-          "cold_ms": 2.691,
+          "cold_ms": 6.666,
           "hot_ms": 0.006,
           "hot_ms_per_col": 0.0
         }
@@ -666,12 +666,12 @@
         "cols": 256,
         "stored_B": 4945,
         "ratio": 0.0755,
-        "create_ms": 39.454,
+        "create_ms": 72.934,
         "mono_pinned_arena_B": 9890,
         "paged_pinned_arena_B": 8192,
         "dedup_saved_B": 4096,
-        "mono_write_ms": 3.257,
-        "paged_write_ms": 0.877
+        "mono_write_ms": 3.288,
+        "paged_write_ms": 0.844
       },
       "nse_entropy": {
         "logical_B": 65536,
@@ -679,7 +679,7 @@
         "cols": 256,
         "stored_B": 4945,
         "ratio": 0.0755,
-        "create_ms": 103.398,
+        "create_ms": 227.35,
         "mono_pinned_arena_B": 0,
         "paged_pinned_arena_B": 0,
         "dedup_saved_B": 0,
@@ -691,7 +691,7 @@
           "K": 1,
           "route": "dictionary",
           "reused": 1,
-          "cold_ms": 2.619,
+          "cold_ms": 4.394,
           "hot_ms": 0.004,
           "hot_ms_per_col": 0.004
         },
@@ -699,24 +699,24 @@
           "K": 4,
           "route": "dictionary",
           "reused": 1,
-          "cold_ms": 2.609,
-          "hot_ms": 0.013,
+          "cold_ms": 4.592,
+          "hot_ms": 0.012,
           "hot_ms_per_col": 0.003
         },
         {
           "K": 16,
           "route": "dictionary",
           "reused": 1,
-          "cold_ms": 2.688,
-          "hot_ms": 0.035,
-          "hot_ms_per_col": 0.002
+          "cold_ms": 10.289,
+          "hot_ms": 0.072,
+          "hot_ms_per_col": 0.004
         },
         {
           "K": 32,
           "route": "dictionary",
           "reused": 1,
-          "cold_ms": 2.905,
-          "hot_ms": 0.069,
+          "cold_ms": 6.057,
+          "hot_ms": 0.066,
           "hot_ms_per_col": 0.002
         }
       ]
@@ -744,12 +744,12 @@
         "cols": 256,
         "stored_B": 65984,
         "ratio": 1.0068,
-        "create_ms": 26.32,
+        "create_ms": 107.4,
         "mono_pinned_arena_B": 131968,
         "paged_pinned_arena_B": 69632,
         "dedup_saved_B": 65536,
-        "mono_write_ms": 2.533,
-        "paged_write_ms": 0.139
+        "mono_write_ms": 2.441,
+        "paged_write_ms": 0.132
       },
       "nse_entropy": {
         "logical_B": 65536,
@@ -757,7 +757,7 @@
         "cols": 256,
         "stored_B": 65984,
         "ratio": 1.0068,
-        "create_ms": 92.743,
+        "create_ms": 163.444,
         "mono_pinned_arena_B": 0,
         "paged_pinned_arena_B": 0,
         "dedup_saved_B": 0,
@@ -769,35 +769,217 @@
           "K": 1,
           "route": "dense",
           "reused": 1,
-          "cold_ms": 1.465,
-          "hot_ms": 0.053,
-          "hot_ms_per_col": 0.053
+          "cold_ms": 3.472,
+          "hot_ms": 0.051,
+          "hot_ms_per_col": 0.051
         },
         {
           "K": 4,
           "route": "dense",
           "reused": 1,
-          "cold_ms": 1.596,
-          "hot_ms": 0.177,
-          "hot_ms_per_col": 0.044
+          "cold_ms": 3.838,
+          "hot_ms": 0.169,
+          "hot_ms_per_col": 0.042
         },
         {
           "K": 16,
           "route": "dense",
           "reused": 1,
-          "cold_ms": 2.105,
-          "hot_ms": 0.516,
-          "hot_ms_per_col": 0.032
+          "cold_ms": 3.855,
+          "hot_ms": 0.487,
+          "hot_ms_per_col": 0.03
         },
         {
           "K": 32,
           "route": "dense",
           "reused": 1,
-          "cold_ms": 2.398,
-          "hot_ms": 0.983,
+          "cold_ms": 4.347,
+          "hot_ms": 1.001,
           "hot_ms_per_col": 0.031
         }
       ]
+    }
+  ],
+  "pareto_b5_cpu": [
+    {
+      "name": "os_page_metadata_64k",
+      "lambda_permille": 0,
+      "stored_B": 5083,
+      "route": "dense",
+      "K": 32,
+      "hot_ms": 1.0482,
+      "hot_ms_per_col": 0.0328
+    },
+    {
+      "name": "os_page_metadata_64k",
+      "lambda_permille": 100,
+      "stored_B": 5083,
+      "route": "dense",
+      "K": 32,
+      "hot_ms": 1.0458,
+      "hot_ms_per_col": 0.0327
+    },
+    {
+      "name": "os_page_metadata_64k",
+      "lambda_permille": 250,
+      "stored_B": 16632,
+      "route": "direct",
+      "K": 32,
+      "hot_ms": 0.1634,
+      "hot_ms_per_col": 0.0051
+    },
+    {
+      "name": "os_page_metadata_64k",
+      "lambda_permille": 500,
+      "stored_B": 16632,
+      "route": "direct",
+      "K": 32,
+      "hot_ms": 0.1625,
+      "hot_ms_per_col": 0.0051
+    },
+    {
+      "name": "nn_weights_int8_64k",
+      "lambda_permille": 0,
+      "stored_B": 47643,
+      "route": "dense",
+      "K": 32,
+      "hot_ms": 1.0462,
+      "hot_ms_per_col": 0.0327
+    },
+    {
+      "name": "nn_weights_int8_64k",
+      "lambda_permille": 100,
+      "stored_B": 47643,
+      "route": "dense",
+      "K": 32,
+      "hot_ms": 1.0044,
+      "hot_ms_per_col": 0.0314
+    },
+    {
+      "name": "nn_weights_int8_64k",
+      "lambda_permille": 250,
+      "stored_B": 47643,
+      "route": "dense",
+      "K": 32,
+      "hot_ms": 1.0083,
+      "hot_ms_per_col": 0.0315
+    },
+    {
+      "name": "nn_weights_int8_64k",
+      "lambda_permille": 500,
+      "stored_B": 47643,
+      "route": "dense",
+      "K": 32,
+      "hot_ms": 0.9805,
+      "hot_ms_per_col": 0.0306
+    },
+    {
+      "name": "tensor_fp16_64k",
+      "lambda_permille": 0,
+      "stored_B": 6005,
+      "route": "dense",
+      "K": 32,
+      "hot_ms": 1.0193,
+      "hot_ms_per_col": 0.0319
+    },
+    {
+      "name": "tensor_fp16_64k",
+      "lambda_permille": 100,
+      "stored_B": 6005,
+      "route": "dense",
+      "K": 32,
+      "hot_ms": 1.0414,
+      "hot_ms_per_col": 0.0325
+    },
+    {
+      "name": "tensor_fp16_64k",
+      "lambda_permille": 250,
+      "stored_B": 6005,
+      "route": "dense",
+      "K": 32,
+      "hot_ms": 1.057,
+      "hot_ms_per_col": 0.033
+    },
+    {
+      "name": "tensor_fp16_64k",
+      "lambda_permille": 500,
+      "stored_B": 6005,
+      "route": "dense",
+      "K": 32,
+      "hot_ms": 1.0466,
+      "hot_ms_per_col": 0.0327
+    },
+    {
+      "name": "tensor_bf16_64k",
+      "lambda_permille": 0,
+      "stored_B": 4349,
+      "route": "dictionary",
+      "K": 32,
+      "hot_ms": 1.007,
+      "hot_ms_per_col": 0.0315
+    },
+    {
+      "name": "tensor_bf16_64k",
+      "lambda_permille": 100,
+      "stored_B": 4349,
+      "route": "dictionary",
+      "K": 32,
+      "hot_ms": 2.093,
+      "hot_ms_per_col": 0.0654
+    },
+    {
+      "name": "tensor_bf16_64k",
+      "lambda_permille": 250,
+      "stored_B": 4349,
+      "route": "dictionary",
+      "K": 32,
+      "hot_ms": 1.0018,
+      "hot_ms_per_col": 0.0313
+    },
+    {
+      "name": "tensor_bf16_64k",
+      "lambda_permille": 500,
+      "stored_B": 4349,
+      "route": "dictionary",
+      "K": 32,
+      "hot_ms": 1.0314,
+      "hot_ms_per_col": 0.0322
+    },
+    {
+      "name": "sparse_95_int8_64k",
+      "lambda_permille": 0,
+      "stored_B": 10612,
+      "route": "direct",
+      "K": 32,
+      "hot_ms": 0.092,
+      "hot_ms_per_col": 0.0029
+    },
+    {
+      "name": "sparse_95_int8_64k",
+      "lambda_permille": 100,
+      "stored_B": 10612,
+      "route": "direct",
+      "K": 32,
+      "hot_ms": 0.0931,
+      "hot_ms_per_col": 0.0029
+    },
+    {
+      "name": "sparse_95_int8_64k",
+      "lambda_permille": 250,
+      "stored_B": 10612,
+      "route": "direct",
+      "K": 32,
+      "hot_ms": 0.1,
+      "hot_ms_per_col": 0.0031
+    },
+    {
+      "name": "sparse_95_int8_64k",
+      "lambda_permille": 500,
+      "stored_B": 10612,
+      "route": "direct",
+      "K": 32,
+      "hot_ms": 0.1092,
+      "hot_ms_per_col": 0.0034
     }
   ],
   "gpu_sim_hypothetical": [
