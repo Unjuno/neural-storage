@@ -105,6 +105,7 @@ public:
     // Conservative logical charge of retained LRU cache entries, not allocation/RSS.
     uint64_t prepared_cache_charge() const;
     size_t prepared_cache_entries() const;
+    uint64_t incremental_plan_patches() const;
     uint64_t journal_sequence() const;
     bool repaired_tail() const;
 };

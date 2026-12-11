@@ -980,6 +980,86 @@ public:
         return false;
     }
 
+    // Incrementally merge sorted (row, col) signed deltas into the sparse residual R' = R + delta
+    // in O(nnz(R) + |deltas|) while keeping (U, V, D) completely frozen.
+    // Drops entries summing to 0, verifies int16_t residual bounds, rejects nnz_residual > max_residual_nnz,
+    // and never mutates *this or *out on failure.
+    bool try_apply_sparse_delta(const std::vector<SparseDeltaEntry>& deltas,
+                                size_t max_residual_nnz,
+                                ExactLowRankMatrix* out) const {
+        if (!out || !rows_ || !cols_ || !rank_) return false;
+        for (size_t i = 0; i < deltas.size(); ++i) {
+            if (deltas[i].row >= rows_ || deltas[i].col >= cols_) return false;
+            if (i > 0) {
+                if (deltas[i].row < deltas[i - 1].row ||
+                    (deltas[i].row == deltas[i - 1].row && deltas[i].col <= deltas[i - 1].col)) {
+                    return false;
+                }
+            }
+        }
+        const bool has_old_res = !res_values_.empty();
+        std::vector<uint32_t> new_ptr(size_t(rows_) + 1, 0);
+        const size_t est_nnz = std::min(max_residual_nnz, res_values_.size() + deltas.size());
+        std::vector<uint32_t> new_col;
+        std::vector<int16_t> new_val;
+        new_col.reserve(est_nnz);
+        new_val.reserve(est_nnz);
+
+        size_t di = 0;
+        const size_t dn = deltas.size();
+        for (uint32_t r = 0; r < rows_; ++r) {
+            uint32_t p = has_old_res ? res_row_ptr_[r] : 0u;
+            const uint32_t p_end = has_old_res ? res_row_ptr_[size_t(r) + 1] : 0u;
+            while (p < p_end || (di < dn && deltas[di].row == r)) {
+                uint32_t col = 0;
+                int32_t sum = 0;
+                const bool has_old = (p < p_end);
+                const bool has_d = (di < dn && deltas[di].row == r);
+                if (has_old && (!has_d || res_col_idx_[p] < deltas[di].col)) {
+                    col = res_col_idx_[p];
+                    sum = int32_t(res_values_[p]);
+                    ++p;
+                } else if (has_d && (!has_old || deltas[di].col < res_col_idx_[p])) {
+                    col = deltas[di].col;
+                    sum = int32_t(deltas[di].delta);
+                    ++di;
+                } else {
+                    col = res_col_idx_[p];
+                    sum = int32_t(res_values_[p]) + int32_t(deltas[di].delta);
+                    ++p;
+                    ++di;
+                }
+                if (sum < -32767 || sum > 32767) return false;
+                if (sum != 0) {
+                    if (new_val.size() >= max_residual_nnz || new_val.size() >= UINT32_MAX) {
+                        return false;
+                    }
+                    new_col.push_back(col);
+                    new_val.push_back(int16_t(sum));
+                }
+            }
+            new_ptr[size_t(r) + 1] = uint32_t(new_val.size());
+        }
+
+        ExactLowRankMatrix next;
+        next.rows_ = rows_;
+        next.cols_ = cols_;
+        next.rank_ = rank_;
+        next.denominator_ = denominator_;
+        next.u_bytes_ = u_bytes_;
+        next.v_bytes_ = v_bytes_;
+        next.col_u16_ = col_u16_;
+        next.u_ = u_;
+        next.v_ = v_;
+        if (!new_val.empty()) {
+            next.res_row_ptr_ = std::move(new_ptr);
+            next.res_col_idx_ = std::move(new_col);
+            next.res_values_ = std::move(new_val);
+        }
+        *out = std::move(next);
+        return true;
+    }
+
     uint32_t rows() const noexcept { return rows_; }
     uint32_t cols() const noexcept { return cols_; }
     uint32_t rank() const noexcept { return rank_; }

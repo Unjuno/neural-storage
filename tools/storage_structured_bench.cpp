@@ -296,6 +296,118 @@ InterleavedLruResult bench_interleaved_lru(const std::vector<Dataset>& layers,
         lru_total_ms > 0.0 ? dense_total_ms / lru_total_ms : 0.0
     };
 }
+
+struct MutablePatchRow {
+    std::string dataset;
+    std::string route;
+    uint32_t mutations;
+    uint32_t mutated_entries_per_write;
+    uint64_t incremental_patches;
+    uint32_t post_write_hits;
+    double patched_post_write_gemm_ms;
+    double cold_reprepare_gemm_ms;
+    double dense_post_write_gemm_ms;
+    double post_write_speedup_vs_cold;
+    double post_write_speedup_vs_dense;
+};
+
+MutablePatchRow bench_mutable_sparse_update(const Dataset& ds, uint32_t k_cols,
+                                            uint32_t mutations, uint32_t entries_per_write) {
+    nse::StorageOptions opt;
+    opt.arena_bytes = 16ull << 20;
+    opt.max_logical_bytes = 16ull << 20;
+    opt.max_prepared_cache_bytes = 16ull << 20;
+
+    std::mt19937 rng(7777);
+    std::vector<std::vector<uint8_t>> xs(mutations + 1, std::vector<uint8_t>(size_t(ds.cols) * k_cols));
+    for (auto& x : xs) for (auto& b : x) b = uint8_t(rng() & 0xFFu);
+
+    // Pre-generate deterministic sparse mutation sequence (0.5% entries per write)
+    std::vector<std::vector<uint8_t>> versions;
+    versions.reserve(mutations + 1);
+    versions.push_back(ds.bytes);
+    for (uint32_t m = 0; m < mutations; ++m) {
+        auto next = versions.back();
+        for (uint32_t e = 0; e < entries_per_write; ++e) {
+            const size_t idx = rng() % next.size();
+            const int8_t cur = static_cast<int8_t>(next[idx]);
+            const int delta = (rng() % 2 == 0) ? 1 : -1;
+            const int clamped = std::max(-128, std::min(127, int(cur) + delta));
+            next[idx] = static_cast<uint8_t>(static_cast<int8_t>(clamped));
+        }
+        versions.push_back(std::move(next));
+    }
+
+    // 1. H9a incremental sparse-delta patch path
+    nse::StorageService store_patch(opt);
+    auto cap_patch = store_patch.create_bytes(versions[0], ds.rows, ds.cols, 1);
+    auto j0 = store_patch.submit_gemm(cap_patch, 1, xs[0], k_cols);
+    (void)run_job(j0);
+    const std::string chosen_route = route_name(j0->structured_route());
+
+    uint32_t post_write_hits = 0;
+    double patched_gemm_ms = 0.0;
+    std::vector<std::vector<int64_t>> patch_outputs;
+    patch_outputs.reserve(mutations);
+    for (uint32_t m = 0; m < mutations; ++m) {
+        cap_patch = store_patch.write(cap_patch, 1, 0, versions[m + 1]);
+        auto t0 = Clock::now();
+        auto jm = store_patch.submit_gemm(cap_patch, 1, xs[m + 1], k_cols);
+        auto ym = run_job(jm);
+        patched_gemm_ms += ms_since(t0);
+        if (jm->reused_preparation()) ++post_write_hits;
+        patch_outputs.push_back(std::move(ym));
+    }
+    const uint64_t patches = store_patch.incremental_plan_patches();
+
+    // 2. Pre-H9a cold re-prepare baseline (cache disabled on write -> full re-prepare per mutation)
+    nse::StorageOptions no_cache_opt = opt;
+    no_cache_opt.max_prepared_cache_bytes = 0;
+    nse::StorageService store_cold(no_cache_opt);
+    auto cap_cold = store_cold.create_bytes(versions[0], ds.rows, ds.cols, 1);
+    double cold_gemm_ms = 0.0;
+    for (uint32_t m = 0; m < mutations; ++m) {
+        cap_cold = store_cold.write(cap_cold, 1, 0, versions[m + 1]);
+        auto t0 = Clock::now();
+        auto jm = store_cold.submit_gemm(cap_cold, 1, xs[m + 1], k_cols);
+        auto ym = run_job(jm);
+        cold_gemm_ms += ms_since(t0);
+        if (ym != patch_outputs[m]) {
+            throw std::runtime_error("H9a parity mismatch vs cold re-prepare on " + ds.name);
+        }
+    }
+
+    // 3. Dense-only baseline on the exact same mutation sequence
+    nse::StructuredDispatchOptions dense_opt;
+    dense_opt.allow_lowrank = false;
+    dense_opt.allow_sparse = false;
+    dense_opt.allow_byte_plane = false;
+    dense_opt.allow_direct = false;
+    dense_opt.allow_dictionary = false;
+    nse::StorageService store_dense(opt);
+    auto cap_dense = store_dense.create_bytes(versions[0], ds.rows, ds.cols, 1);
+    double dense_gemm_ms = 0.0;
+    for (uint32_t m = 0; m < mutations; ++m) {
+        cap_dense = store_dense.write(cap_dense, 1, 0, versions[m + 1]);
+        auto t0 = Clock::now();
+        auto jm = store_dense.submit_gemm(cap_dense, 1, xs[m + 1], k_cols, dense_opt);
+        auto ym = run_job(jm);
+        dense_gemm_ms += ms_since(t0);
+        if (ym != patch_outputs[m]) {
+            throw std::runtime_error("H9a parity mismatch vs dense on " + ds.name);
+        }
+    }
+
+    const double avg_patch = patched_gemm_ms / double(mutations);
+    const double avg_cold = cold_gemm_ms / double(mutations);
+    const double avg_dense = dense_gemm_ms / double(mutations);
+    return {
+        ds.name, chosen_route, mutations, entries_per_write, patches, post_write_hits,
+        avg_patch, avg_cold, avg_dense,
+        avg_patch > 0.0 ? avg_cold / avg_patch : 0.0,
+        avg_patch > 0.0 ? avg_dense / avg_patch : 0.0
+    };
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -332,6 +444,12 @@ int main(int argc, char** argv) {
     const uint64_t max_single_charge = std::max({rows[0].cache_bytes, rows[1].cache_bytes,
                                                  rows[2].cache_bytes, rows[4].cache_bytes});
     const auto lru_res = bench_interleaved_lru(interleaved_layers, k_cols, hot_iters, max_single_charge + 1024);
+
+    // H9a incremental sparse-delta plan patching benchmark (4 periodic 0.5% sparse writes = 328 entries/write)
+    const std::vector<MutablePatchRow> mutable_rows = {
+        bench_mutable_sparse_update(datasets[3], k_cols, 4, 328), // nn_lora_r4_out3_heldout (ExactLowRank)
+        bench_mutable_sparse_update(datasets[4], k_cols, 4, 328), // nn_pruned_98_heldout (SparseCSR)
+    };
 
     if (json) {
         std::cout << "{\n  \"measurement_type\": \"CPU_MEASURED_SERVICE_END_TO_END\",\n"
@@ -370,7 +488,24 @@ int main(int argc, char** argv) {
                   << "    \"dense_total_ms\": " << lru_res.dense_total_ms << ",\n"
                   << "    \"speedup_vs_single_slot\": " << lru_res.speedup_vs_single_slot << ",\n"
                   << "    \"speedup_vs_dense\": " << lru_res.speedup_vs_dense << "\n"
-                  << "  }\n}\n";
+                  << "  },\n"
+                  << "  \"mutable_sparse_updates\": [\n";
+        for (size_t i = 0; i < mutable_rows.size(); ++i) {
+            const auto& m = mutable_rows[i];
+            std::cout << std::fixed << std::setprecision(4)
+                      << "    {\"dataset\": \"" << m.dataset << "\", \"route\": \"" << m.route
+                      << "\", \"mutations\": " << m.mutations
+                      << ", \"mutated_entries_per_write\": " << m.mutated_entries_per_write
+                      << ", \"incremental_patches\": " << m.incremental_patches
+                      << ", \"post_write_hits\": " << m.post_write_hits
+                      << ", \"patched_post_write_gemm_ms\": " << m.patched_post_write_gemm_ms
+                      << ", \"cold_reprepare_gemm_ms\": " << m.cold_reprepare_gemm_ms
+                      << ", \"dense_post_write_gemm_ms\": " << m.dense_post_write_gemm_ms
+                      << ", \"post_write_speedup_vs_cold\": " << m.post_write_speedup_vs_cold
+                      << ", \"post_write_speedup_vs_dense\": " << m.post_write_speedup_vs_dense << "}"
+                      << (i + 1 < mutable_rows.size() ? "," : "") << "\n";
+        }
+        std::cout << "  ]\n}\n";
     } else {
         std::cout << "CPU MEASURED StorageService::submit_gemm Amortization (K=" << k_cols
                   << ", hot_iters=" << hot_iters << ")\n";
@@ -411,6 +546,19 @@ int main(int argc, char** argv) {
                   << std::setprecision(2)
                   << "  LRU speedup vs single-slot thrashing: " << lru_res.speedup_vs_single_slot << "x\n"
                   << "  LRU speedup vs Dense baseline (incl. cold): " << lru_res.speedup_vs_dense << "x\n";
+
+        std::cout << "\nCPU MEASURED H9a Incremental Sparse-Delta Plan Patching (4 x 0.5% sparse writes, K="
+                  << k_cols << ")\n";
+        for (const auto& m : mutable_rows) {
+            std::cout << std::fixed << std::setprecision(4)
+                      << "  " << m.dataset << " (" << m.route << "): patches=" << m.incremental_patches
+                      << "/" << m.mutations << ", hits=" << m.post_write_hits << "/" << m.mutations
+                      << ", patched_gemm=" << m.patched_post_write_gemm_ms << " ms"
+                      << " vs cold_reprepare=" << m.cold_reprepare_gemm_ms << " ms"
+                      << " (" << std::setprecision(1) << m.post_write_speedup_vs_cold << "x)"
+                      << ", vs dense=" << std::setprecision(4) << m.dense_post_write_gemm_ms << " ms"
+                      << " (" << std::setprecision(1) << m.post_write_speedup_vs_dense << "x)\n";
+        }
     }
     return 0;
 }

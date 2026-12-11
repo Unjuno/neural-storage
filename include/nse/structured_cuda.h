@@ -24,4 +24,18 @@ cudaError_t gemm_exact_lowrank_fused1k_cuda(
     int64_t* y,
     cudaStream_t stream = nullptr);
 
+// EXPERIMENTAL PROTOTYPE (not yet compiled or verified on physical GPU hardware):
+// H9b Persistent-CTA Z-Reuse 1-kernel fused ExactLowRank GEMM API.
+// Each CTA computes Z_smem[8][64] (4,096 B) ONCE, synchronizes ONCE, and loops
+// across `m_tiles_per_cta` row tiles (64 rows each), reusing Z_smem to cut
+// V^T * X replication by up to m_tiles_per_cta while keeping 0 global Z bytes.
+// Requires m_tiles_per_cta >= 1, 1 <= v.rank <= kFusedLrMaxRank (8), and v.denominator > 0.
+cudaError_t launch_fused_exact_lowrank_persistent_gemm_cuda(
+    ExactLowRankDeviceView v,
+    const uint8_t* x,
+    uint32_t k_cols,
+    int64_t* y,
+    uint32_t m_tiles_per_cta,
+    cudaStream_t stream = nullptr);
+
 } // namespace nse
