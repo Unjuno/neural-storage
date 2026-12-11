@@ -28,10 +28,10 @@ struct StorageOptions {
     uint64_t arena_bytes=64ull*1024*1024;
     uint64_t max_logical_bytes=64ull*1024*1024;
     uint32_t max_objects=1024,max_grants=64;
-    // Optional single-entry immutable execution-plan cache (either PreparedDispatch
-    // or StructuredDispatch). Charges the entire selected logical working-set
-    // estimate (including input/output/scratch). Zero disables retention.
-    // This is not a total process/VRAM memory cap.
+    // Optional bounded multi-entry LRU immutable execution-plan cache (holding
+    // PreparedDispatch and/or StructuredDispatch entries). Charges the sum of
+    // selected logical working-set estimates (including input/output/scratch).
+    // Zero disables retention. This is not a total process/VRAM memory cap.
     uint64_t max_prepared_cache_bytes=0;
 };
 enum class JobStatus { Queued, Prepared, Computed, Completed, Cancelled, Failed };
@@ -102,8 +102,9 @@ public:
                                             StructuredDispatchOptions options={});
     uint64_t arena_used_bytes() const;
     uint64_t current_object_bytes() const;
-    // Conservative logical charge of the retained entry, not allocation/RSS.
+    // Conservative logical charge of retained LRU cache entries, not allocation/RSS.
     uint64_t prepared_cache_charge() const;
+    size_t prepared_cache_entries() const;
     uint64_t journal_sequence() const;
     bool repaired_tail() const;
 };
