@@ -50,7 +50,10 @@ def main() -> int:
             text=True,
             check=True,
         )
-        rows = [json.loads(line) for line in proc.stdout.strip().splitlines() if line.strip()]
+        all_rows = [json.loads(line) for line in proc.stdout.strip().splitlines() if line.strip()]
+        rows = [r for r in all_rows if "kind" not in r]
+        dedup_rows = [r for r in all_rows if r.get("kind") == "multi_asid_dedup"]
+        prep_rows = [r for r in all_rows if r.get("kind") == "prepared_input_reuse"]
         for row in rows:
             data = (Path(tmpdir) / f"{row['name']}.bin").read_bytes()
             assert len(data) == row["raw_bytes"]
@@ -59,7 +62,7 @@ def main() -> int:
             row["lz4_stream_bytes"] = run_cli_compressor(["lz4", "-1", "-q", "-c"], data)
 
     if out_json is not None:
-        out_json.write_text(json.dumps(rows, indent=2) + "\n", encoding="utf-8")
+        out_json.write_text(json.dumps(all_rows, indent=2) + "\n", encoding="utf-8")
 
     hdr = (
         f"{'Workload':<24} {'RawB':>7} {'PR9_B':>7} {'HybB':>7} {'Dfl4K':>7} {'Zstd':>7} "
@@ -74,6 +77,26 @@ def main() -> int:
             f"{r['deflate_4k_bytes']:>7} {z_s:>7} {r['dominant_codec']:<13} "
             f"{r['cpu_k1_speedup']:>6.2f}x {r['cpu_k8_speedup']:>6.2f}x {r['gpu_sim_16m_spd']:>7.2f}x"
         )
+    if dedup_rows:
+        print()
+        dhdr = f"{'Multi-ASID Dedup (4T+2CoW)':<28} {'Raw4x':>8} {'NoDedup':>8} {'Dedup':>8} {'DedupR':>7} {'vsRaw':>7}"
+        print(dhdr)
+        print("-" * len(dhdr))
+        for r in dedup_rows:
+            print(
+                f"{r['name']:<28} {r['total_raw_bytes']:>8} {r['arena_no_dedup_cow_bytes']:>8} "
+                f"{r['arena_dedup_cow_bytes']:>8} {r['dedup_ratio_after_cow']:>6.2f}x {r['effective_vs_raw_ratio']:>6.2f}x"
+            )
+    if prep_rows:
+        print()
+        phdr = f"{'PreparedGemmInput (8 proj)':<28} {'K':>3} {'Unprep_ms':>10} {'Prep_ms':>10} {'Speedup':>8}"
+        print(phdr)
+        print("-" * len(phdr))
+        for r in prep_rows:
+            print(
+                f"{r['name']:<28} {r['K']:>3} {r['unprepared_8proj_ms']:>10.4f} "
+                f"{r['prepared_8proj_ms']:>10.4f} {r['reuse_speedup']:>7.2f}x"
+            )
     return 0
 
 

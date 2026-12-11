@@ -52,6 +52,90 @@ struct GnoTelemetry {
     uint64_t compactions = 0;
     uint64_t compaction_moved_bytes = 0;
     uint64_t retired_slots_permanent = 0;
+    uint64_t dedup_hits = 0;
+    uint64_t dedup_saved_bytes = 0;
+    uint64_t shared_extents = 0;
+    uint64_t prepared_gemm_jobs = 0;
+};
+
+using GnoCvasStats = GnoTelemetry;
+
+// Exact, zero-collision content-addressed compressed page deduplication key & index.
+// Maps (codec_mode, compressed_bytes, raw_crc32, payload_crc32) -> live extent IDs.
+// Callers MUST verify full descriptor compatibility and byte-for-byte payload equality
+// before sharing any physical extent so hash collisions can never cause corruption.
+struct PageDedupKey {
+    uint8_t codec_mode = 0;
+    uint32_t compressed_bytes = 0;
+    uint32_t raw_crc32 = 0;
+    uint32_t payload_crc32 = 0;
+
+    bool operator==(const PageDedupKey& o) const noexcept {
+        return codec_mode == o.codec_mode &&
+               compressed_bytes == o.compressed_bytes &&
+               raw_crc32 == o.raw_crc32 &&
+               payload_crc32 == o.payload_crc32;
+    }
+};
+
+struct PageDedupKeyHash {
+    size_t operator()(const PageDedupKey& k) const noexcept {
+        uint64_t h = uint64_t(k.codec_mode) * UINT64_C(0x9E3779B97F4A7C15);
+        h ^= uint64_t(k.compressed_bytes) + UINT64_C(0x9E3779B97F4A7C15) + (h << 6) + (h >> 2);
+        h ^= uint64_t(k.raw_crc32) + UINT64_C(0x9E3779B97F4A7C15) + (h << 6) + (h >> 2);
+        h ^= uint64_t(k.payload_crc32) + UINT64_C(0x9E3779B97F4A7C15) + (h << 6) + (h >> 2);
+        return size_t(h);
+    }
+};
+
+class PageDedupIndex {
+public:
+    using Bucket = std::vector<uint64_t>;
+
+    const Bucket* find_candidates(const PageDedupKey& key) const noexcept {
+        auto it = map_.find(key);
+        return (it == map_.end() || it->second.empty()) ? nullptr : &it->second;
+    }
+
+    void insert(const PageDedupKey& key, uint64_t eid) {
+        auto& vec = map_[key];
+        if (std::find(vec.begin(), vec.end(), eid) == vec.end()) {
+            vec.push_back(eid);
+        }
+    }
+
+    void erase(const PageDedupKey& key, uint64_t eid) {
+        auto it = map_.find(key);
+        if (it == map_.end()) return;
+        auto& vec = it->second;
+        vec.erase(std::remove(vec.begin(), vec.end(), eid), vec.end());
+        if (vec.empty()) {
+            map_.erase(it);
+        }
+    }
+
+    void clear() { map_.clear(); }
+    size_t bucket_count() const noexcept { return map_.size(); }
+
+private:
+    std::unordered_map<PageDedupKey, Bucket, PageDedupKeyHash> map_;
+};
+
+// Reusable precomputed input matrix & column prefix sums (full, stride-2, stride-4)
+// for cross-object / multi-ASID / multi-head direct GEMM reuse (Phase C.2).
+struct PreparedGemmInput {
+    uint32_t cols = 0;
+    uint32_t batch_cols = 0;
+    std::vector<uint8_t> x_bytes;                    // row-major (cols x K)
+    std::vector<int64_t> prefix_full;                // K x (cols + 1)
+    std::vector<int64_t> prefix_even;                // K x (cols + 1)
+    std::vector<int64_t> prefix_odd;                 // K x (cols + 1)
+    std::array<std::vector<int64_t>, 4> prefix_mod4; // 4 x (K x (cols + 1))
+
+    bool valid() const noexcept {
+        return cols > 0u && batch_cols > 0u &&
+               x_bytes.size() == size_t(cols) * size_t(batch_cols);
+    }
 };
 
 // Analytical hypothetical GPU async I/O-compute overlap pipeline configuration.
@@ -830,9 +914,7 @@ public:
         // Share all unmodified extents (+1 refcount, mark CowShared).
         for (uint32_t p = 0; p < slot.num_pages; ++p) {
             if (p == page_idx) continue;
-            auto& rec = extents_.at(new_ver->page_extent_ids[p]);
-            ++rec.refcount;
-            rec.desc.flags |= kGnoExtentCowShared;
+            retain_extent_ref(new_ver->page_extent_ids[p]);
         }
 
         // Publish new immutable version & update ONLY the modified PTE + TLB entry.
@@ -1073,6 +1155,132 @@ public:
         return jid;
     }
 
+    // ========================================================================
+    // Phase C.2: Cross-Object / Multi-ASID Input Prefix-Sum Reuse
+    // Precomputes full, stride-2 (even/odd), and stride-4 (mod-4) column prefix
+    // sums of X once and reuses them across multiple objects/ASIDs with zero copy.
+    // ========================================================================
+    static PreparedGemmInput prepare_gemm_input(const int8_t* X, uint32_t cols, uint32_t K) {
+        if (!X || cols == 0u || K == 0u) {
+            throw std::invalid_argument("invalid prepare_gemm_input dimensions");
+        }
+        PreparedGemmInput prep{};
+        prep.cols = cols;
+        prep.batch_cols = K;
+        const size_t total = size_t(cols) * size_t(K);
+        prep.x_bytes.resize(total);
+        std::memcpy(prep.x_bytes.data(), X, total);
+
+        const size_t stride = size_t(cols) + 1u;
+        const size_t psize = size_t(K) * stride;
+        prep.prefix_full.assign(psize, 0);
+        prep.prefix_even.assign(psize, 0);
+        prep.prefix_odd.assign(psize, 0);
+        for (uint32_t lane = 0; lane < 4u; ++lane) {
+            prep.prefix_mod4[lane].assign(psize, 0);
+        }
+
+        // Sequential k-outer, 4-unrolled c-inner pass for branchless, cache-friendly prefix builds.
+        for (uint32_t k = 0; k < K; ++k) {
+            const size_t base = size_t(k) * stride;
+            int64_t* pf = prep.prefix_full.data() + base;
+            int64_t* pe = prep.prefix_even.data() + base;
+            int64_t* po = prep.prefix_odd.data() + base;
+            int64_t* p0 = prep.prefix_mod4[0].data() + base;
+            int64_t* p1 = prep.prefix_mod4[1].data() + base;
+            int64_t* p2 = prep.prefix_mod4[2].data() + base;
+            int64_t* p3 = prep.prefix_mod4[3].data() + base;
+            int64_t sf = 0, se = 0, so = 0, s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+            uint32_t c = 0;
+            for (; c + 4u <= cols; c += 4u) {
+                const int64_t v0 = int64_t(X[size_t(c + 0u) * K + k]);
+                s0 += v0; se += v0; sf += v0;
+                p0[c + 1u] = s0; p1[c + 1u] = s1; p2[c + 1u] = s2; p3[c + 1u] = s3;
+                pe[c + 1u] = se; po[c + 1u] = so; pf[c + 1u] = sf;
+
+                const int64_t v1 = int64_t(X[size_t(c + 1u) * K + k]);
+                s1 += v1; so += v1; sf += v1;
+                p0[c + 2u] = s0; p1[c + 2u] = s1; p2[c + 2u] = s2; p3[c + 2u] = s3;
+                pe[c + 2u] = se; po[c + 2u] = so; pf[c + 2u] = sf;
+
+                const int64_t v2 = int64_t(X[size_t(c + 2u) * K + k]);
+                s2 += v2; se += v2; sf += v2;
+                p0[c + 3u] = s0; p1[c + 3u] = s1; p2[c + 3u] = s2; p3[c + 3u] = s3;
+                pe[c + 3u] = se; po[c + 3u] = so; pf[c + 3u] = sf;
+
+                const int64_t v3 = int64_t(X[size_t(c + 3u) * K + k]);
+                s3 += v3; so += v3; sf += v3;
+                p0[c + 4u] = s0; p1[c + 4u] = s1; p2[c + 4u] = s2; p3[c + 4u] = s3;
+                pe[c + 4u] = se; po[c + 4u] = so; pf[c + 4u] = sf;
+            }
+            for (; c < cols; ++c) {
+                const int64_t xv = int64_t(X[size_t(c) * K + k]);
+                const uint32_t clane = c & 3u;
+                sf += xv;
+                if ((c & 1u) == 0u) se += xv; else so += xv;
+                if (clane == 0u) s0 += xv;
+                else if (clane == 1u) s1 += xv;
+                else if (clane == 2u) s2 += xv;
+                else s3 += xv;
+                p0[c + 1u] = s0; p1[c + 1u] = s1; p2[c + 1u] = s2; p3[c + 1u] = s3;
+                pe[c + 1u] = se; po[c + 1u] = so; pf[c + 1u] = sf;
+            }
+        }
+        return prep;
+    }
+
+    static PreparedGemmInput prepare_gemm_input(const std::vector<uint8_t>& X,
+                                                uint32_t cols, uint32_t K) {
+        if (X.size() != size_t(cols) * size_t(K)) {
+            throw std::invalid_argument("prepare_gemm_input vector size mismatch");
+        }
+        return prepare_gemm_input(reinterpret_cast<const int8_t*>(X.data()), cols, K);
+    }
+
+    // Async scheduler submission reusing a shared PreparedGemmInput with zero copy.
+    uint64_t submit_gemm_job_prepared(GnoHandle h, uint32_t asid, uint32_t priority_band,
+                                      std::shared_ptr<const PreparedGemmInput> prepared_x) {
+        if (!prepared_x || !prepared_x->valid()) {
+            throw std::invalid_argument("invalid PreparedGemmInput");
+        }
+        const PreparedGemmInput* raw = prepared_x.get();
+        return submit_prepared_job_internal(h, asid, priority_band, raw, std::move(prepared_x));
+    }
+
+    // Synchronous zero-copy prepared GEMM execution writing into y_out (rows x K).
+    void submit_gemm_job_prepared(uint32_t asid, GnoHandle h,
+                                  const PreparedGemmInput& prepared_x,
+                                  std::vector<int64_t>& y_out,
+                                  uint32_t priority_band = 0u) {
+        if (!prepared_x.valid()) {
+            throw std::invalid_argument("invalid PreparedGemmInput");
+        }
+        const uint64_t jid = submit_prepared_job_internal(h, asid, priority_band, &prepared_x, nullptr);
+        while (finished_jobs_.find(jid) == finished_jobs_.end()) {
+            if (!step_scheduler(64u)) break;
+        }
+        auto it = finished_jobs_.find(jid);
+        if (it == finished_jobs_.end() || !it->second.published) {
+            if (it != finished_jobs_.end()) finished_jobs_.erase(it);
+            throw std::runtime_error("prepared GEMM job did not complete");
+        }
+        y_out = std::move(it->second.output);
+        finished_jobs_.erase(it);
+    }
+
+    // Synchronous zero-copy prepared GEMM execution writing into caller-owned int64_t* buffer.
+    void submit_gemm_job_prepared(uint32_t asid, GnoHandle h,
+                                  const PreparedGemmInput& prepared_x,
+                                  int64_t* y_out,
+                                  uint32_t priority_band = 0u) {
+        if (!y_out) throw std::invalid_argument("null y_out buffer");
+        std::vector<int64_t> tmp;
+        submit_gemm_job_prepared(asid, h, prepared_x, tmp, priority_band);
+        if (!tmp.empty()) {
+            std::memcpy(y_out, tmp.data(), tmp.size() * sizeof(int64_t));
+        }
+    }
+
     void cancel_job(uint64_t job_id) {
         for (uint32_t b = 0; b < kGnoSchedBands; ++b) {
             for (uint32_t s = 0; s < kGnoSchedSlotsPerBand; ++s) {
@@ -1226,6 +1434,27 @@ public:
 
     // Inspection helpers
     const GnoTelemetry& telemetry() const noexcept { return telemetry_; }
+    const GnoCvasStats& stats() const noexcept { return telemetry_; }
+    void set_enable_page_dedup(bool enable) {
+        enable_page_dedup_ = enable;
+        if (enable_page_dedup_) {
+            for (auto& kv : extents_) {
+                auto& rec = kv.second;
+                if (!rec.indexed_in_dedup) {
+                    const uint32_t pcrc = (rec.has_arena_extent && rec.desc.compressed_bytes > 0u)
+                                              ? crc32(arena_.data(rec.arena_extent),
+                                                      rec.desc.compressed_bytes)
+                                              : 0u;
+                    rec.dedup_key = PageDedupKey{
+                        rec.desc.codec_mode, rec.desc.compressed_bytes, rec.desc.crc32, pcrc};
+                    rec.indexed_in_dedup = true;
+                    dedup_index_.insert(rec.dedup_key, kv.first);
+                }
+            }
+        }
+    }
+    bool page_dedup_enabled() const noexcept { return enable_page_dedup_; }
+    size_t dedup_bucket_count() const noexcept { return dedup_index_.bucket_count(); }
     StorageArena::FragmentationStats arena_stats() const noexcept { return arena_.stats(); }
     uint32_t current_asid_epoch(uint32_t asid) const {
         if (asid >= kGnoMaxAsids) throw std::invalid_argument("invalid ASID");
@@ -1436,6 +1665,8 @@ private:
         bool has_bit_program = false;
         BitProgram program{};
         uint32_t refcount = 0;
+        bool indexed_in_dedup = false;
+        PageDedupKey dedup_key{};
     };
 
     struct VersionSnapshot {
@@ -1472,6 +1703,8 @@ private:
         uint32_t batch_cols = 1;
         GnoTileJobDesc desc{};
         std::shared_ptr<VersionSnapshot> version;
+        std::shared_ptr<const PreparedGemmInput> prepared_shared;
+        const PreparedGemmInput* prepared_raw = nullptr;
         std::vector<uint8_t> x;
         std::vector<int64_t> prefix_x;
         std::vector<int64_t> prefix_x_even;
@@ -1479,6 +1712,26 @@ private:
         std::array<std::vector<int64_t>, 4> prefix_x_mod4;
         std::vector<int64_t> lowrank_proj;
         std::vector<int64_t> partial_y;
+
+        const uint8_t* x_data() const noexcept {
+            return prepared_raw ? prepared_raw->x_bytes.data() : x.data();
+        }
+        const int64_t* prefix_x_data() const noexcept {
+            return prepared_raw ? prepared_raw->prefix_full.data()
+                                : (prefix_x.empty() ? nullptr : prefix_x.data());
+        }
+        const int64_t* prefix_even_data() const noexcept {
+            return prepared_raw ? prepared_raw->prefix_even.data()
+                                : (prefix_x_even.empty() ? nullptr : prefix_x_even.data());
+        }
+        const int64_t* prefix_odd_data() const noexcept {
+            return prepared_raw ? prepared_raw->prefix_odd.data()
+                                : (prefix_x_odd.empty() ? nullptr : prefix_x_odd.data());
+        }
+        const int64_t* prefix_mod4_data(uint32_t lane) const noexcept {
+            return prepared_raw ? prepared_raw->prefix_mod4[lane].data()
+                                : (prefix_x_mod4[lane].empty() ? nullptr : prefix_x_mod4[lane].data());
+        }
     };
 
     static uint32_t page_byte_len(uint64_t logical_bytes, uint32_t page_idx) noexcept {
@@ -1486,11 +1739,65 @@ private:
         return uint32_t(std::min<uint64_t>(kGnoPageSize, logical_bytes - off));
     }
 
+    static bool bit_program_equal(const BitProgram& a, const BitProgram& b) noexcept {
+        return a.constant == b.constant &&
+               std::memcmp(a.coefficient, b.coefficient, sizeof(a.coefficient)) == 0;
+    }
+
+    void retain_extent_ref(uint64_t eid) {
+        auto& rec = extents_.at(eid);
+        if (rec.refcount == 1u) {
+            ++telemetry_.shared_extents;
+        }
+        ++rec.refcount;
+        rec.desc.flags |= kGnoExtentCowShared;
+    }
+
     uint64_t alloc_extent_record(const uint8_t* payload, uint32_t comp_bytes,
                                  uint32_t logical_bytes, uint32_t crc,
                                  uint32_t content_version, uint32_t flags,
                                  uint16_t model_slot, uint8_t codec_mode, uint8_t model_type,
                                  bool has_prog, const BitProgram& prog) {
+        PageDedupKey key{};
+        if (enable_page_dedup_) {
+            const uint32_t payload_crc =
+                (comp_bytes > 0u && payload != nullptr) ? crc32(payload, comp_bytes) : 0u;
+            key = PageDedupKey{codec_mode, comp_bytes, crc, payload_crc};
+            if (const auto* bucket = dedup_index_.find_candidates(key)) {
+                const uint32_t norm_flags = flags & ~kGnoExtentCowShared;
+                for (uint64_t cand_eid : *bucket) {
+                    auto it = extents_.find(cand_eid);
+                    if (it == extents_.end()) continue;
+                    const auto& existing = it->second;
+                    if (existing.desc.codec_mode != codec_mode ||
+                        existing.desc.compressed_bytes != comp_bytes ||
+                        existing.desc.logical_bytes != logical_bytes ||
+                        existing.desc.crc32 != crc ||
+                        existing.desc.model_slot != model_slot ||
+                        existing.desc.model_type != model_type ||
+                        (existing.desc.flags & ~kGnoExtentCowShared) != norm_flags ||
+                        existing.has_bit_program != has_prog) {
+                        continue;
+                    }
+                    if (has_prog && !bit_program_equal(existing.program, prog)) {
+                        continue;
+                    }
+                    // Always verify exact byte-for-byte compressed payload equality
+                    if (comp_bytes == 0u) {
+                        if (existing.has_arena_extent) continue;
+                    } else {
+                        if (!existing.has_arena_extent || payload == nullptr) continue;
+                        const uint8_t* existing_ptr = arena_.data(existing.arena_extent);
+                        if (std::memcmp(existing_ptr, payload, comp_bytes) != 0) continue;
+                    }
+                    retain_extent_ref(cand_eid);
+                    ++telemetry_.dedup_hits;
+                    telemetry_.dedup_saved_bytes += comp_bytes;
+                    return cand_eid;
+                }
+            }
+        }
+
         ExtentRecord rec{};
         rec.desc.compressed_bytes = comp_bytes;
         rec.desc.logical_bytes = logical_bytes;
@@ -1515,21 +1822,125 @@ private:
         }
 
         const uint64_t eid = next_extent_id_++;
+        if (enable_page_dedup_) {
+            rec.indexed_in_dedup = true;
+            rec.dedup_key = key;
+        }
         extents_.emplace(eid, rec);
+        if (enable_page_dedup_) {
+            dedup_index_.insert(key, eid);
+        }
         return eid;
     }
 
     void release_extent_ref(uint64_t eid) {
         auto it = extents_.find(eid);
         if (it == extents_.end()) return;
-        if (it->second.refcount > 1u) {
-            --it->second.refcount;
+        auto& rec = it->second;
+        if (rec.refcount > 1u) {
+            --rec.refcount;
+            if (rec.refcount == 1u) {
+                if (telemetry_.shared_extents > 0u) --telemetry_.shared_extents;
+                rec.desc.flags &= ~kGnoExtentCowShared;
+            }
             return;
         }
-        if (it->second.has_arena_extent) {
-            arena_.release(it->second.arena_extent);
+        if (rec.indexed_in_dedup) {
+            dedup_index_.erase(rec.dedup_key, eid);
+        }
+        if (rec.has_arena_extent) {
+            arena_.release(rec.arena_extent);
         }
         extents_.erase(it);
+    }
+
+    uint64_t submit_prepared_job_internal(GnoHandle h, uint32_t asid, uint32_t priority_band,
+                                          const PreparedGemmInput* prepared_raw,
+                                          std::shared_ptr<const PreparedGemmInput> prepared_shared) {
+        if (priority_band >= kGnoSchedBands) throw std::invalid_argument("invalid priority band");
+        if (!prepared_raw || !prepared_raw->valid()) {
+            throw std::invalid_argument("invalid PreparedGemmInput");
+        }
+        auto& slot = resolve_live_slot_mut(h, asid, kGnoRightsCompute);
+        auto ver = slot.current_version;
+        if (prepared_raw->cols != ver->cols) {
+            throw std::invalid_argument("PreparedGemmInput cols mismatch");
+        }
+
+        auto& band = sched_bands_[priority_band];
+        uint32_t sidx = UINT32_MAX;
+        for (uint32_t i = 0; i < kGnoSchedSlotsPerBand; ++i) {
+            if (!band[i].active) {
+                sidx = i;
+                break;
+            }
+        }
+        if (sidx == UINT32_MAX) throw std::runtime_error("scheduler priority band full");
+
+        const uint64_t jid = next_job_id_++;
+        const uint32_t batch_cols = prepared_raw->batch_cols;
+        ++ver->pin_count;
+
+        ActiveJob job{};
+        job.active = true;
+        job.slot_index = h.slot();
+        job.base_vpn = slot.base_vpn;
+        job.batch_cols = batch_cols;
+        job.version = ver;
+        job.prepared_shared = std::move(prepared_shared);
+        job.prepared_raw = prepared_raw;
+
+        // Only compute object-specific V * X projection if LowRank pages are present.
+        if (ver->lowrank_basis.valid) {
+            bool need_lr_proj = false;
+            for (uint64_t eid : ver->page_extent_ids) {
+                if (extents_.at(eid).desc.codec_mode == kGnoCodecLowRankPage) {
+                    need_lr_proj = true;
+                    break;
+                }
+            }
+            if (need_lr_proj) {
+                const uint32_t r = ver->lowrank_basis.rank;
+                const uint32_t cols = ver->cols;
+                const uint8_t* xptr = prepared_raw->x_bytes.data();
+                job.lowrank_proj.assign(size_t(r) * batch_cols, 0);
+                for (uint32_t t = 0; t < r; ++t) {
+                    const int8_t* vt = ver->lowrank_basis.V.data() + size_t(t) * cols;
+                    int64_t* pt = job.lowrank_proj.data() + size_t(t) * batch_cols;
+                    for (uint32_t c = 0; c < cols; ++c) {
+                        const int64_t vc = int64_t(vt[c]);
+                        if (vc == 0) continue;
+                        const uint8_t* xrow = xptr + size_t(c) * batch_cols;
+                        for (uint32_t k = 0; k < batch_cols; ++k) {
+                            pt[k] += vc * int64_t(signed_byte(xrow[k]));
+                        }
+                    }
+                }
+            }
+        }
+
+        job.partial_y.assign(size_t(ver->rows) * batch_cols, 0);
+
+        GnoTileJobDesc& d = job.desc;
+        d.job_id = jid;
+        d.handle = h;
+        d.asid = asid;
+        d.priority_band = priority_band;
+        d.required_rights = kGnoRightsCompute;
+        d.admitted_epoch = asid_epochs_[asid];
+        d.content_version = ver->content_version;
+        d.total_tiles = uint32_t(ver->page_extent_ids.size());
+        d.next_tile = 0u;
+        d.completed_tiles = 0u;
+        d.status = uint32_t(GnoJobStatus::Queued);
+        d.cancelled = 0u;
+        d.rows = ver->rows;
+        d.cols = ver->cols;
+
+        band[sidx] = std::move(job);
+        ++telemetry_.jobs_submitted;
+        ++telemetry_.prepared_gemm_jobs;
+        return jid;
     }
 
     const ObjectSlot& resolve_live_slot(GnoHandle h, uint32_t asid, uint32_t req_rights) const {
@@ -1725,9 +2136,10 @@ private:
                     const uint32_t p1 = uint32_t(seg_hi - p_start);
                     const uint32_t c0 = uint32_t(seg_lo - r_start);
                     int64_t* yrow = job.partial_y.data() + size_t(r) * K;
+                    const int64_t* px = job.prefix_x_data();
                     for (uint32_t k = 0; k < K; ++k) {
                         yrow[k] += eval_bit_program_segment(rec.program,
-                                                            job.prefix_x.data() + size_t(k) * pstride,
+                                                            px + size_t(k) * pstride,
                                                             p0, p1, c0);
                     }
                 }
@@ -1750,7 +2162,7 @@ private:
                         delta = int64_t(actual_s - pred_s);
                     }
                     int64_t* yrow = job.partial_y.data() + size_t(r) * K;
-                    const uint8_t* xrow = job.x.data() + size_t(c) * K;
+                    const uint8_t* xrow = job.x_data() + size_t(c) * K;
                     for (uint32_t k = 0; k < K; ++k) {
                         yrow[k] += delta * int64_t(signed_byte(xrow[k]));
                     }
@@ -1779,7 +2191,7 @@ private:
         if (rec.desc.codec_mode == kGnoCodecSparsePage && rec.has_arena_extent) {
             gno_hybrid::direct_gemm_sparse_page(
                 arena_.data(rec.arena_extent), rec.desc.compressed_bytes,
-                p_start, ver.cols, job.x.data(), K, job.partial_y.data());
+                p_start, ver.cols, job.x_data(), K, job.partial_y.data());
             ++telemetry_.direct_tiles_executed;
             ++telemetry_.direct_sparse_tiles;
             return true;
@@ -1790,7 +2202,7 @@ private:
             ver.lowrank_basis.valid && !job.lowrank_proj.empty()) {
             const bool ok = gno_hybrid::direct_gemm_lowrank_page(
                 ver.lowrank_basis, arena_.data(rec.arena_extent), rec.desc.compressed_bytes,
-                first_row, job.lowrank_proj.data(), job.x.data(), K, job.partial_y.data());
+                first_row, job.lowrank_proj.data(), job.x_data(), K, job.partial_y.data());
             if (!ok) {
                 ++telemetry_.crc_rejections;
                 return false;
@@ -1802,12 +2214,12 @@ private:
 
         // Route 3b: Direct Stride-2 BytePlaneDirect GEMM (zero 4 KiB decode)
         if (rec.desc.codec_mode == kGnoCodecBytePlaneDirect && rec.has_arena_extent &&
-            !job.prefix_x_even.empty()) {
+            job.prefix_even_data() != nullptr) {
             const bool ok = gno_hybrid::direct_gemm_byte_plane_direct(
                 arena_.data(rec.arena_extent), rec.desc.compressed_bytes,
                 p_start, rec.desc.logical_bytes, ver.cols,
-                job.prefix_x_even.data(), job.prefix_x_odd.data(),
-                job.x.data(), K, job.partial_y.data());
+                job.prefix_even_data(), job.prefix_odd_data(),
+                job.x_data(), K, job.partial_y.data());
             if (!ok) {
                 ++telemetry_.crc_rejections;
                 return false;
@@ -1819,17 +2231,17 @@ private:
 
         // Route 3c: Direct Stride-4 BytePlaneDirect4 GEMM (zero 4 KiB decode)
         if (rec.desc.codec_mode == kGnoCodecBytePlaneDirect4 && rec.has_arena_extent &&
-            !job.prefix_x_mod4[0].empty()) {
+            job.prefix_mod4_data(0u) != nullptr) {
             const int64_t* const p4[4] = {
-                job.prefix_x_mod4[0].data(),
-                job.prefix_x_mod4[1].data(),
-                job.prefix_x_mod4[2].data(),
-                job.prefix_x_mod4[3].data(),
+                job.prefix_mod4_data(0u),
+                job.prefix_mod4_data(1u),
+                job.prefix_mod4_data(2u),
+                job.prefix_mod4_data(3u),
             };
             const bool ok = gno_hybrid::direct_gemm_byte_plane_direct4(
                 arena_.data(rec.arena_extent), rec.desc.compressed_bytes,
                 p_start, rec.desc.logical_bytes, ver.cols,
-                p4, job.x.data(), K, job.partial_y.data());
+                p4, job.x_data(), K, job.partial_y.data());
             if (!ok) {
                 ++telemetry_.crc_rejections;
                 return false;
@@ -1844,7 +2256,7 @@ private:
             const bool ok = gno_hybrid::fused_gemm_block_lz(
                 arena_.data(rec.arena_extent), rec.desc.compressed_bytes,
                 p_start, rec.desc.logical_bytes, ver.cols,
-                job.x.data(), K, job.partial_y.data(),
+                job.x_data(), K, job.partial_y.data(),
                 verify_crc_on_compute_, rec.desc.crc32);
             if (!ok) {
                 ++telemetry_.crc_rejections;
@@ -1878,7 +2290,7 @@ private:
             int64_t* yrow = job.partial_y.data() + size_t(r) * K;
             for (uint32_t i = 0; i < len; ++i) {
                 const int64_t a = int64_t(signed_byte(page_ptr[p0 + i]));
-                const uint8_t* xrow = job.x.data() + size_t(c0 + i) * K;
+                const uint8_t* xrow = job.x_data() + size_t(c0 + i) * K;
                 for (uint32_t k = 0; k < K; ++k) {
                     yrow[k] += a * int64_t(signed_byte(xrow[k]));
                 }
@@ -1957,6 +2369,8 @@ private:
     uint64_t next_job_id_ = 1u;
     std::unordered_map<uint64_t, JobRecord> finished_jobs_;
 
+    PageDedupIndex dedup_index_;
+    bool enable_page_dedup_ = false;
     bool verify_crc_on_compute_ = false;
     mutable GnoTelemetry telemetry_{};
 };
