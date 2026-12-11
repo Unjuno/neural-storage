@@ -201,3 +201,14 @@ python3 tools/phase_d_hybrid_eval.py ./build/nse_gno_hybrid_bench .
 ```
 
 See [Stride-4 BytePlaneDirect4, Fused BlockLz & POSIX FileDeltaJournal report](docs/gno-stride4-fused-journal.md) and [12-workload reproducible results](docs/gno-hybrid-results.json).
+
+### Cross-ASID Content-Addressed Page Deduplication & `PreparedGemmInput` Reuse (Phase A/C/D)
+
+`include/nse/gno_cvas.h` adds an opt-in zero-collision content-addressed compressed page deduplication index (`PageDedupIndex`, enabled via `set_enable_page_dedup(true)`) that maps `(codec_mode, compressed_bytes, raw_crc32, payload_crc32)` to live `StorageArena` extent IDs with full descriptor and byte-for-byte payload verification, preserving 100% cross-ASID CoW isolation and sliding-compaction integrity while exposing `dedup_hits`, `dedup_saved_bytes`, and `shared_extents` in `GnoCvasStats` (`GnoTelemetry`). It also adds `PreparedGemmInput` (`prepare_gemm_input` + `submit_gemm_job_prepared`) to precompute full, stride-2 (even/odd), and stride-4 (mod-4) column prefix sums of `X` once and reuse them across multi-ASID / multi-head projections with zero copies and bit-exact parity across all codecs.
+
+```sh
+./build/nse_gno_dedup_input_reuse_tests
+python3 tools/phase_d_hybrid_eval.py ./build/nse_gno_hybrid_bench .
+```
+
+See [Cross-ASID Page Dedup & PreparedGemmInput Reuse report](docs/gno-dedup-input-reuse.md) and [reproducible results](docs/gno-hybrid-results.json).
