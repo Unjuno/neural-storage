@@ -21,7 +21,7 @@ __device__ uint32_t block_crc(const uint8_t* tile,uint32_t n,uint32_t* parts){
 // All lanes enter and leave together. Structural decoding and CRC checking
 // are separated, but no consumer sees the tile until both have passed.
 __device__ bool load_tile(PackedView v,uint64_t page,uint8_t* tile,TileAccess& a,int& ok,
-                          PageHead* heads,uint32_t* crc_parts,uint16_t* huff_lut){
+                          PageHead* heads,uint32_t* crc_parts,BlockLzDecodeScratch* blz_scratch){
     static_assert(Threads==kCrcLanes,"CRC CTA geometry");
     if(threadIdx.x==0)ok=access_tile(v,page,a)?1:0;
     __syncthreads();
@@ -37,7 +37,7 @@ __device__ bool load_tile(PackedView v,uint64_t page,uint8_t* tile,TileAccess& a
         __syncthreads();
         if(threadIdx.x==0)ok=apply_coordinate_residual(a.payload,a.meta,tile,a.length)?1:0;
     }else if(a.type==kBlockLzModel){
-        if(threadIdx.x==0)ok=decode_block_lz_body(a.payload,a.meta,tile,a.length,huff_lut)?1:0;
+        if(threadIdx.x==0)ok=decode_block_lz_body(a.payload,a.meta,tile,a.length,blz_scratch,a.model)?1:0;
     }else if(threadIdx.x==0)ok=decode_page_body(*a.model,a.payload,a.meta,tile,a.length)?1:0;
     __syncthreads();
     const bool decoded=ok!=0;
@@ -58,13 +58,13 @@ __global__ void fused_kernel(PackedView v,const uint8_t* x,uint32_t rows,uint32_
     __shared__ int ok;
     __shared__ PageHead heads[kBits];
     __shared__ uint32_t crc_parts[kCrcLanes];
-    __shared__ uint16_t huff_lut[block_lz_detail::kHuffLutSize];
+    __shared__ BlockLzDecodeScratch blz_scratch;
     __shared__ int64_t scratch[Threads];
     for(uint64_t row=blockIdx.x;row<rows;row+=gridDim.x){
         const uint64_t start=row*cols,end=start+cols;
         uint64_t pos=start;int64_t sum=0;bool valid=true;
         while(pos<end){
-            if(!load_tile(v,pos/kPageSize,tile,access,ok,heads,crc_parts,huff_lut)){valid=false;break;}
+            if(!load_tile(v,pos/kPageSize,tile,access,ok,heads,crc_parts,&blz_scratch)){valid=false;break;}
             const uint64_t stop=(access.address+access.length)<end?(access.address+access.length):end;
             for(uint64_t i=pos+threadIdx.x;i<stop;i+=Threads)
                 sum+=int64_t(signed_byte(tile[i-access.address]))*signed_byte(x[i-start]);
@@ -82,9 +82,9 @@ __global__ void unpack_kernel(PackedView v,uint8_t* dense,uint8_t* status){
     __shared__ int ok;
     __shared__ PageHead heads[kBits];
     __shared__ uint32_t crc_parts[kCrcLanes];
-    __shared__ uint16_t huff_lut[block_lz_detail::kHuffLutSize];
+    __shared__ BlockLzDecodeScratch blz_scratch;
     for(uint64_t p=blockIdx.x;p<v.page_count;p+=gridDim.x){
-        const bool valid=load_tile(v,p,tile,access,ok,heads,crc_parts,huff_lut);
+        const bool valid=load_tile(v,p,tile,access,ok,heads,crc_parts,&blz_scratch);
         if(valid)for(uint32_t i=threadIdx.x;i<access.length;i+=Threads)dense[access.address+i]=tile[i];
         if(threadIdx.x==0)status[p]=valid?1:0;
         __syncthreads();
@@ -110,10 +110,10 @@ __global__ void page_shared_kernel(PackedView v,const uint8_t* x,uint32_t cols,
     __shared__ int ok;
     __shared__ PageHead heads[kBits];
     __shared__ uint32_t crc_parts[kCrcLanes];
-    __shared__ uint16_t huff_lut[block_lz_detail::kHuffLutSize];
+    __shared__ BlockLzDecodeScratch blz_scratch;
     const uint32_t lane=threadIdx.x%32,warp=threadIdx.x/32;
     for(uint64_t p=blockIdx.x;p<v.page_count;p+=gridDim.x){
-        const bool valid=load_tile(v,p,tile,access,ok,heads,crc_parts,huff_lut);
+        const bool valid=load_tile(v,p,tile,access,ok,heads,crc_parts,&blz_scratch);
         if(valid){
             const uint64_t end=access.address+access.length,last=(end-1)/cols;
             for(uint64_t row=access.address/cols+warp;row<=last;row+=kPageComputeWarps){

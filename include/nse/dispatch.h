@@ -3,10 +3,13 @@
 #include <memory>
 
 namespace nse {
-enum class ComputeRoute { Direct, Dictionary, Dense };
+enum class ComputeRoute { Direct, Dictionary, Dense, PageFused };
 struct DispatchOptions {
     uint64_t max_working_bytes=UINT64_MAX;
     uint32_t batch_cols=1;
+    // Opt-in Phase C.5 fused 4 KiB tile-decode + batched GEMM route.
+    // Default false preserves exact 3-route estimates/budgets for legacy callers.
+    bool allow_page_fused=false;
 };
 struct RouteEstimate {
     ComputeRoute route;
@@ -18,6 +21,7 @@ inline const char* compute_route_name(ComputeRoute route) noexcept{
         case ComputeRoute::Direct:return "direct";
         case ComputeRoute::Dictionary:return "dictionary";
         case ComputeRoute::Dense:return "dense";
+        case ComputeRoute::PageFused:return "page_fused";
     }
     return "invalid";
 }
@@ -41,12 +45,13 @@ inline uint64_t direct_work(const DirectStats& s,uint32_t batch_cols=1){
 }
 
 // Exact CPU simulation, with an explicit deterministic work proxy rather than
-// estimated GPU time. All three candidates are priced before selection. Only
+// estimated GPU time. All enabled candidates are priced before selection. Only
 // the selected representation survives prepare; no source pointer is borrowed.
 //
 // Full plaintext materialization is avoided during candidate evaluation:
-// dictionary rows are streamed from 4 KiB decoded tiles, and a full dense
-// buffer is allocated ONLY if ComputeRoute::Dense is actually selected.
+// dictionary rows are streamed from 4 KiB decoded tiles (and skipped entirely
+// when budget prohibits both Dictionary and Dense under allow_page_fused), and
+// a full dense buffer is allocated ONLY if ComputeRoute::Dense is selected.
 class PreparedDispatch {
     ComputeRoute route_=ComputeRoute::Dense;
     uint32_t rows_=0,cols_=0,unique_rows_=0;
@@ -54,6 +59,7 @@ class PreparedDispatch {
     bool materialized_dense_=false;
     std::vector<RouteEstimate> estimates_;
     std::unique_ptr<PreparedMatvec> direct_;
+    std::unique_ptr<PackedMatrix> fused_packed_;
     std::vector<uint8_t> values_;
     std::vector<uint32_t> row_ids_;
     PreparedDispatch()=default;
@@ -66,6 +72,7 @@ public:
             route_=other.route_;rows_=other.rows_;cols_=other.cols_;unique_rows_=other.unique_rows_;
             working_bytes_=other.working_bytes_;materialized_dense_=other.materialized_dense_;
             estimates_=std::move(other.estimates_);direct_=std::move(other.direct_);
+            fused_packed_=std::move(other.fused_packed_);
             values_=std::move(other.values_);row_ids_=std::move(other.row_ids_);
             other.rows_=0;other.cols_=0;other.unique_rows_=0;other.working_bytes_=0;
             other.materialized_dense_=false;
@@ -81,7 +88,7 @@ public:
         (void)plan_upload(source,rows,cols);
         // The caller must not mutate source concurrently with preparation.
         // Subsequent source mutation/destruction cannot affect this snapshot.
-        const PackedMatrix owned=source;
+        PackedMatrix owned=source;
         const auto allocation=plan_upload(owned,rows,cols);
         auto direct=std::make_unique<PreparedMatvec>(PreparedMatvec::prepare(owned,rows,cols));
         DirectStats work{};
@@ -89,20 +96,34 @@ public:
             const std::vector<uint8_t> zero(cols,0);
             (void)direct->matvec(zero,&work);
         }
+        const uint64_t route_count=options.allow_page_fused?4ull:3ull;
+        const uint64_t records=multiply(route_count,sizeof(RouteEstimate));
+        const uint64_t x_bytes=multiply(cols,K);
+        const uint64_t y_bytes=multiply(multiply(rows,sizeof(int64_t)),K);
+        const uint64_t dense_bytes=add(add(allocation.logical_bytes,add(x_bytes,y_bytes)),records);
+        const uint64_t dict_base=add(add(multiply(rows,sizeof(uint32_t)),add(x_bytes,y_bytes)),records);
+
         // Stream 4 KiB pages into exact whole-row dictionary without allocating
-        // a full uncompressed dense matrix. Every page CRC is checked before
-        // any representation can be selected.
+        // a full uncompressed dense matrix. Under allow_page_fused with tight
+        // budgets, abort dictionary accumulation early once neither Dictionary
+        // nor Dense can fit, keeping admission working memory O(1) (16 KiB)
+        // while still verifying every page's CRC.
+        const bool dense_can_fit=dense_bytes<=options.max_working_bytes;
+        bool build_dict=!options.allow_page_fused||dense_can_fit||(dict_base<=options.max_working_bytes);
         std::map<std::vector<uint8_t>,uint32_t> dictionary;
-        std::vector<uint32_t> row_ids(rows);
-        std::vector<uint8_t> row(cols);
+        std::vector<uint32_t> row_ids;
+        std::vector<uint8_t> row;
+        if(build_dict){row_ids.resize(rows);row.resize(cols);}
         uint8_t tile[kPageSize];
+        BlockLzDecodeScratch blz_scratch;
         const auto view=owned.view();
         uint32_t current_row=0;
         size_t row_filled=0;
         for(uint64_t page=0;page<view.page_count;++page){
             TileAccess access{};
-            if(!access_tile(view,page,access)||!decode_tile_fast_cpu(access,tile))
+            if(!access_tile(view,page,access)||!decode_tile_fast_cpu(access,tile,&blz_scratch))
                 throw std::invalid_argument("dispatch admission: page structure or CRC rejected");
+            if(!build_dict)continue;
             size_t pos=0;
             while(pos<access.length){
                 const size_t take=std::min<size_t>(access.length-pos,cols-row_filled);
@@ -116,13 +137,23 @@ public:
                     }
                     row_ids[current_row++]=found->second;
                     row_filled=0;
+                    if(options.allow_page_fused&&!dense_can_fit){
+                        const uint64_t cur_u=dictionary.size();
+                        const uint64_t cur_dict_b=add(dict_base,add(multiply(cur_u,cols),
+                            multiply(multiply(cur_u,sizeof(int64_t)),K)));
+                        if(cur_dict_b>options.max_working_bytes){
+                            build_dict=false;
+                            dictionary.clear();
+                            std::vector<uint32_t>().swap(row_ids);
+                            std::vector<uint8_t>().swap(row);
+                            break;
+                        }
+                    }
                 }
             }
         }
-        const uint64_t unique=dictionary.size(),dictionary_values=multiply(unique,cols);
-        const uint64_t records=multiply(3,sizeof(RouteEstimate));
-        const uint64_t x_bytes=multiply(cols,K);
-        const uint64_t y_bytes=multiply(multiply(rows,sizeof(int64_t)),K);
+        const uint64_t unique=build_dict?dictionary.size():uint64_t(rows);
+        const uint64_t dictionary_values=multiply(unique,cols);
         const auto& prep=direct->preparation();
         const uint64_t direct_ws=multiply(prep.workspace_bytes,K);
         const uint64_t direct_bytes=add(add(add(prep.resident_bytes,direct_ws),add(x_bytes,y_bytes)),records);
@@ -130,16 +161,29 @@ public:
         for(uint64_t bytes:{dictionary_values,multiply(rows,sizeof(uint32_t)),
                             multiply(multiply(unique,sizeof(int64_t)),K),x_bytes,y_bytes})
             dictionary_bytes=add(dictionary_bytes,bytes);
-        const uint64_t dense_bytes=add(add(allocation.logical_bytes,add(x_bytes,y_bytes)),records);
+
         PreparedDispatch out;out.rows_=rows;out.cols_=cols;
         out.estimates_={
             {ComputeRoute::Direct,direct_bytes,dispatch_detail::direct_work(work,K),false},
             {ComputeRoute::Dictionary,dictionary_bytes,multiply(add(dictionary_values,rows),K),false},
             {ComputeRoute::Dense,dense_bytes,multiply(add(allocation.logical_bytes,rows),K),false}
         };
+        if(options.allow_page_fused){
+            uint64_t compressed_bytes=owned.payload.size();
+            compressed_bytes=add(compressed_bytes,multiply(owned.models.size(),sizeof(Model)));
+            compressed_bytes=add(compressed_bytes,owned.types.size());
+            compressed_bytes=add(compressed_bytes,multiply(owned.pages.size(),sizeof(PackedPage)));
+            // Same resident-memory basis as Direct (ephemeral 16 KiB tile+scratch
+            // lives on stack/SMEM, not resident VRAM); zero DirectPlan overhead.
+            const uint64_t pf_bytes=add(compressed_bytes,add(add(x_bytes,y_bytes),records));
+            const uint64_t pf_work=add(allocation.logical_bytes,multiply(allocation.logical_bytes,K));
+            out.estimates_.push_back({ComputeRoute::PageFused,pf_bytes,pf_work,false});
+        }
         const RouteEstimate* best=nullptr;
         for(auto& candidate:out.estimates_){
             candidate.fits=candidate.working_bytes<=options.max_working_bytes;
+            if(!build_dict&&(candidate.route==ComputeRoute::Dictionary||candidate.route==ComputeRoute::Dense))
+                candidate.fits=false;
             if(candidate.fits&&(!best||
                std::tie(candidate.work_units,candidate.working_bytes,candidate.route)<
                std::tie(best->work_units,best->working_bytes,best->route)))best=&candidate;
@@ -148,6 +192,8 @@ public:
         out.route_=best->route;out.working_bytes_=best->working_bytes;
         if(out.route_==ComputeRoute::Direct){
             out.direct_=std::move(direct);
+        }else if(out.route_==ComputeRoute::PageFused){
+            out.fused_packed_=std::make_unique<PackedMatrix>(std::move(owned));
         }else if(out.route_==ComputeRoute::Dense){
             // Materialize dense matrix ONLY when Dense is actually selected,
             // reusing the already-decoded dictionary rows without re-decoding pages.
@@ -176,6 +222,29 @@ public:
     std::vector<int64_t> matvec(const std::vector<uint8_t>& x) const{
         if(!rows_||!cols_||x.size()!=cols_)throw std::invalid_argument("invalid dispatch input or moved-from object");
         if(route_==ComputeRoute::Direct)return direct_->matvec(x);
+        if(route_==ComputeRoute::PageFused){
+            std::vector<int64_t> output(rows_,0);
+            uint8_t tile[kPageSize];
+            BlockLzDecodeScratch scratch;
+            const auto view=fused_packed_->view();
+            for(uint64_t p=0;p<view.page_count;++p){
+                TileAccess a{};
+                if(!access_tile(view,p,a)||!decode_tile_fast_cpu(a,tile,&scratch))
+                    throw std::runtime_error("page-fused decode failed");
+                const uint64_t end=a.address+a.length;
+                const uint64_t first_row=a.address/cols_,last_row=(end-1)/cols_;
+                for(uint64_t r=first_row;r<=last_row;++r){
+                    const uint64_t row_start=r*cols_;
+                    const uint64_t lo=row_start>a.address?row_start:a.address;
+                    const uint64_t hi=(row_start+cols_)<end?(row_start+cols_):end;
+                    int64_t acc=output[size_t(r)];
+                    for(uint64_t pos=lo;pos<hi;++pos)
+                        acc+=int64_t(signed_byte(tile[pos-a.address]))*signed_byte(x[size_t(pos-row_start)]);
+                    output[size_t(r)]=acc;
+                }
+            }
+            return output;
+        }
         std::vector<int64_t> output(rows_,0);
         if(route_==ComputeRoute::Dense){
             for(uint32_t r=0;r<rows_;++r)
@@ -203,6 +272,30 @@ public:
         if(y_elems>SIZE_MAX/sizeof(int64_t))throw std::overflow_error("dispatch gemm output exceeds addressable size");
         const uint32_t K=batch_cols;
         std::vector<int64_t> output(size_t(y_elems),0);
+        if(route_==ComputeRoute::PageFused){
+            uint8_t tile[kPageSize];
+            BlockLzDecodeScratch scratch;
+            const auto view=fused_packed_->view();
+            for(uint64_t p=0;p<view.page_count;++p){
+                TileAccess a{};
+                if(!access_tile(view,p,a)||!decode_tile_fast_cpu(a,tile,&scratch))
+                    throw std::runtime_error("page-fused gemm decode failed");
+                const uint64_t end=a.address+a.length;
+                const uint64_t first_row=a.address/cols_,last_row=(end-1)/cols_;
+                for(uint64_t r=first_row;r<=last_row;++r){
+                    const uint64_t row_start=r*cols_;
+                    const uint64_t lo=row_start>a.address?row_start:a.address;
+                    const uint64_t hi=(row_start+cols_)<end?(row_start+cols_):end;
+                    int64_t* yrow=output.data()+size_t(r)*K;
+                    for(uint64_t pos=lo;pos<hi;++pos){
+                        const int64_t av=signed_byte(tile[pos-a.address]);
+                        const uint8_t* xrow=X.data()+size_t(pos-row_start)*K;
+                        for(uint32_t k=0;k<K;++k)yrow[k]+=av*signed_byte(xrow[k]);
+                    }
+                }
+            }
+            return output;
+        }
         if(route_==ComputeRoute::Dense){
             for(uint32_t r=0;r<rows_;++r){
                 int64_t* yrow=output.data()+size_t(r)*K;

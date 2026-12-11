@@ -58,6 +58,10 @@ struct StorageOptions {
     // objects remain storage-minimal.
     uint64_t adaptive_compute_col_threshold=0;
     uint32_t adaptive_compute_bonus_permille=250;
+    // Phase C.5: enable ComputeRoute::PageFused in submit()/submit_gemm() so
+    // tight working-set budgets stream 4 KiB tile decodes directly into INT64
+    // GEMM accumulation without O(M*N) dense materialization.
+    bool enable_page_fused_compute=false;
 };
 enum class JobStatus { Queued, Prepared, Computed, Completed, Cancelled, Failed };
 namespace storage_detail { struct Control;struct Job; }
@@ -79,6 +83,7 @@ public:
     const std::vector<int64_t>& result() const;
     const std::string& error() const noexcept;
     ComputeRoute route() const;
+    uint64_t working_bytes() const;
     uint64_t content_version() const noexcept;
     bool reused_preparation() const noexcept;
     uint32_t batch_cols() const noexcept;

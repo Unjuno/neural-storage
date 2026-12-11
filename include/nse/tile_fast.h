@@ -89,7 +89,7 @@ NSE_TILE_HD inline uint8_t predict_page(const PageHead* heads,uint32_t i){
 }
 // Functional model of the cooperative GPU loader, using exactly the same
 // sparse-head representation, residual parser and CRC tree helpers.
-inline bool decode_tile_fast_cpu(const TileAccess& a,uint8_t* out){
+inline bool decode_tile_fast_cpu(const TileAccess& a,uint8_t* out,BlockLzDecodeScratch* blz_scratch=nullptr){
     if(!out||!a.length||a.length>kPageSize||a.address%kPageSize||
        a.address>UINT64_MAX-(a.length-1)||a.meta.size>a.length||
        (a.meta.size&&!a.payload))return false;
@@ -103,7 +103,7 @@ inline bool decode_tile_fast_cpu(const TileAccess& a,uint8_t* out){
             for(uint32_t i=0;i<a.length;++i)out[i]=predict_page(heads,i);
             if(!apply_coordinate_residual(a.payload,a.meta,out,a.length))return false;
         }else if(a.type==kBlockLzModel){
-            if(!decode_block_lz_body(a.payload,a.meta,out,a.length))return false;
+            if(!decode_block_lz_body(a.payload,a.meta,out,a.length,blz_scratch,a.model))return false;
         }else if(a.type==kEntropyModel){
             if(!decode_page_body(*a.model,a.payload,a.meta,out,a.length))return false;
         }else return false;

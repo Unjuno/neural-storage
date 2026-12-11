@@ -189,6 +189,35 @@ def run_pareto_b5(eval_bin: Path, name: str, path: Path, cols: int) -> list[dict
     return rows
 
 
+
+def run_page_fused_c5(eval_bin: Path, name: str, path: Path, cols: int) -> dict[str, Any] | None:
+    proc = subprocess.run(
+        [str(eval_bin), "--page-fused", str(path), str(cols)],
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    for line in proc.stdout.splitlines():
+        parts = line.strip().split()
+        if not parts or parts[0] != "PAGE_FUSED":
+            continue
+        kv = dict(tok.split("=", 1) for tok in parts[1:] if "=" in tok)
+        return {
+            "name": name,
+            "stored_B": int(kv["stored_B"]),
+            "K": int(kv["K"]),
+            "dense_route": kv["dense_route"],
+            "dense_wb_B": int(kv["dense_wb_B"]),
+            "dense_mat_wb_B": int(kv["dense_mat_wb_B"]),
+            "dense_hot_ms": float(kv["dense_hot_ms"]),
+            "pf_route": kv["pf_route"],
+            "pf_wb_B": int(kv["pf_wb_B"]),
+            "pf_mat_wb_B": int(kv["pf_mat_wb_B"]),
+            "pf_hot_ms": float(kv["pf_hot_ms"]),
+        }
+    return None
+
+
 def build_eval_datasets(repo_root: Path, tmp_dir: Path) -> list[tuple[str, str, Path, int]]:
     # Evaluation seed strictly distinct from any dev/test seeds.
     rng = np.random.default_rng(20261209)
@@ -274,6 +303,7 @@ def main() -> int:
         },
         "datasets": [],
         "pareto_b5_cpu": [],
+        "page_fused_cpu": [],
         "gpu_sim_hypothetical": [],
     }
 
@@ -323,6 +353,14 @@ def main() -> int:
                     for r in prows
                 )
                 print(f"  [PARETO_B5] {name}: {summary}")
+            if name in {"tensor_fp16_64k", "tensor_bf16_64k", "nn_weights_int8_64k", "os_page_metadata_64k", "sparse_95_int8_64k"}:
+                pf = run_page_fused_c5(eval_bin, name, path, cols)
+                if pf:
+                    results["page_fused_cpu"].append(pf)
+                    print(
+                        f"  [PAGE_FUSED] {name}: {pf['dense_route']} mat_wb={pf['dense_mat_wb_B']}B/{pf['dense_hot_ms']:.3f}ms "
+                        f"-> {pf['pf_route']} mat_wb={pf['pf_mat_wb_B']}B/{pf['pf_hot_ms']:.3f}ms"
+                    )
 
     results["gpu_sim_hypothetical"] = run_gpu_sim(eval_bin)
     out_json.parent.mkdir(parents=True, exist_ok=True)
