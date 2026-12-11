@@ -1,10 +1,12 @@
 #pragma once
 #include "gno_cvas.h"
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 #if defined(__unix__) || defined(__APPLE__)
 #include <cerrno>
@@ -20,21 +22,26 @@ namespace nse {
 // Phase A.1 / A.4 + Phase D.6: Page-Granular CVAS Delta Journal & Compaction
 // ============================================================================
 // Explicit little-endian binary log format (zero host pointers):
-//   Record header (24 B):
+//   Record header (28 B):
 //     [0..3]   magic           = 0x4A4F4E47 ("GNOJ")
 //     [4..7]   version         = 1
 //     [8..11]  record_type     = 1 (Checkpoint) | 2 (CowPageDelta)
 //     [12..15] object_tag      = caller-assigned logical object ID
 //     [16..19] content_version = immutable object content version
 //     [20..23] payload_bytes   = payload length in bytes
+//     [24..27] header_crc32    = CRC-32 over header[0..23]
 //   Followed by:
 //     [payload_bytes] payload
-//     [4 B]           payload_crc32 (CRC-32 over header[0..23] || payload)
+//     [4 B]           payload_crc32 (CRC-32 over header[0..27] || payload)
 //
 // Crash-recovery contract:
-// - A truncated or bad-CRC FINAL record is treated as an incomplete tail write
-//   (crash torn-tail) and safely ignored; recovery stops at the last verified record.
-// - A corrupted INTERIOR record (followed by additional bytes) fails closed.
+// - Header framing is independently protected by header_crc32 so corrupted
+//   interior lengths (e.g., payload_bytes inflated past EOF) fail closed rather
+//   than masquerading as a truncated final record.
+// - After at least one verified record, a truncated final record (either < 32 B
+//   remaining or valid header_crc32 with truncated payload) or bad-CRC final
+//   record is treated as an incomplete crash tail and safely ignored.
+// - Any corrupted header, initial record, or interior record fails closed.
 // - Every restored page is verified against its CRC-32 inside GnoCvasAdapter
 //   before any CVAS handle or PTE is published.
 
@@ -44,7 +51,8 @@ constexpr uint32_t kJournalMagic = 0x4A4F4E47u; // "GNOJ"
 constexpr uint32_t kJournalVersion = 1u;
 constexpr uint32_t kRecordCheckpoint = 1u;
 constexpr uint32_t kRecordCowDelta = 2u;
-constexpr uint32_t kRecordHeaderBytes = 24u;
+constexpr uint32_t kRecordHeaderCoreBytes = 24u;
+constexpr uint32_t kRecordHeaderBytes = 28u;
 constexpr uint32_t kRecordTrailerBytes = 4u;
 
 namespace wire {
@@ -112,6 +120,8 @@ inline void append_framed_record(std::vector<uint8_t>& log, uint32_t record_type
     append_u32(log, object_tag);
     append_u32(log, content_version);
     append_u32(log, uint32_t(payload.size()));
+    const uint32_t hcrc = crc32(log.data() + start, kRecordHeaderCoreBytes);
+    append_u32(log, hcrc);
     log.insert(log.end(), payload.begin(), payload.end());
     const uint32_t crc = crc32(log.data() + start, log.size() - start);
     append_u32(log, crc);
@@ -287,11 +297,77 @@ public:
     JournalRecoveryStats replay_into(GnoCvasAdapter& adapter) const {
         JournalRecoveryStats stats{};
         std::unordered_map<uint32_t, GnoCvasAdapter::ExportedSnapshot> state;
+        parse_log_snapshots(state, stats);
+
+        std::vector<uint32_t> tags;
+        tags.reserve(state.size());
+        for (const auto& kv : state) tags.push_back(kv.first);
+        std::sort(tags.begin(), tags.end());
+
+        // Admit every recovered snapshot into the adapter (full page CRC-32 verification!)
+        for (uint32_t tag : tags) {
+            stats.restored_handles[tag] = adapter.admit_exported_snapshot(state.at(tag));
+        }
+        return stats;
+    }
+
+    // Compacts checkpoint + N CoW deltas into a single fresh checkpoint per object.
+    // Validates each recovered object independently with dynamically sized arena storage
+    // so multi-ASID journals exceeding 16 MiB total payload compact without artificial caps.
+    size_t compact() {
+        JournalRecoveryStats stats{};
+        std::unordered_map<uint32_t, GnoCvasAdapter::ExportedSnapshot> state;
+        parse_log_snapshots(state, stats);
+
+        std::vector<uint32_t> tags;
+        tags.reserve(state.size());
+        for (const auto& kv : state) tags.push_back(kv.first);
+        std::sort(tags.begin(), tags.end());
+
+        std::vector<uint8_t> compacted;
+        for (uint32_t tag : tags) {
+            const auto& snap = state.at(tag);
+            size_t payload_sum = 0;
+            for (const auto& pg : snap.pages) payload_sum += pg.payload.size();
+            const size_t required_arena =
+                std::max<size_t>(1ULL << 20, payload_sum + snap.pages.size() * 64u + 65536u);
+            GnoCvasAdapter tmp_adapter(required_arena);
+            const GnoHandle h = tmp_adapter.admit_exported_snapshot(snap);
+            const auto verified = tmp_adapter.export_snapshot(h, snap.asid);
+            const auto payload = wire::encode_checkpoint_payload(verified);
+            wire::append_framed_record(compacted, kRecordCheckpoint, tag,
+                                       verified.content_version, payload);
+        }
+        log_ = std::move(compacted);
+        return log_.size();
+    }
+
+    void save_to_file(const std::string& path) const {
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        if (!out) throw std::runtime_error("GnoDeltaJournal: cannot open file for write");
+        if (!log_.empty()) {
+            out.write(reinterpret_cast<const char*>(log_.data()), std::streamsize(log_.size()));
+        }
+        if (!out) throw std::runtime_error("GnoDeltaJournal: write failed");
+    }
+
+    void load_from_file(const std::string& path) {
+        std::ifstream in(path, std::ios::binary);
+        if (!in) throw std::runtime_error("GnoDeltaJournal: cannot open file for read");
+        log_.assign((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    }
+
+private:
+    void parse_log_snapshots(std::unordered_map<uint32_t, GnoCvasAdapter::ExportedSnapshot>& state,
+                             JournalRecoveryStats& stats) const {
         size_t pos = 0;
         const size_t total = log_.size();
 
         while (pos < total) {
-            if (pos + kRecordHeaderBytes + kRecordTrailerBytes > total) {
+            if (total - pos < size_t(kRecordHeaderBytes) + size_t(kRecordTrailerBytes)) {
+                if (pos == 0u) {
+                    throw std::runtime_error("GnoDeltaJournal: truncated initial record");
+                }
                 stats.repaired_torn_tail = true;
                 break;
             }
@@ -301,22 +377,30 @@ public:
             const uint32_t otag = gno_wire::get_u32(log_.data() + pos + 12u);
             const uint32_t cver = gno_wire::get_u32(log_.data() + pos + 16u);
             const uint32_t plen = gno_wire::get_u32(log_.data() + pos + 20u);
+            const uint32_t stored_hcrc = gno_wire::get_u32(log_.data() + pos + 24u);
+            const uint32_t calc_hcrc = crc32(log_.data() + pos, kRecordHeaderCoreBytes);
 
-            if (magic != kJournalMagic || version != kJournalVersion) {
-                if (pos == 0u || pos + kRecordHeaderBytes + kRecordTrailerBytes < total) {
-                    throw std::runtime_error("GnoDeltaJournal: corrupted header");
+            // Fail closed on any header corruption (including inflated interior payload_bytes).
+            if (magic != kJournalMagic || version != kJournalVersion || stored_hcrc != calc_hcrc) {
+                throw std::runtime_error("GnoDeltaJournal: corrupted record header");
+            }
+
+            const uint64_t rec_total_u64 =
+                uint64_t(kRecordHeaderBytes) + uint64_t(plen) + uint64_t(kRecordTrailerBytes);
+            if (rec_total_u64 > uint64_t(total - pos)) {
+                // Header CRC verified authentic payload_bytes -> genuinely truncated final write.
+                if (pos == 0u) {
+                    throw std::runtime_error("GnoDeltaJournal: truncated initial record");
                 }
                 stats.repaired_torn_tail = true;
                 break;
             }
-            const size_t rec_total = size_t(kRecordHeaderBytes) + size_t(plen) + size_t(kRecordTrailerBytes);
-            if (pos + rec_total > total) {
-                // Truncated final record -> crash torn tail
-                stats.repaired_torn_tail = true;
-                break;
-            }
-            const uint32_t stored_crc = gno_wire::get_u32(log_.data() + pos + kRecordHeaderBytes + plen);
-            const uint32_t calc_crc = crc32(log_.data() + pos, kRecordHeaderBytes + plen);
+
+            const size_t rec_total = size_t(rec_total_u64);
+            const uint32_t stored_crc =
+                gno_wire::get_u32(log_.data() + pos + size_t(kRecordHeaderBytes) + size_t(plen));
+            const uint32_t calc_crc =
+                crc32(log_.data() + pos, size_t(kRecordHeaderBytes) + size_t(plen));
             const bool is_last = (pos + rec_total == total);
             if (stored_crc != calc_crc) {
                 if (is_last && pos > 0u) {
@@ -358,46 +442,8 @@ public:
             pos += rec_total;
             stats.valid_bytes = pos;
         }
-
-        // Admit every recovered snapshot into the adapter (full page CRC-32 verification!)
-        for (const auto& kv : state) {
-            stats.restored_handles[kv.first] = adapter.admit_exported_snapshot(kv.second);
-        }
-        return stats;
     }
 
-    // Compacts checkpoint + N CoW deltas into a single fresh checkpoint per object.
-    size_t compact(uint64_t replay_arena_capacity = (16ULL << 20)) {
-        GnoCvasAdapter tmp_adapter(replay_arena_capacity);
-        const auto stats = replay_into(tmp_adapter);
-        std::vector<uint8_t> compacted;
-        for (const auto& kv : stats.restored_handles) {
-            const auto snap = tmp_adapter.export_snapshot(kv.second,
-                                                          tmp_adapter.object_asid(kv.second));
-            const auto payload = wire::encode_checkpoint_payload(snap);
-            wire::append_framed_record(compacted, kRecordCheckpoint, kv.first,
-                                       snap.content_version, payload);
-        }
-        log_ = std::move(compacted);
-        return log_.size();
-    }
-
-    void save_to_file(const std::string& path) const {
-        std::ofstream out(path, std::ios::binary | std::ios::trunc);
-        if (!out) throw std::runtime_error("GnoDeltaJournal: cannot open file for write");
-        if (!log_.empty()) {
-            out.write(reinterpret_cast<const char*>(log_.data()), std::streamsize(log_.size()));
-        }
-        if (!out) throw std::runtime_error("GnoDeltaJournal: write failed");
-    }
-
-    void load_from_file(const std::string& path) {
-        std::ifstream in(path, std::ios::binary);
-        if (!in) throw std::runtime_error("GnoDeltaJournal: cannot open file for read");
-        log_.assign((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    }
-
-private:
     std::vector<uint8_t> log_;
 };
 
@@ -582,7 +628,8 @@ public:
         ensure_open();
         GnoDeltaJournal mem;
         posix_io::read_all_from_start(fd_, mem.mutable_bytes());
-        const size_t compacted_bytes = mem.compact(replay_arena_capacity);
+        (void)replay_arena_capacity;
+        const size_t compacted_bytes = mem.compact();
 
         const std::string tmp_path = path_ + ".compact.tmp";
         const int tmp_fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
