@@ -427,6 +427,197 @@ int main(int argc, char** argv) {
 
             hyb_adapter.retire_object(h, 0);
         }
+
+        // ====================================================================
+        // Multi-ASID Multi-Tenant Dedup + PreparedGemmInput Reuse Benchmarks
+        // ====================================================================
+        const std::vector<std::string> dedup_targets = {
+            "nn_tensor_bf16_bytes",
+            "nn_tensor_fp32_bytes",
+            "os_int32_page_table",
+        };
+        for (const auto& cs : cases) {
+            if (std::find(dedup_targets.begin(), dedup_targets.end(), cs.name) == dedup_targets.end()) {
+                continue;
+            }
+            const uint32_t num_tenants = 4u;
+            const uint32_t cow_pages_per_tenant = 2u;
+            const uint32_t num_pages =
+                uint32_t((cs.plain.size() + nse::kPageSize - 1u) / nse::kPageSize);
+
+            nse::GnoCvasAdapter ad_no(4 << 20);
+            ad_no.set_enable_page_dedup(false);
+            nse::GnoCvasAdapter ad_yes(4 << 20);
+            ad_yes.set_enable_page_dedup(true);
+
+            std::vector<nse::GnoHandle> h_no(num_tenants), h_yes(num_tenants);
+            for (uint32_t a = 0; a < num_tenants; ++a) {
+                h_no[a] = ad_no.admit_hybrid_object(a, cs.plain, cs.rows, cs.cols,
+                                                    nse::kGnoRightsAll, cs.models, cs.types);
+                h_yes[a] = ad_yes.admit_hybrid_object(a, cs.plain, cs.rows, cs.cols,
+                                                      nse::kGnoRightsAll, cs.models, cs.types);
+            }
+            const uint64_t base_no = ad_no.arena_stats().used_bytes;
+            const uint64_t base_yes = ad_yes.arena_stats().used_bytes;
+
+            // Apply 2 distinct CoW delta pages per tenant
+            for (uint32_t a = 0; a < num_tenants; ++a) {
+                for (uint32_t d = 0; d < cow_pages_per_tenant; ++d) {
+                    const uint32_t pidx = (a * 5u + d * 7u) % num_pages;
+                    const uint32_t plen = uint32_t(std::min<size_t>(
+                        nse::kPageSize, cs.plain.size() - size_t(pidx) * nse::kPageSize));
+                    std::vector<uint8_t> mod(
+                        cs.plain.begin() + size_t(pidx) * nse::kPageSize,
+                        cs.plain.begin() + size_t(pidx) * nse::kPageSize + plen);
+                    mod[(a * 13u + d * 29u) % plen] ^= uint8_t(0x11u + a * 3u + d);
+                    (void)ad_no.update_page_cow(h_no[a], a, pidx, mod);
+                    (void)ad_yes.update_page_cow(h_yes[a], a, pidx, mod);
+                    if (ad_yes.read_range(h_yes[a], a, uint64_t(pidx) * nse::kPageSize, plen) != mod) {
+                        throw std::runtime_error("Multi-ASID dedup CoW verify failed on " + cs.name);
+                    }
+                }
+            }
+            const uint64_t cow_no = ad_no.arena_stats().used_bytes;
+            const uint64_t cow_yes = ad_yes.arena_stats().used_bytes;
+            const auto st = ad_yes.stats();
+
+            std::cout << std::fixed << std::setprecision(4)
+                      << "{\"kind\":\"multi_asid_dedup\""
+                      << ",\"name\":\"" << cs.name << "\""
+                      << ",\"tenants\":" << num_tenants
+                      << ",\"cow_pages_per_tenant\":" << cow_pages_per_tenant
+                      << ",\"total_raw_bytes\":" << (uint64_t(num_tenants) * cs.plain.size())
+                      << ",\"arena_no_dedup_base_bytes\":" << base_no
+                      << ",\"arena_dedup_base_bytes\":" << base_yes
+                      << ",\"dedup_ratio_base\":" << (double(base_no) / std::max<double>(1.0, double(base_yes)))
+                      << ",\"arena_no_dedup_cow_bytes\":" << cow_no
+                      << ",\"arena_dedup_cow_bytes\":" << cow_yes
+                      << ",\"dedup_ratio_after_cow\":" << (double(cow_no) / std::max<double>(1.0, double(cow_yes)))
+                      << ",\"effective_vs_raw_ratio\":" << (double(uint64_t(num_tenants) * cs.plain.size()) / std::max<double>(1.0, double(cow_yes)))
+                      << ",\"dedup_hits\":" << st.dedup_hits
+                      << ",\"dedup_saved_bytes\":" << st.dedup_saved_bytes
+                      << ",\"shared_extents\":" << st.shared_extents
+                      << "}\n";
+
+            for (uint32_t a = 0; a < num_tenants; ++a) {
+                ad_no.retire_object(h_no[a], a);
+                ad_yes.retire_object(h_yes[a], a);
+            }
+        }
+
+        // Multi-head / multi-tenant batched GEMM: 8 projections sharing X
+        const std::vector<std::string> prep_targets = {
+            "nn_tensor_bf16_bytes",
+            "nn_tensor_fp32_bytes",
+            "os_int32_page_table",
+            "os_page_meta_cow",
+        };
+        std::vector<WorkloadCase> prep_cases;
+        for (const auto& cs : cases) {
+            if (std::find(prep_targets.begin(), prep_targets.end(), cs.name) != prep_targets.end()) {
+                prep_cases.push_back(cs);
+            }
+        }
+        // Wide multi-head FP32-like projection (64 x 2048 = 131,072 B) to measure high-cols amortization
+        {
+            const uint32_t wrows = 64, wcols = 2048;
+            std::vector<uint8_t> wplain(size_t(wrows) * wcols, 0);
+            std::mt19937 wrng(7707);
+            for (size_t i = 0; i < wplain.size(); i += 4) {
+                const uint32_t elem = uint32_t(i >> 2);
+                wplain[i + 0] = ((wrng() % 32) == 0) ? uint8_t(1u + (wrng() % 15u)) : 0x00u;
+                wplain[i + 1] = uint8_t(((elem >> 2) & 0x07u) << 4);
+                wplain[i + 2] = uint8_t(0x80u | ((elem & 0x1Fu) << 2));
+                wplain[i + 3] = ((wrng() % 16) == 0) ? 0xBFu : 0x3Fu;
+            }
+            prep_cases.push_back({"wide_fp32_64x2048", wrows, wcols, 0, 5, std::move(wplain), {}, {}});
+        }
+        for (const auto& cs : prep_cases) {
+            const uint32_t num_proj = 8u;
+            const uint32_t num_pages =
+                uint32_t((cs.plain.size() + nse::kPageSize - 1u) / nse::kPageSize);
+            nse::GnoCvasAdapter ad(4 << 20);
+            ad.set_enable_page_dedup(true);
+            std::vector<nse::GnoHandle> handles(num_proj);
+            for (uint32_t p = 0; p < num_proj; ++p) {
+                handles[p] = ad.admit_hybrid_object(p, cs.plain, cs.rows, cs.cols,
+                                                    nse::kGnoRightsAll, cs.models, cs.types);
+                const uint32_t pidx = p % num_pages;
+                const uint32_t plen = uint32_t(std::min<size_t>(
+                    nse::kPageSize, cs.plain.size() - size_t(pidx) * nse::kPageSize));
+                std::vector<uint8_t> mod(
+                    cs.plain.begin() + size_t(pidx) * nse::kPageSize,
+                    cs.plain.begin() + size_t(pidx) * nse::kPageSize + plen);
+                mod[(p * 17u) % plen] ^= uint8_t(0x21u + p);
+                (void)ad.update_page_cow(handles[p], p, pidx, mod);
+            }
+
+            std::mt19937 rng(9191);
+            for (uint32_t K : {1u, 8u}) {
+                std::vector<uint8_t> X(size_t(cs.cols) * K);
+                for (auto& v : X) v = uint8_t(rng());
+
+                // Warmup + parity check
+                std::vector<std::vector<int64_t>> ref_outs(num_proj);
+                for (uint32_t p = 0; p < num_proj; ++p) {
+                    const uint64_t jid = ad.submit_gemm_job(handles[p], p, 0u, X, K);
+                    ad.drain_scheduler();
+                    const auto* rec = ad.find_completed_job(jid);
+                    if (!rec || !rec->published) {
+                        throw std::runtime_error("Unprepared GEMM failed on " + cs.name);
+                    }
+                    ref_outs[p] = rec->output;
+                }
+                {
+                    const auto prep = nse::GnoCvasAdapter::prepare_gemm_input(X, cs.cols, K);
+                    std::vector<int64_t> y_out;
+                    for (uint32_t p = 0; p < num_proj; ++p) {
+                        ad.submit_gemm_job_prepared(p, handles[p], prep, y_out);
+                        if (y_out != ref_outs[p]) {
+                            throw std::runtime_error("PreparedGemmInput parity mismatch on " + cs.name);
+                        }
+                    }
+                }
+
+                const uint32_t reps = 7u;
+                std::vector<double> unprep_ms, prep_ms;
+                std::vector<int64_t> y_out;
+                for (uint32_t rep = 0; rep < reps; ++rep) {
+                    auto t0 = Clock::now();
+                    for (uint32_t p = 0; p < num_proj; ++p) {
+                        (void)ad.submit_gemm_job(handles[p], p, 0u, X, K);
+                        ad.drain_scheduler();
+                    }
+                    auto t1 = Clock::now();
+                    unprep_ms.push_back(ms_since(t0, t1));
+
+                    t0 = Clock::now();
+                    const auto prep = nse::GnoCvasAdapter::prepare_gemm_input(X, cs.cols, K);
+                    for (uint32_t p = 0; p < num_proj; ++p) {
+                        ad.submit_gemm_job_prepared(p, handles[p], prep, y_out);
+                    }
+                    t1 = Clock::now();
+                    prep_ms.push_back(ms_since(t0, t1));
+                }
+
+                const double u_med = median_of(unprep_ms);
+                const double p_med = median_of(prep_ms);
+                std::cout << std::fixed << std::setprecision(4)
+                          << "{\"kind\":\"prepared_input_reuse\""
+                          << ",\"name\":\"" << cs.name << "\""
+                          << ",\"projections\":" << num_proj
+                          << ",\"K\":" << K
+                          << ",\"unprepared_8proj_ms\":" << u_med
+                          << ",\"prepared_8proj_ms\":" << p_med
+                          << ",\"reuse_speedup\":" << (u_med / std::max(1e-6, p_med))
+                          << "}\n";
+            }
+
+            for (uint32_t p = 0; p < num_proj; ++p) {
+                ad.retire_object(handles[p], p);
+            }
+        }
+
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "gno_hybrid_bench FAIL: " << e.what() << '\n';
