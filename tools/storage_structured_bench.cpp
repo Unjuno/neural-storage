@@ -296,6 +296,105 @@ InterleavedLruResult bench_interleaved_lru(const std::vector<Dataset>& layers,
         lru_total_ms > 0.0 ? dense_total_ms / lru_total_ms : 0.0
     };
 }
+
+struct MutationLruResult {
+    uint32_t layers;
+    uint32_t steps;
+    uint32_t mutate_every;
+    uint32_t total_calls;
+    uint32_t mutations;
+    uint32_t selective_hits;
+    uint32_t selective_cold_prepares;
+    double selective_reprepare_ms;
+    double selective_total_ms;
+    uint32_t flush_hits;
+    uint32_t flush_cold_prepares;
+    double flush_reprepare_ms;
+    double flush_total_ms;
+    double dense_total_ms;
+    double speedup_vs_flush;
+    double speedup_vs_dense;
+};
+
+MutationLruResult bench_mutation_lru(const std::vector<Dataset>& layers,
+                                     uint32_t k_cols, uint32_t steps,
+                                     uint32_t mutate_every) {
+    const uint32_t n_layers = uint32_t(layers.size());
+    const uint32_t total_calls = n_layers * steps;
+    std::mt19937 rng(7777);
+    std::vector<std::vector<uint8_t>> xs(steps, std::vector<uint8_t>(size_t(layers[0].cols) * k_cols));
+    for (auto& x : xs) for (auto& b : x) b = uint8_t(rng() & 0xFFu);
+
+    auto run_mode = [&](bool selective, bool dense_only,
+                        uint32_t& hits_out, uint32_t& cold_out,
+                        double& reprepare_ms_out, double& total_ms_out,
+                        uint32_t& mut_count_out) {
+        nse::StorageOptions opt;
+        opt.arena_bytes = 16ull << 20;
+        opt.max_logical_bytes = 16ull << 20;
+        opt.max_prepared_cache_bytes = 16ull << 20;
+        opt.selective_cache_invalidation = selective;
+
+        nse::StructuredDispatchOptions dopt;
+        if (dense_only) {
+            dopt.allow_lowrank = false;
+            dopt.allow_sparse = false;
+            dopt.allow_byte_plane = false;
+            dopt.allow_direct = false;
+            dopt.allow_dictionary = false;
+        }
+
+        nse::StorageService store(opt);
+        std::vector<nse::StorageCapability> caps;
+        for (const auto& ds : layers) caps.push_back(store.create_bytes(ds.bytes, ds.rows, ds.cols, 1));
+
+        hits_out = 0;
+        cold_out = 0;
+        mut_count_out = 0;
+        reprepare_ms_out = 0.0;
+
+        auto t_start = Clock::now();
+        for (uint32_t s = 0; s < steps; ++s) {
+            if (s > 0 && (s % mutate_every) == 0) {
+                const uint32_t target = (s / mutate_every - 1) % n_layers;
+                std::vector<uint8_t> patch(16, uint8_t(1 + (s & 0x3Fu)));
+                caps[target] = store.write(caps[target], 1, uint64_t(s * 16) % layers[target].bytes.size(), patch);
+                ++mut_count_out;
+            }
+            for (uint32_t l = 0; l < n_layers; ++l) {
+                auto jt0 = Clock::now();
+                auto j = store.submit_gemm(caps[l], 1, xs[s], k_cols, dopt);
+                (void)run_job(j);
+                const double j_ms = ms_since(jt0);
+                if (j->reused_preparation()) {
+                    ++hits_out;
+                } else {
+                    ++cold_out;
+                    if (s > 0) reprepare_ms_out += j_ms;
+                }
+            }
+        }
+        total_ms_out = ms_since(t_start);
+    };
+
+    MutationLruResult res{};
+    res.layers = n_layers;
+    res.steps = steps;
+    res.mutate_every = mutate_every;
+    res.total_calls = total_calls;
+
+    uint32_t m1 = 0, m2 = 0, m3 = 0, dhits = 0, dcold = 0;
+    double dreprep = 0.0;
+    run_mode(true, false, res.selective_hits, res.selective_cold_prepares,
+             res.selective_reprepare_ms, res.selective_total_ms, m1);
+    run_mode(false, false, res.flush_hits, res.flush_cold_prepares,
+             res.flush_reprepare_ms, res.flush_total_ms, m2);
+    run_mode(true, true, dhits, dcold, dreprep, res.dense_total_ms, m3);
+    res.mutations = m1;
+    res.speedup_vs_flush = res.selective_total_ms > 0.0 ? (res.flush_total_ms / res.selective_total_ms) : 0.0;
+    res.speedup_vs_dense = res.selective_total_ms > 0.0 ? (res.dense_total_ms / res.selective_total_ms) : 0.0;
+    return res;
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -332,6 +431,14 @@ int main(int argc, char** argv) {
     const uint64_t max_single_charge = std::max({rows[0].cache_bytes, rows[1].cache_bytes,
                                                  rows[2].cache_bytes, rows[4].cache_bytes});
     const auto lru_res = bench_interleaved_lru(interleaved_layers, k_cols, hot_iters, max_single_charge + 1024);
+    // 4-layer Transformer + periodic weight/KV mutation benchmark (1 layer mutated every 20 steps)
+    const std::vector<Dataset> mut_layers = {
+        datasets[0], // bf16_dense_mantissa_heldout (BytePlane)
+        datasets[1], // bf16_structured_heldout (ExactLowRank)
+        datasets[3], // nn_lora_r4_out3_heldout (ExactLowRank)
+        datasets[4], // nn_pruned_98_heldout (SparseCSR)
+    };
+    const auto mut_res = bench_mutation_lru(mut_layers, k_cols, hot_iters, 20);
 
     if (json) {
         std::cout << "{\n  \"measurement_type\": \"CPU_MEASURED_SERVICE_END_TO_END\",\n"
@@ -370,6 +477,25 @@ int main(int argc, char** argv) {
                   << "    \"dense_total_ms\": " << lru_res.dense_total_ms << ",\n"
                   << "    \"speedup_vs_single_slot\": " << lru_res.speedup_vs_single_slot << ",\n"
                   << "    \"speedup_vs_dense\": " << lru_res.speedup_vs_dense << "\n"
+                  << "  },\n"
+                  << "  \"mutation_lru\": {\n"
+                  << "    \"layers\": " << mut_res.layers << ",\n"
+                  << "    \"steps\": " << mut_res.steps << ",\n"
+                  << "    \"mutate_every\": " << mut_res.mutate_every << ",\n"
+                  << "    \"total_calls\": " << mut_res.total_calls << ",\n"
+                  << "    \"mutations\": " << mut_res.mutations << ",\n"
+                  << "    \"selective_hits\": " << mut_res.selective_hits << ",\n"
+                  << "    \"selective_cold_prepares\": " << mut_res.selective_cold_prepares << ",\n"
+                  << std::fixed << std::setprecision(4)
+                  << "    \"selective_reprepare_ms\": " << mut_res.selective_reprepare_ms << ",\n"
+                  << "    \"selective_total_ms\": " << mut_res.selective_total_ms << ",\n"
+                  << "    \"flush_hits\": " << mut_res.flush_hits << ",\n"
+                  << "    \"flush_cold_prepares\": " << mut_res.flush_cold_prepares << ",\n"
+                  << "    \"flush_reprepare_ms\": " << mut_res.flush_reprepare_ms << ",\n"
+                  << "    \"flush_total_ms\": " << mut_res.flush_total_ms << ",\n"
+                  << "    \"dense_total_ms\": " << mut_res.dense_total_ms << ",\n"
+                  << "    \"speedup_vs_flush\": " << mut_res.speedup_vs_flush << ",\n"
+                  << "    \"speedup_vs_dense\": " << mut_res.speedup_vs_dense << "\n"
                   << "  }\n}\n";
     } else {
         std::cout << "CPU MEASURED StorageService::submit_gemm Amortization (K=" << k_cols
@@ -411,6 +537,23 @@ int main(int argc, char** argv) {
                   << std::setprecision(2)
                   << "  LRU speedup vs single-slot thrashing: " << lru_res.speedup_vs_single_slot << "x\n"
                   << "  LRU speedup vs Dense baseline (incl. cold): " << lru_res.speedup_vs_dense << "x\n";
+        std::cout << "\nCPU MEASURED 4-Layer Transformer + Periodic Mutation (" << mut_res.layers
+                  << " layers x " << mut_res.steps << " steps = " << mut_res.total_calls
+                  << " calls, mutate 1 layer every " << mut_res.mutate_every << " steps, "
+                  << mut_res.mutations << " mutations, K=" << k_cols << ")\n"
+                  << std::fixed << std::setprecision(3)
+                  << "  Full-cache flush on mutation (baseline):   " << mut_res.flush_total_ms
+                  << " ms (hits " << mut_res.flush_hits << "/" << mut_res.total_calls
+                  << ", cold " << mut_res.flush_cold_prepares
+                  << ", re-prepare " << mut_res.flush_reprepare_ms << " ms)\n"
+                  << "  Selective per-handle invalidation (H7b):   " << mut_res.selective_total_ms
+                  << " ms (hits " << mut_res.selective_hits << "/" << mut_res.total_calls
+                  << ", cold " << mut_res.selective_cold_prepares
+                  << ", re-prepare " << mut_res.selective_reprepare_ms << " ms)\n"
+                  << "  Dense-only baseline (4 cached Dense):      " << mut_res.dense_total_ms << " ms\n"
+                  << std::setprecision(2)
+                  << "  Selective H7b speedup vs full-flush:       " << mut_res.speedup_vs_flush << "x\n"
+                  << "  Selective H7b speedup vs Dense baseline:   " << mut_res.speedup_vs_dense << "x\n";
     }
     return 0;
 }

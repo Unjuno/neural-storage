@@ -3,12 +3,12 @@
   "batch_cols": 16,
   "hot_iters": 100,
   "results": [
-    {"dataset": "bf16_dense_mantissa_heldout", "route": "BytePlane", "rows": 256, "cols": 256, "cache_bytes": 72144, "auto_cold_ms": 23.4365, "auto_hot_ms": 0.1393, "dense_cold_ms": 3.0568, "dense_hot_ms": 0.2481, "hot_speedup": 1.7812, "breakeven_calls": 188, "cache_hits": 100, "hot_calls": 100},
-    {"dataset": "bf16_structured_heldout", "route": "ExactLowRank", "rows": 256, "cols": 256, "cache_bytes": 51904, "auto_cold_ms": 72.1268, "auto_hot_ms": 0.0137, "dense_cold_ms": 3.8444, "dense_hot_ms": 0.2692, "hot_speedup": 19.6353, "breakeven_calls": 268, "cache_hits": 100, "hot_calls": 100},
-    {"dataset": "int32_structured_heldout", "route": "SparseCSR", "rows": 256, "cols": 256, "cache_bytes": 50412, "auto_cold_ms": 4.7634, "auto_hot_ms": 0.0136, "dense_cold_ms": 2.7240, "dense_hot_ms": 0.2541, "hot_speedup": 18.7408, "breakeven_calls": 9, "cache_hits": 100, "hot_calls": 100},
-    {"dataset": "nn_lora_r4_out3_heldout", "route": "ExactLowRank", "rows": 256, "cols": 256, "cache_bytes": 46086, "auto_cold_ms": 77.7131, "auto_hot_ms": 0.0219, "dense_cold_ms": 1.5353, "dense_hot_ms": 0.2547, "hot_speedup": 11.6205, "breakeven_calls": 328, "cache_hits": 100, "hot_calls": 100},
-    {"dataset": "nn_pruned_98_heldout", "route": "SparseCSR", "rows": 256, "cols": 256, "cache_bytes": 44607, "auto_cold_ms": 4.7126, "auto_hot_ms": 0.0084, "dense_cold_ms": 2.7116, "dense_hot_ms": 0.2552, "hot_speedup": 30.3436, "breakeven_calls": 9, "cache_hits": 100, "hot_calls": 100},
-    {"dataset": "random_incompressible_neg", "route": "Dense", "rows": 256, "cols": 256, "cache_bytes": 102640, "auto_cold_ms": 21.9499, "auto_hot_ms": 0.2554, "dense_cold_ms": 1.5292, "dense_hot_ms": 0.2550, "hot_speedup": 0.9986, "breakeven_calls": -1, "cache_hits": 100, "hot_calls": 100}
+    {"dataset": "bf16_dense_mantissa_heldout", "route": "BytePlane", "rows": 256, "cols": 256, "cache_bytes": 72144, "auto_cold_ms": 5.2108, "auto_hot_ms": 0.1439, "dense_cold_ms": 3.1101, "dense_hot_ms": 0.2662, "hot_speedup": 1.8494, "breakeven_calls": 18, "cache_hits": 100, "hot_calls": 100},
+    {"dataset": "bf16_structured_heldout", "route": "ExactLowRank", "rows": 256, "cols": 256, "cache_bytes": 51904, "auto_cold_ms": 6.8139, "auto_hot_ms": 0.0148, "dense_cold_ms": 2.8950, "dense_hot_ms": 0.2654, "hot_speedup": 17.9403, "breakeven_calls": 16, "cache_hits": 100, "hot_calls": 100},
+    {"dataset": "int32_structured_heldout", "route": "SparseCSR", "rows": 256, "cols": 256, "cache_bytes": 50412, "auto_cold_ms": 3.5316, "auto_hot_ms": 0.0140, "dense_cold_ms": 2.6709, "dense_hot_ms": 0.2618, "hot_speedup": 18.6964, "breakeven_calls": 4, "cache_hits": 100, "hot_calls": 100},
+    {"dataset": "nn_lora_r4_out3_heldout", "route": "ExactLowRank", "rows": 256, "cols": 256, "cache_bytes": 46086, "auto_cold_ms": 12.2360, "auto_hot_ms": 0.0213, "dense_cold_ms": 1.5358, "dense_hot_ms": 0.2636, "hot_speedup": 12.3894, "breakeven_calls": 45, "cache_hits": 100, "hot_calls": 100},
+    {"dataset": "nn_pruned_98_heldout", "route": "SparseCSR", "rows": 256, "cols": 256, "cache_bytes": 44607, "auto_cold_ms": 3.3293, "auto_hot_ms": 0.0081, "dense_cold_ms": 2.7320, "dense_hot_ms": 0.2740, "hot_speedup": 33.9774, "breakeven_calls": 3, "cache_hits": 100, "hot_calls": 100},
+    {"dataset": "random_incompressible_neg", "route": "Dense", "rows": 256, "cols": 256, "cache_bytes": 102640, "auto_cold_ms": 3.4006, "auto_hot_ms": 0.2576, "dense_cold_ms": 1.5586, "dense_hot_ms": 0.2583, "hot_speedup": 1.0030, "breakeven_calls": 2383, "cache_hits": 100, "hot_calls": 100}
   ],
   "interleaved_lru": {
     "layers": 4,
@@ -19,10 +19,28 @@
     "lru_cache_bytes": 219067,
     "single_slot_budget_bytes": 73168,
     "lru_cache_entries": 4,
-    "lru_total_ms": 118.7791,
-    "single_slot_total_ms": 10137.7313,
-    "dense_total_ms": 119.7695,
-    "speedup_vs_single_slot": 85.3495,
-    "speedup_vs_dense": 1.0083
+    "lru_total_ms": 37.3970,
+    "single_slot_total_ms": 1809.7873,
+    "dense_total_ms": 116.1941,
+    "speedup_vs_single_slot": 48.3940,
+    "speedup_vs_dense": 3.1070
+  },
+  "mutation_lru": {
+    "layers": 4,
+    "steps": 100,
+    "mutate_every": 20,
+    "total_calls": 400,
+    "mutations": 4,
+    "selective_hits": 392,
+    "selective_cold_prepares": 8,
+    "selective_reprepare_ms": 26.0865,
+    "selective_total_ms": 86.7254,
+    "flush_hits": 380,
+    "flush_cold_prepares": 20,
+    "flush_reprepare_ms": 105.2081,
+    "flush_total_ms": 164.1287,
+    "dense_total_ms": 138.3188,
+    "speedup_vs_flush": 1.8925,
+    "speedup_vs_dense": 1.5949
   }
 }
