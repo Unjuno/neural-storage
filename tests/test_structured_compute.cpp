@@ -458,6 +458,149 @@ void test_byte_plane_bf16_and_int32_and_corruption() {
     check(wrong_kind, "SparseCSR rejects BytePlane blob");
 }
 
+void test_adversarial_grid_outliers_h8b() {
+    // H8b: 256x256 exact rank-4 matrix where ALL 48 primary strided rows S_r[a] = (a * 256) / 48
+    // are overwritten with large random outliers. Primary 48x48 grid is 100% corrupted, while
+    // the half-stride shifted grid recovers the exact rank-4 factorization losslessly.
+    const uint32_t M = 256, N = 256, R = 4;
+    auto base = make_exact_lowrank(M, N, R, 3, 3, 20261211);
+    auto x = make_random_bytes(size_t(N) * 16, 20261212);
+
+    // Case 1: All 48 primary strided rows corrupted (18.75% of matrix)
+    {
+        auto a = base;
+        std::mt19937 rng(9001);
+        std::uniform_int_distribution<int> big_out(-128, 127);
+        for (uint32_t idx = 0; idx < 48; ++idx) {
+            const uint32_t r = uint32_t((uint64_t(idx) * M) / 48u);
+            for (uint32_t c = 0; c < N; ++c) {
+                int v = big_out(rng);
+                if (v == 0) v = 127;
+                a[size_t(r) * N + c] = uint8_t(v & 0xff);
+            }
+        }
+        nse::ExactLowRankMatrix lr;
+        check(nse::ExactLowRankMatrix::try_encode(a.data(), M, N, lr, 6), "H8b adversarial rows encode");
+        check(lr.rank() <= R, "H8b adversarial rows rank <= 4");
+        check(lr.reconstruct() == a, "H8b adversarial rows bit-exact reconstruct");
+        check(lr.gemm(x.data(), 16) == dense_oracle(a, x, M, N, 16), "H8b adversarial rows exact GEMM");
+    }
+
+    // Case 2: Both all 48 primary strided rows AND all 48 primary strided cols corrupted (34% of matrix)
+    {
+        auto a = base;
+        std::mt19937 rng(9002);
+        std::uniform_int_distribution<int> big_out(-128, 127);
+        for (uint32_t idx = 0; idx < 48; ++idx) {
+            const uint32_t r = uint32_t((uint64_t(idx) * M) / 48u);
+            const uint32_t c = uint32_t((uint64_t(idx) * N) / 48u);
+            for (uint32_t j = 0; j < N; ++j) a[size_t(r) * N + j] = uint8_t(big_out(rng) & 0xff);
+            for (uint32_t i = 0; i < M; ++i) a[size_t(i) * N + c] = uint8_t(big_out(rng) & 0xff);
+        }
+        nse::ExactLowRankMatrix lr;
+        check(nse::ExactLowRankMatrix::try_encode(a.data(), M, N, lr, 6), "H8b adversarial rows+cols encode");
+        check(lr.rank() <= R, "H8b adversarial rows+cols rank <= 4");
+        check(lr.reconstruct() == a, "H8b adversarial rows+cols bit-exact reconstruct");
+        check(lr.gemm(x.data(), 16) == dense_oracle(a, x, M, N, 16), "H8b adversarial rows+cols exact GEMM");
+    }
+}
+
+void test_byte_plane_zero_copy_constant_multi_k_h8c() {
+    const uint32_t M = 64, N = 64;
+    const std::vector<uint32_t> ks = {1u, 16u, 64u, 73u};
+
+    // 1. Stride-2 Constant + Dense
+    {
+        auto rnd = make_random_bytes(size_t(M) * (N / 2), 9101);
+        std::vector<uint8_t> a(size_t(M) * N);
+        for (uint32_t i = 0; i < M; ++i) {
+            for (uint32_t j = 0; j < N / 2; ++j) {
+                a[size_t(i) * N + 2 * j] = 0x3f;
+                a[size_t(i) * N + 2 * j + 1] = rnd[size_t(i) * (N / 2) + j];
+            }
+        }
+        nse::BytePlaneMatrix bp;
+        check(nse::BytePlaneMatrix::try_encode(a.data(), M, N, bp, 4, 16), "H8c S2 Const+Dense encode");
+        check(bp.stride() == 2, "H8c S2 Const+Dense stride 2");
+        check(bp.plane_codec(0) == nse::BytePlaneCodec::Constant, "H8c S2 plane 0 Constant");
+        check(bp.plane_codec(1) == nse::BytePlaneCodec::Dense, "H8c S2 plane 1 Dense");
+        for (uint32_t K : ks) {
+            auto x = make_random_bytes(size_t(N) * K, 9110u + K);
+            check(bp.gemm(x.data(), K) == dense_oracle(a, x, M, N, K), "H8c S2 Const+Dense exact GEMM");
+        }
+    }
+
+    // 2. Stride-2 All-Constant (non-zero constants -> 0 heap scratch for K <= 64)
+    {
+        std::vector<uint8_t> a(size_t(M) * N);
+        for (uint32_t i = 0; i < M; ++i) {
+            for (uint32_t j = 0; j < N / 2; ++j) {
+                a[size_t(i) * N + 2 * j] = 0x3f;     // +63
+                a[size_t(i) * N + 2 * j + 1] = 0xd6; // -42
+            }
+        }
+        nse::BytePlaneMatrix bp;
+        check(nse::BytePlaneMatrix::try_encode(a.data(), M, N, bp, 4, 16), "H8c S2 All-Const encode");
+        check(bp.stride() == 2, "H8c S2 All-Const stride 2");
+        check(bp.plane_codec(0) == nse::BytePlaneCodec::Constant &&
+              bp.plane_codec(1) == nse::BytePlaneCodec::Constant, "H8c S2 All-Const codecs");
+        check(bp.scratch_bytes(16) == 0, "H8c All-Const K=16 zero heap scratch");
+        check(bp.scratch_bytes(64) == 0, "H8c All-Const K=64 zero heap scratch");
+        check(bp.scratch_bytes(73) == 73u * sizeof(int64_t), "H8c All-Const K=73 heap fallback scratch");
+        for (uint32_t K : ks) {
+            auto x = make_random_bytes(size_t(N) * K, 9120u + K);
+            check(bp.gemm(x.data(), K) == dense_oracle(a, x, M, N, K), "H8c S2 All-Const exact GEMM");
+        }
+    }
+
+    // 3. Stride-4 Constant + SparseCSR
+    {
+        auto sp = make_sparse_matrix(M, N / 4, 0.08, 9130);
+        std::vector<uint8_t> a(size_t(M) * N);
+        for (uint32_t i = 0; i < M; ++i) {
+            for (uint32_t j = 0; j < N / 4; ++j) {
+                a[size_t(i) * N + 4 * j + 0] = 0x00; // Constant(0)
+                a[size_t(i) * N + 4 * j + 1] = 0x7f; // Constant(+127)
+                a[size_t(i) * N + 4 * j + 2] = sp[size_t(i) * (N / 4) + j];
+                a[size_t(i) * N + 4 * j + 3] = 0x80; // Constant(-128)
+            }
+        }
+        nse::BytePlaneMatrix bp;
+        check(nse::BytePlaneMatrix::try_encode(a.data(), M, N, bp, 4, 16), "H8c S4 Const+Sparse encode");
+        check(bp.stride() == 4, "H8c S4 Const+Sparse stride 4");
+        check(bp.plane_codec(0) == nse::BytePlaneCodec::Constant &&
+              bp.plane_codec(1) == nse::BytePlaneCodec::Constant &&
+              bp.plane_codec(2) == nse::BytePlaneCodec::SparseCSR &&
+              bp.plane_codec(3) == nse::BytePlaneCodec::Constant, "H8c S4 Const+Sparse codecs");
+        for (uint32_t K : ks) {
+            auto x = make_random_bytes(size_t(N) * K, 9140u + K);
+            check(bp.gemm(x.data(), K) == dense_oracle(a, x, M, N, K), "H8c S4 Const+Sparse exact GEMM");
+        }
+    }
+
+    // 4. Stride-4 Constant + Dense
+    {
+        auto rnd = make_random_bytes(size_t(M) * (N / 4), 9150);
+        std::vector<uint8_t> a(size_t(M) * N);
+        for (uint32_t i = 0; i < M; ++i) {
+            for (uint32_t j = 0; j < N / 4; ++j) {
+                a[size_t(i) * N + 4 * j + 0] = 0x40;
+                a[size_t(i) * N + 4 * j + 1] = 0x00;
+                a[size_t(i) * N + 4 * j + 2] = 0xfb; // -5
+                a[size_t(i) * N + 4 * j + 3] = rnd[size_t(i) * (N / 4) + j];
+            }
+        }
+        nse::BytePlaneMatrix bp;
+        check(nse::BytePlaneMatrix::try_encode(a.data(), M, N, bp, 4, 16), "H8c S4 Const+Dense encode");
+        check(bp.stride() == 4, "H8c S4 Const+Dense stride 4");
+        check(bp.plane_codec(3) == nse::BytePlaneCodec::Dense, "H8c S4 plane 3 Dense");
+        for (uint32_t K : ks) {
+            auto x = make_random_bytes(size_t(N) * K, 9160u + K);
+            check(bp.gemm(x.data(), K) == dense_oracle(a, x, M, N, K), "H8c S4 Const+Dense exact GEMM");
+        }
+    }
+}
+
 void test_gpu_simulator_invariants() {
     nse::GpuGemmSimConfig low_bw; low_bw.bandwidth_B_ns = 250.0;
     nse::GpuGemmSimConfig high_bw; high_bw.bandwidth_B_ns = 2000.0;
@@ -481,6 +624,8 @@ int main() {
         test_256_randomized_property_suite();
         test_resident_budget_and_runtime_batch_enforcement();
         test_byte_plane_bf16_and_int32_and_corruption();
+        test_adversarial_grid_outliers_h8b();
+        test_byte_plane_zero_copy_constant_multi_k_h8c();
         test_gpu_simulator_invariants();
         std::cout << "structured compute tests: all edge, skeleton, outlier, corruption, and 256 randomized property checks PASS\n";
         return 0;

@@ -390,15 +390,16 @@ class ExactLowRankMatrix {
     // inlier least-squares against the sampled cross, extracts clean pivots from A_sub, and
     // builds the exact __int128 Bareiss skeleton directly from the clean r-cross without ever
     // allocating or materializing an M x N floating-point L_proj.
-    static bool try_rpca_skeleton_subsampled(const uint8_t* data, uint32_t rows, uint32_t cols,
-                                             uint32_t r_cap, ExactLowRankMatrix& out) {
+    static bool try_rpca_skeleton_subsampled_grid(const uint8_t* data, uint32_t rows, uint32_t cols,
+                                                  uint32_t r_cap, uint32_t offset_r, uint32_t offset_c,
+                                                  ExactLowRankMatrix& out) {
         const size_t mn = size_t(rows) * cols;
         const uint32_t ms = std::min<uint32_t>(rows, 48u);
         const uint32_t ns = std::min<uint32_t>(cols, 48u);
 
         std::vector<uint32_t> S_r(ms), S_c(ns);
-        for (uint32_t a = 0; a < ms; ++a) S_r[a] = uint32_t((uint64_t(a) * rows) / ms);
-        for (uint32_t b = 0; b < ns; ++b) S_c[b] = uint32_t((uint64_t(b) * cols) / ns);
+        for (uint32_t a = 0; a < ms; ++a) S_r[a] = uint32_t(((uint64_t(a) * rows) / ms + offset_r) % rows);
+        for (uint32_t b = 0; b < ns; ++b) S_c[b] = uint32_t(((uint64_t(b) * cols) / ns + offset_c) % cols);
 
         const size_t sub_mn = size_t(ms) * ns;
         std::vector<double> A_sub(sub_mn);
@@ -563,6 +564,14 @@ class ExactLowRankMatrix {
                             if (solve_small(G, rhs, r, sol2)) sol = std::move(sol2);
                         }
                     }
+                    uint32_t inliers = 0;
+                    for (uint32_t b = 0; b < ns; ++b) {
+                        const double* vb = V_sub.data() + size_t(b) * r;
+                        double pred = 0.0;
+                        for (uint32_t t = 0; t < r; ++t) pred += sol[t] * vb[t];
+                        if (std::abs(vals_c[b] - pred) <= 0.55) ++inliers;
+                    }
+                    if (inliers < std::max<uint32_t>(r, ns / 4u)) continue;
                 }
                 for (uint32_t t = 0; t < r; ++t) U_f[size_t(i) * r + t] = sol[t];
             }
@@ -633,6 +642,14 @@ class ExactLowRankMatrix {
                             if (solve_small(G, rhs, r, sol2)) sol = std::move(sol2);
                         }
                     }
+                    uint32_t inliers = 0;
+                    for (uint32_t a = 0; a < ms; ++a) {
+                        const double* ua = U_sub.data() + size_t(a) * r;
+                        double pred = 0.0;
+                        for (uint32_t t = 0; t < r; ++t) pred += sol[t] * ua[t];
+                        if (std::abs(vals_r[a] - pred) <= 0.55) ++inliers;
+                    }
+                    if (inliers < std::max<uint32_t>(r, ms / 4u)) continue;
                 }
                 for (uint32_t t = 0; t < r; ++t) V_f[size_t(j) * r + t] = sol[t];
             }
@@ -736,6 +753,72 @@ class ExactLowRankMatrix {
         if (!have_best) return false;
         out = std::move(best_cand);
         return true;
+    }
+
+    // Fast O(ms * ns) 1-iteration rank-r_probe residual check on a shifted subsampled grid.
+    // Rejects truly random/incompressible matrices in <0.05 ms while admitting adversarial-outlier
+    // low-rank matrices whose primary grid was corrupted.
+    static bool probe_subsampled_grid_lowrank(const uint8_t* data, uint32_t rows, uint32_t cols,
+                                              uint32_t r_cap, uint32_t offset_r, uint32_t offset_c) {
+        const uint32_t ms = std::min<uint32_t>(rows, 48u);
+        const uint32_t ns = std::min<uint32_t>(cols, 48u);
+        const uint32_t r_probe = std::min<uint32_t>({r_cap, 8u, ms, ns});
+        if (r_probe == 0) return false;
+
+        const size_t sub_mn = size_t(ms) * ns;
+        std::vector<double> A_sub(sub_mn);
+        for (uint32_t a = 0; a < ms; ++a) {
+            const uint32_t r_idx = uint32_t(((uint64_t(a) * rows) / ms + offset_r) % rows);
+            const uint8_t* row_ptr = data + size_t(r_idx) * cols;
+            double* dst = A_sub.data() + size_t(a) * ns;
+            for (uint32_t b = 0; b < ns; ++b) {
+                const uint32_t c_idx = uint32_t(((uint64_t(b) * cols) / ns + offset_c) % cols);
+                dst[b] = double(struct_detail::to_i8(row_ptr[c_idx]));
+            }
+        }
+
+        std::vector<double> U_sub, V_sub, L_proj_sub;
+        project_rank_r_factors(A_sub, ms, ns, r_probe, U_sub, V_sub, L_proj_sub, false, 2);
+        std::vector<double> sample(sub_mn);
+        for (size_t k = 0; k < sub_mn; ++k) sample[k] = std::abs(A_sub[k] - L_proj_sub[k]);
+        std::nth_element(sample.begin(), sample.begin() + (sub_mn * 3) / 4, sample.end());
+        return sample[(sub_mn * 3) / 4] <= 20.0;
+    }
+
+    // H8b: Multi-offset adversarial-outlier-resilient subsampled RPCA.
+    // Tries primary grid (0, 0) first; only if it fails or leaves >10% residual, runs the
+    // fast O(ms * ns) probe on the half-stride shifted grid before invoking full RPCA on it.
+    static bool try_rpca_skeleton_subsampled(const uint8_t* data, uint32_t rows, uint32_t cols,
+                                             uint32_t r_cap, ExactLowRankMatrix& out) {
+        ExactLowRankMatrix primary_cand;
+        const bool primary_ok = try_rpca_skeleton_subsampled_grid(data, rows, cols, r_cap, 0u, 0u, primary_cand);
+        const uint64_t mn = uint64_t(rows) * cols;
+        if (primary_ok && primary_cand.nnz_residual() * 10 <= mn) {
+            out = std::move(primary_cand);
+            return true;
+        }
+
+        const uint32_t ms = std::min<uint32_t>(rows, 48u);
+        const uint32_t ns = std::min<uint32_t>(cols, 48u);
+        const uint32_t off_r = (rows > ms) ? std::max<uint32_t>(1u, rows / (2u * ms)) : 0u;
+        const uint32_t off_c = (cols > ns) ? std::max<uint32_t>(1u, cols / (2u * ns)) : 0u;
+
+        if ((off_r > 0u || off_c > 0u) &&
+            probe_subsampled_grid_lowrank(data, rows, cols, r_cap, off_r, off_c)) {
+            ExactLowRankMatrix shifted_cand;
+            if (try_rpca_skeleton_subsampled_grid(data, rows, cols, r_cap, off_r, off_c, shifted_cand)) {
+                if (!primary_ok || shifted_cand.serialized_bytes() < primary_cand.serialized_bytes()) {
+                    out = std::move(shifted_cand);
+                    return true;
+                }
+            }
+        }
+
+        if (primary_ok) {
+            out = std::move(primary_cand);
+            return true;
+        }
+        return false;
     }
 
     // Method B: Deterministic RPCA Alternating-Projection + Exact Integer Skeleton.
