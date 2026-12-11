@@ -14,7 +14,7 @@
 #include <iostream>
 #include <random>
 #include <stdexcept>
-#include <string>
+#include <cstring>
 #include <vector>
 
 namespace {
@@ -294,6 +294,123 @@ void test_delta_journal_cow_crash_and_compaction() {
     NSE_CHECK(cmp_adapter.read_range(cmp_st.restored_handles.at(42u), 2u, 0, cur.size()) == cur);
 }
 
+void test_delta_journal_interior_length_corruption_fail_closed() {
+    const uint32_t rows = 16, cols = 512; // 8 KiB = 2 pages
+    auto plain = make_bf16_like(size_t(rows) * cols, 808);
+
+    nse::GnoCvasAdapter adapter(1ULL << 20);
+    const auto h = adapter.admit_hybrid_object(0, plain, rows, cols, nse::kGnoRightsAll, {}, {});
+
+    nse::gno_journal::GnoDeltaJournal journal;
+    const size_t first_delta_off = journal.append_checkpoint(adapter, h, 0, 7u);
+
+    // Append two committed deltas after the checkpoint
+    for (uint32_t p = 0; p < 2u; ++p) {
+        std::vector<uint8_t> pg(plain.begin() + size_t(p) * nse::kGnoPageSize,
+                                plain.begin() + size_t(p + 1u) * nse::kGnoPageSize);
+        pg[0] ^= uint8_t(0x11u + p);
+        (void)adapter.update_page_cow(h, 0, p, pg);
+        journal.append_cow_delta(adapter, h, 0, 7u, p);
+    }
+
+    // Corrupt the first delta's payload_bytes field to exceed the remaining log length.
+    // Must fail closed rather than silently discarding both committed deltas as a torn tail.
+    auto bad_len = journal;
+    nse::gno_wire::put_u32(bad_len.mutable_bytes().data() + first_delta_off + 20u, 0x01000000u);
+
+    nse::GnoCvasAdapter dst(1ULL << 20);
+    bool replay_threw = false;
+    try {
+        (void)bad_len.replay_into(dst);
+    } catch (const std::runtime_error&) {
+        replay_threw = true;
+    }
+    NSE_CHECK(replay_threw);
+
+    const auto orig_bytes = bad_len.bytes();
+    bool compact_threw = false;
+    try {
+        (void)bad_len.compact();
+    } catch (const std::runtime_error&) {
+        compact_threw = true;
+    }
+    NSE_CHECK(compact_threw);
+    NSE_CHECK(bad_len.bytes() == orig_bytes); // Strong exception safety: log untouched
+}
+
+void test_delta_journal_multi_asid_over_16mib_compaction() {
+    // Two 9 MiB incompressible objects in distinct ASIDs (18 MiB total > 16 MiB).
+    // Verifies compact() derives per-object capacity dynamically instead of failing on a 16 MiB cap.
+    constexpr uint32_t kRows = 2304u;
+    constexpr uint32_t kCols = nse::kGnoPageSize; // 9 MiB = 2,304 pages per object (< 4,096 per ASID)
+    auto make_raw_snapshot = [](uint32_t asid, uint32_t seed) {
+        nse::GnoCvasAdapter::ExportedSnapshot snap{};
+        snap.asid = asid;
+        snap.rows = kRows;
+        snap.cols = kCols;
+        snap.rights_mask = nse::kGnoRightsAll;
+        snap.content_version = 1u;
+        snap.hybrid_codecs_enabled = false;
+        snap.pages.resize(kRows);
+        uint32_t x = seed ? seed : 1u;
+        for (uint32_t p = 0; p < kRows; ++p) {
+            auto& pg = snap.pages[p];
+            pg.payload.resize(kCols);
+            for (uint32_t i = 0; i < kCols; i += 4u) {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                nse::gno_wire::put_u32(pg.payload.data() + i, x);
+            }
+            pg.desc.logical_bytes = kCols;
+            pg.desc.compressed_bytes = kCols;
+            pg.desc.crc32 = nse::crc32(pg.payload.data(), kCols);
+            pg.desc.content_version = 1u;
+            pg.desc.codec_mode = nse::kGnoCodecRaw;
+        }
+        return snap;
+    };
+
+    const auto snap0 = make_raw_snapshot(0u, 0x12345678u);
+    const auto snap1 = make_raw_snapshot(1u, 0x9ABCDEF0u);
+
+    nse::GnoCvasAdapter src(24ULL << 20);
+    const auto h0 = src.admit_exported_snapshot(snap0);
+    const auto h1 = src.admit_exported_snapshot(snap1);
+
+    nse::gno_journal::GnoDeltaJournal journal;
+    journal.append_checkpoint(src, h0, 0u, 100u);
+    journal.append_checkpoint(src, h1, 1u, 200u);
+
+    // Mutate page 0 of each object via CoW and append page deltas
+    auto p0_mod = snap0.pages[0].payload;
+    p0_mod[0] ^= 0xA5u;
+    (void)src.update_page_cow(h0, 0u, 0u, p0_mod);
+    journal.append_cow_delta(src, h0, 0u, 100u, 0u);
+
+    auto p1_mod = snap1.pages[0].payload;
+    p1_mod[0] ^= 0x5Au;
+    (void)src.update_page_cow(h1, 1u, 0u, p1_mod);
+    journal.append_cow_delta(src, h1, 1u, 200u, 0u);
+
+    const size_t before_compact = journal.size_bytes();
+    const size_t after_compact = journal.compact();
+    NSE_CHECK(after_compact < before_compact);
+
+    nse::GnoCvasAdapter dst(24ULL << 20);
+    const auto st = journal.replay_into(dst);
+    NSE_CHECK(st.checkpoints_replayed == 2u);
+    NSE_CHECK(st.deltas_replayed == 0u);
+    NSE_CHECK(!st.repaired_torn_tail);
+
+    const auto r0 = st.restored_handles.at(100u);
+    const auto r1 = st.restored_handles.at(200u);
+    NSE_CHECK(dst.read_range(r0, 0u, 0u, kCols) == p0_mod);
+    NSE_CHECK(dst.read_range(r0, 0u, size_t(kRows - 1u) * kCols, kCols) == snap0.pages[kRows - 1u].payload);
+    NSE_CHECK(dst.read_range(r1, 1u, 0u, kCols) == p1_mod);
+    NSE_CHECK(dst.read_range(r1, 1u, size_t(kRows - 1u) * kCols, kCols) == snap1.pages[kRows - 1u].payload);
+}
+
 void test_64_seed_end_to_end_oracle() {
     for (uint32_t seed = 0; seed < 64u; ++seed) {
         std::mt19937 rng(9000u + seed);
@@ -365,6 +482,8 @@ int main() {
     test_byteplane_direct_gemm_all_shapes();
     test_zero_copy_raw_and_crc_toggle();
     test_delta_journal_cow_crash_and_compaction();
+    test_delta_journal_interior_length_corruption_fail_closed();
+    test_delta_journal_multi_asid_over_16mib_compaction();
     test_64_seed_end_to_end_oracle();
     std::cout << "test_gno_byteplane_journal: ALL PASSED\n";
     return 0;

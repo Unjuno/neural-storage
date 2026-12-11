@@ -28,15 +28,15 @@ computed in $O(K)$ time regardless of interval length, for **both even and odd $
 Because `GnoCvasAdapter` owns its compressed `StorageArena` privately and verifies CRC-32 unconditionally on `admit_object`, `admit_hybrid_object`, `admit_exported_snapshot`, `update_page_cow`, and `read_range`, omitting per-call CRC-32 inside `submit_gemm_job` (`verify_crc_on_compute_ == false` by default, matching `PreparedMatvec` in `docs/direct-compute.md`) preserves exact bit-for-bit equality while allowing `kGnoCodecRaw` tiles to scan directly from the arena pointer with zero 4 KiB stack copy. Callers requiring per-compute corruption detection can opt in via `set_verify_crc_on_compute(true)`.
 
 ### Theorem 3 (Crash-Safe Page-Granular Delta Journal & Compaction)
-`GnoDeltaJournal` (`include/nse/gno_delta_journal.h`) encodes explicit little-endian framed records (`magic = "GNOJ"`, `version = 1`, 24-byte header + payload + 4-byte CRC-32 over header $\parallel$ payload):
+`GnoDeltaJournal` (`include/nse/gno_delta_journal.h`) encodes explicit little-endian framed records (`magic = "GNOJ"`, `version = 1`, 28-byte header with independent 4-byte `header_crc32` over `header[0..23]` + payload + 4-byte `payload_crc32` over `header[0..27] || payload`):
 - `Checkpoint` (type 1): full object metadata, models, optional shared low-rank basis, and compressed page extents.
 - `CowPageDelta` (type 2): `(page_idx, 32-byte GnoExtentDesc, compressed_payload)` for a single CoW-mutated page with strictly monotonic `content_version`.
 
 During `replay_into(adapter)`:
-1. A truncated or CRC-mismatched **final** record after at least one verified record is treated as an incomplete crash tail (`repaired_torn_tail = true`) and safely ignored.
-2. Any header/CRC/payload/version corruption in an **interior** record fails closed by throwing `std::runtime_error`.
+1. Every record header is verified against `header_crc32` before trusting `payload_bytes`. Any corrupted header—including an interior `payload_bytes` field inflated past EOF—fails closed immediately (`std::runtime_error`), preventing silent truncation of committed deltas.
+2. After at least one verified record, a genuinely truncated **final** record (either `< 32 B` remaining or an authentic `header_crc32` whose payload ends past EOF) or a CRC-mismatched final record is treated as an incomplete crash tail (`repaired_torn_tail = true`) and safely ignored.
 3. Every restored page is re-verified against its page CRC-32 inside `admit_exported_snapshot` before any handle or PTE is published.
-4. `compact()` replays the verified state and rewrites one fresh `Checkpoint` per object, bounding log growth.
+4. `compact()` replays and validates each recovered object independently using dynamically derived arena capacity (avoiding any fixed 16 MiB total cap across ASIDs) and deterministically rewrites one fresh `Checkpoint` per object in ascending `object_tag` order.
 
 ## 2. 10-Workload Evaluation (PR #12 vs This Cycle)
 
@@ -74,6 +74,8 @@ python3 tools/phase_d_hybrid_eval.py ./build-hyb-rel/nse_gno_hybrid_bench . docs
 | `random_incompressible` | 4 | 132,150 | 16,640 | 132,150 | **0.031x** (31.8× less) |
 | `frequent_update_trace` | 32 | 967 | 2,224 | 1,079 | **0.072x** (13.9× less) |
 
+*(Note: adding the 4-byte `header_crc32` adds 4 bytes per framed journal record.)*
+
 ## 3. Honest Limitations & Pareto Trade-offs
 
 - **5/32 pages on `nn_tensor_bf16_bytes` still pick `BytePlaneLz`**: Under the 12.5% Pareto tie-breaking budget, 5 pages compressed sufficiently better with `BytePlaneLz` than `BytePlaneDirect` to stay on `BytePlaneLz`, leaving `27/32` direct tiles. Even so, BF16 storage dropped another 4.0% (`14,334 B` → `13,759 B`) while CPU K=1 rose **19.0×** (`0.06x` → `1.14x`) and K=8 rose **10.1×** (`0.22x` → `2.23x`).
@@ -83,8 +85,8 @@ python3 tools/phase_d_hybrid_eval.py ./build-hyb-rel/nse_gno_hybrid_bench . docs
 
 ## 4. Verification Protocol (H/T/D/C/U)
 
-- **H (Hypothesis)**: Direct stride-2 prefix-sum GEMM (`BytePlaneDirect`), zero-copy admitted raw scan, and page-granular framed delta journaling eliminate the BF16 compute bottleneck, raw fallback regression, and full-snapshot persistent write amplification without breaking ABI or accuracy.
-- **T (Tests)**: `tests/test_gno_byteplane_journal.cpp` verifies all 4 `BytePlaneDirect` plane modes + truncation/header corruption rejection, exact batched GEMM across odd/even/prime shapes (`1×1`, `3×5000`, `17×4097`, `64×256`, `256×512`, `19×313`) before and after CoW, zero-copy Raw vs `set_verify_crc_on_compute(true)` parity, 32-delta persistent journaling + file save/load + crash torn-tail recovery (truncated and bad-CRC tails) + fail-closed interior corruption rejection + `compact()`, and a 64-seed randomized end-to-end persist→compact→recover→GEMM oracle.
-- **D (Determinism)**: All codec outputs, wire records, CRC-32 checksums, and `int64` GEMM outputs are bit-exact and deterministic across runs.
-- **C (CI / Sanitizers)**: Full 29/29 Release CTest pass (0 warnings) and Debug + ASan/UBSan pass across all GNO/Hybrid/BytePlane-Journal test targets (0 sanitizer/leak/UB errors).
+- **H (Hypothesis)**: Direct stride-2 prefix-sum GEMM (`BytePlaneDirect`), zero-copy admitted raw scan, and header-CRC-protected page-granular delta journaling eliminate the BF16 compute bottleneck, raw fallback regression, full-snapshot persistent write amplification, and interior-length truncation ambiguity without breaking ABI or accuracy.
+- **T (Tests)**: `tests/test_gno_byteplane_journal.cpp` verifies all 4 `BytePlaneDirect` plane modes + truncation/header corruption rejection, exact batched GEMM across odd/even/prime shapes (`1×1`, `3×5000`, `17×4097`, `64×256`, `256×512`, `19×313`) before and after CoW, zero-copy Raw vs `set_verify_crc_on_compute(true)` parity, 32-delta persistent journaling + file save/load + crash torn-tail recovery (truncated and bad-CRC tails) + fail-closed interior payload and interior `payload_bytes` length corruption rejection + `compact()` (including two 9 MiB objects across distinct ASIDs totaling 18 MiB > 16 MiB), and a 64-seed randomized end-to-end persist→compact→recover→GEMM oracle.
+- **D (Determinism)**: All codec outputs, wire records, CRC-32 checksums, compacted checkpoint ordering, and `int64` GEMM outputs are bit-exact and deterministic across runs.
+- **C (CI / Sanitizers)**: Verified via GitHub Actions Release (`-O3`) and Debug + ASan/UBSan (`-DNSE_SANITIZE=ON`) CTest pipelines.
 - **U (Unverified)**: Physical CUDA kernel execution and NVMe direct persistence remain unverified without GPU hardware.
