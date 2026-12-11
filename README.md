@@ -190,3 +190,14 @@ python3 tools/phase_d_hybrid_eval.py ./build/nse_gno_hybrid_bench .
 ```
 
 See [BytePlaneDirect & CVAS Delta Journal report](docs/gno-byteplane-journal.md) and [reproducible results](docs/gno-hybrid-results.json).
+
+### Stride-4 `BytePlaneDirect4` GEMM, Fused Streaming `BlockLz` GEMM, and POSIX `FileDeltaJournal` (Phase A/C/D)
+
+`include/nse/gno_hybrid_codec.h` (`kGnoCodecBytePlaneDirect4 = 7`) extends direct zero-decode batched GEMM to 4-byte-stride payloads (FP32/INT32 tensors and OS 32-bit page tables) via mod-4 column prefix sums (`cols % 4 == 0, 1, 2, 3`), adds row-flushed single-pass fused streaming `BlockLz` decode-and-accumulate GEMM (`fused_gemm_block_lz`), and `include/nse/gno_delta_journal.h` adds a real POSIX file-backed durable journal (`FileDeltaJournal`) with `write()`+`fsync()`, on-disk torn-tail `ftruncate()` recovery, fail-closed interior corruption detection, and atomic `compact()` (`fsync` temp file + `rename` + parent-directory `fsync`).
+
+```sh
+./build/nse_gno_stride4_posix_journal_tests
+python3 tools/phase_d_hybrid_eval.py ./build/nse_gno_hybrid_bench .
+```
+
+See [Stride-4 BytePlaneDirect4, Fused BlockLz & POSIX FileDeltaJournal report](docs/gno-stride4-fused-journal.md) and [12-workload reproducible results](docs/gno-hybrid-results.json).
