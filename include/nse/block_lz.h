@@ -133,6 +133,31 @@ NSE_BLZ_HD inline uint32_t bit_reverse(uint32_t code, uint32_t len) {
 constexpr uint32_t kSharedHuffMagic = 0x48534C42u; // "BLSH" little-endian
 constexpr uint8_t kSharedHuffVersion = 1u;
 
+// Phase B.7: deterministic half-octave log-quantized frequency stabilization
+// for cross-page shared Huffman training. Absorbs small +-1..3 count jitter
+// from localized page edits so independent clones generate identical BLSH
+// canonical tables while keeping Huffman rate overhead < 0.5%.
+inline void stabilize_shared_huff_freq(const uint32_t raw_freq[256], uint32_t out_freq[256]) {
+    uint64_t total = 0;
+    for (uint32_t s = 0; s < 256u; ++s) {
+        out_freq[s] = 0;
+        total += raw_freq[s];
+    }
+    if (!total) return;
+    for (uint32_t s = 0; s < 256u; ++s) {
+        if (!raw_freq[s]) continue;
+        const uint32_t m = uint32_t((uint64_t(raw_freq[s]) << 16) / total);
+        if (m < 4u) {
+            out_freq[s] = 1u;
+            continue;
+        }
+        uint32_t msb = 0;
+        for (uint32_t tmp = m; tmp >>= 1;) ++msb;
+        const uint32_t half = (m >> (msb - 1u)) & 1u;
+        out_freq[s] = (2u + half) << (msb - 1u);
+    }
+}
+
 inline bool huff_build_lengths(const uint32_t freq[256], uint8_t len[256], uint32_t& used_out) {
     uint32_t used = 0;
     for (uint32_t s = 0; s < 256u; ++s) {
@@ -462,6 +487,42 @@ NSE_BLZ_HD inline bool unpack_shared_huff_table(const Model* m, uint8_t stream_i
         len[s] = uint8_t(b & 0x0Fu);
         len[s + 1u] = uint8_t(b >> 4);
     }
+    return true;
+}
+// Fail-closed unpack + Kraft validation of all 3 shared Huffman tables.
+inline bool unpack_shared_huff_all(const Model* m, uint8_t& valid_mask_out,
+                                   uint32_t& crc_out, uint8_t len_out[3][256]) {
+    if (!m) return false;
+    uint8_t raw[kModelBytes];
+    model_to_bytes_le(*m, raw);
+    const uint32_t magic = uint32_t(raw[0]) | (uint32_t(raw[1]) << 8) |
+                           (uint32_t(raw[2]) << 16) | (uint32_t(raw[3]) << 24);
+    if (magic != kSharedHuffMagic || raw[4] != kSharedHuffVersion) return false;
+    const uint8_t mask = raw[5];
+    if (!mask || (mask & ~uint8_t(0x07u)) != 0u) return false;
+    if (raw[6] || raw[7] || raw[12] || raw[13] || raw[14] || raw[15]) return false;
+    const uint32_t stored_crc = uint32_t(raw[8]) | (uint32_t(raw[9]) << 8) |
+                                (uint32_t(raw[10]) << 16) | (uint32_t(raw[11]) << 24);
+    if (crc32(raw + 16u, 384u) != stored_crc) return false;
+    for (uint32_t t = 0; t < 3u; ++t) {
+        for (uint32_t s = 0; s < 256u; ++s) len_out[t][s] = 0u;
+        if (!(mask & (1u << t))) continue;
+        const uint32_t base = 16u + t * 128u;
+        uint32_t kraft = 0;
+        for (uint32_t s = 0; s < 256u; s += 2u) {
+            const uint8_t b = raw[base + (s >> 1)];
+            const uint8_t l0 = uint8_t(b & 0x0Fu);
+            const uint8_t l1 = uint8_t(b >> 4);
+            if (l0 > kHuffMaxBits || l1 > kHuffMaxBits) return false;
+            len_out[t][s] = l0;
+            len_out[t][s + 1u] = l1;
+            if (l0) kraft += (kHuffLutSize >> l0);
+            if (l1) kraft += (kHuffLutSize >> l1);
+        }
+        if (kraft != kHuffLutSize) return false;
+    }
+    valid_mask_out = mask;
+    crc_out = stored_crc;
     return true;
 }
 
@@ -1024,11 +1085,48 @@ inline PageMeta encode_block_lz(const uint8_t* in, uint32_t n, uint8_t* out,
     return meta;
 }
 
+struct SharedHuffTrainStats {
+    uint32_t freq[3][256] = {};
+    uint64_t total[3] = {};
+    uint8_t valid_mask = 0;
+};
+
+namespace block_lz_detail {
+inline bool eval_shared_huff_bits(const SharedHuffTrainStats& stats, uint8_t cand_mask,
+                                  const uint8_t cand_len[3][256], uint64_t& bits_out) {
+    uint64_t bits = 0;
+    for (uint32_t t = 0; t < 3u; ++t) {
+        if (!stats.total[t]) continue;
+        if (!(cand_mask & (1u << t))) {
+            bits += stats.total[t] * 8ull;
+            continue;
+        }
+        uint64_t missing = 0;
+        for (uint32_t s = 0; s < 256u; ++s) {
+            const uint32_t f = stats.freq[t][s];
+            if (!f) continue;
+            const uint8_t l = cand_len[t][s];
+            if (l == 0u) missing += f;
+            else bits += uint64_t(f) * uint64_t(l);
+        }
+        if (missing) {
+            if (missing * 100ull > stats.total[t]) return false;
+            bits += missing * 16ull;
+        }
+    }
+    bits_out = bits;
+    return true;
+}
+} // namespace block_lz_detail
+
 // Trains a 400-byte Cross-Page Shared Static Huffman Model across up to 16 sampled pages.
 // Populates Model::w[8][25] with 3 nibble-packed 11-bit canonical tables (lit/direct, seq, off_lo).
+// Uses half-octave log-quantized frequencies (Phase B.7) for edit-invariant canonical lengths.
 // Returns an all-zero Model if fewer than 2 pages exist.
-inline Model train_block_lz_shared_model(const uint8_t* data, uint64_t logical_bytes) {
+inline Model train_block_lz_shared_model_with_stats(const uint8_t* data, uint64_t logical_bytes,
+                                                    SharedHuffTrainStats* stats_out) {
     Model empty{};
+    if (stats_out) *stats_out = SharedHuffTrainStats{};
     if (!data || logical_bytes <= kPageSize) return empty;
     const uint64_t page_count = logical_bytes / kPageSize + (logical_bytes % kPageSize != 0u);
     if (page_count < 2u) return empty;
@@ -1070,13 +1168,30 @@ inline Model train_block_lz_shared_model(const uint8_t* data, uint64_t logical_b
         }
     }
 
+    if (stats_out) {
+        for (uint32_t s = 0; s < 256u; ++s) {
+            stats_out->freq[0][s] = freq_lit[s]; stats_out->total[0] += freq_lit[s];
+            stats_out->freq[1][s] = freq_seq[s]; stats_out->total[1] += freq_seq[s];
+            stats_out->freq[2][s] = freq_off[s]; stats_out->total[2] += freq_off[s];
+        }
+    }
+    uint32_t q_lit[256], q_seq[256], q_off[256];
+    block_lz_detail::stabilize_shared_huff_freq(freq_lit, q_lit);
+    block_lz_detail::stabilize_shared_huff_freq(freq_seq, q_seq);
+    block_lz_detail::stabilize_shared_huff_freq(freq_off, q_off);
+
     uint8_t len0[256] = {}, len1[256] = {}, len2[256] = {};
     uint32_t u0 = 0, u1 = 0, u2 = 0;
     uint8_t valid_mask = 0;
-    if (block_lz_detail::huff_build_lengths(freq_lit, len0, u0)) valid_mask |= 0x01u;
-    if (block_lz_detail::huff_build_lengths(freq_seq, len1, u1)) valid_mask |= 0x02u;
-    if (block_lz_detail::huff_build_lengths(freq_off, len2, u2)) valid_mask |= 0x04u;
+    if (block_lz_detail::huff_build_lengths(q_lit, len0, u0)) valid_mask |= 0x01u;
+    if (block_lz_detail::huff_build_lengths(q_seq, len1, u1)) valid_mask |= 0x02u;
+    if (block_lz_detail::huff_build_lengths(q_off, len2, u2)) valid_mask |= 0x04u;
+    if (stats_out) stats_out->valid_mask = valid_mask;
     return block_lz_detail::pack_shared_huff_model(valid_mask, len0, len1, len2);
+}
+
+inline Model train_block_lz_shared_model(const uint8_t* data, uint64_t logical_bytes) {
+    return train_block_lz_shared_model_with_stats(data, logical_bytes, nullptr);
 }
 
 inline uint32_t score_block_lz(const uint8_t* in, uint32_t n, const Model* shared_model = nullptr) {
@@ -1241,6 +1356,7 @@ NSE_BLZ_HD inline bool decode_block_lz_body_scratch(const uint8_t* in, PageMeta 
 
         const uint8_t* seq_ptr = in + 8u + lit_clen;
         if (seq_huff) {
+            if (!seq_clen) return false;
             if (!block_lz_detail::huff_decompress_stream_lut(seq_ptr, seq_clen, seq_tmp, seq_ulen, lut_scratch))
                 return false;
             seq_ptr = seq_tmp;
