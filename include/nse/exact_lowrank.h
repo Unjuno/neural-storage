@@ -3,6 +3,53 @@
 
 namespace nse {
 
+struct ExactLowRankLowRankPatchConfig {
+    int32_t max_rank = 16;
+    double max_residual_ratio = 0.25;
+    bool enable_collinear_merge = true;
+    int32_t max_auto_delta_rank = 4;
+};
+
+struct ExactLowRankLowRankPatchResult {
+    bool patched = false;
+    int32_t merged_cols = 0;
+    int32_t appended_cols = 0;
+    int32_t dropped_zero_cols = 0;
+    int32_t new_rank = 0;
+    std::size_t residual_delta_nnz = 0;
+};
+
+class ExactLowRankMatrix;
+
+namespace lowrank_patch_detail {
+inline bool patch_factors_scaled(
+    const ExactLowRankMatrix& base,
+    int64_t target_denom,
+    int32_t delta_r,
+    const int32_t* scaled_delta_u,
+    const int32_t* delta_v,
+    const ExactLowRankLowRankPatchConfig& cfg,
+    ExactLowRankMatrix* out,
+    ExactLowRankLowRankPatchResult* stats);
+} // namespace lowrank_patch_detail
+
+inline bool patch_exact_lowrank_factors(
+    const ExactLowRankMatrix& base,
+    int32_t delta_r,
+    const int32_t* delta_u,
+    const int32_t* delta_v,
+    const ExactLowRankLowRankPatchConfig& cfg,
+    ExactLowRankMatrix* out,
+    ExactLowRankLowRankPatchResult* stats = nullptr);
+
+inline bool try_patch_exact_lowrank_dense_delta(
+    const ExactLowRankMatrix& base,
+    const int8_t* old_w,
+    const int8_t* new_w,
+    const ExactLowRankLowRankPatchConfig& cfg,
+    ExactLowRankMatrix* out,
+    ExactLowRankLowRankPatchResult* stats = nullptr);
+
 class ExactLowRankMatrix {
     uint32_t rows_ = 0;
     uint32_t cols_ = 0;
@@ -955,6 +1002,16 @@ class ExactLowRankMatrix {
         return true;
     }
 
+    friend bool lowrank_patch_detail::patch_factors_scaled(
+        const ExactLowRankMatrix&, int64_t, int32_t, const int32_t*, const int32_t*,
+        const ExactLowRankLowRankPatchConfig&, ExactLowRankMatrix*, ExactLowRankLowRankPatchResult*);
+    friend bool patch_exact_lowrank_factors(
+        const ExactLowRankMatrix&, int32_t, const int32_t*, const int32_t*,
+        const ExactLowRankLowRankPatchConfig&, ExactLowRankMatrix*, ExactLowRankLowRankPatchResult*);
+    friend bool try_patch_exact_lowrank_dense_delta(
+        const ExactLowRankMatrix&, const int8_t*, const int8_t*,
+        const ExactLowRankLowRankPatchConfig&, ExactLowRankMatrix*, ExactLowRankLowRankPatchResult*);
+
 public:
     ExactLowRankMatrix() = default;
 
@@ -1427,5 +1484,817 @@ public:
 //     Each plane independently selects {Constant, SparseCSR, ExactLowRank, Dense}.
 //     Exact direct GEMM: (A*X)_{i,k} = sum_{s=0}^{S-1} (P^(s) * X^(s))_{i,k}.
 // ============================================================================
+
+
+namespace lowrank_patch_detail {
+
+inline bool is_all_zero_i32(const std::vector<int32_t>& v) noexcept {
+    for (int32_t x : v) if (x != 0) return false;
+    return true;
+}
+
+inline bool is_all_zero_i16(const std::vector<int16_t>& v) noexcept {
+    for (int16_t x : v) if (x != 0) return false;
+    return true;
+}
+
+inline int match_sign_i32(const std::vector<int32_t>& a, const std::vector<int32_t>& b) noexcept {
+    if (a.size() != b.size()) return 0;
+    bool pos = true;
+    bool neg = true;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (a[i] != b[i]) pos = false;
+        if (int64_t(a[i]) != -int64_t(b[i])) neg = false;
+        if (!pos && !neg) return 0;
+    }
+    if (pos) return 1;
+    if (neg) return -1;
+    return 0;
+}
+
+inline int match_sign_i16_i32(const std::vector<int16_t>& a, const std::vector<int32_t>& b) noexcept {
+    if (a.size() != b.size()) return 0;
+    bool pos = true;
+    bool neg = true;
+    for (size_t i = 0; i < a.size(); ++i) {
+        const int32_t ai = int32_t(a[i]);
+        if (ai != b[i]) pos = false;
+        if (int64_t(ai) != -int64_t(b[i])) neg = false;
+        if (!pos && !neg) return 0;
+    }
+    if (pos) return 1;
+    if (neg) return -1;
+    return 0;
+}
+
+// Core algebraic factor append & collinear merge with target_denom already baked into scaled_delta_u.
+// Requires target_denom to be a positive multiple of base.denominator_ (<= 2^30).
+inline bool patch_factors_scaled(
+    const ExactLowRankMatrix& base,
+    int64_t target_denom,
+    int32_t delta_r,
+    const int32_t* scaled_delta_u,
+    const int32_t* delta_v,
+    const ExactLowRankLowRankPatchConfig& cfg,
+    ExactLowRankMatrix* out,
+    ExactLowRankLowRankPatchResult* stats) {
+    if (stats) *stats = ExactLowRankLowRankPatchResult{};
+    if (!out || !base.rows_ || !base.cols_ || !base.rank_) return false;
+    if (delta_r < 0 || cfg.max_rank <= 0) return false;
+    if (target_denom <= 0 || target_denom > (int64_t(1) << 30)) return false;
+    if ((target_denom % base.denominator_) != 0) return false;
+
+    const int32_t effective_max_rank = std::min<int32_t>(cfg.max_rank, 64);
+    const uint32_t M = base.rows_;
+    const uint32_t N = base.cols_;
+    const int64_t base_scale = target_denom / base.denominator_;
+
+    if (delta_r == 0) {
+        if (base_scale == 1) {
+            *out = base;
+            if (stats) {
+                stats->patched = true;
+                stats->new_rank = int32_t(base.rank_);
+            }
+            return true;
+        }
+    }
+    if (delta_r > 0 && (!scaled_delta_u || !delta_v)) return false;
+
+    std::vector<std::vector<int32_t>> u_cols(base.rank_, std::vector<int32_t>(M, 0));
+    std::vector<std::vector<int16_t>> v_cols(base.rank_, std::vector<int16_t>(N, 0));
+    for (uint32_t i = 0; i < M; ++i) {
+        const int32_t* src = base.u_.data() + size_t(i) * base.rank_;
+        for (uint32_t t = 0; t < base.rank_; ++t) {
+            const int64_t val = int64_t(src[t]) * base_scale;
+            if (val < -int64_t(INT32_MAX) || val > int64_t(INT32_MAX)) return false;
+            u_cols[t][i] = int32_t(val);
+        }
+    }
+    for (uint32_t j = 0; j < N; ++j) {
+        const int16_t* src = base.v_.data() + size_t(j) * base.rank_;
+        for (uint32_t t = 0; t < base.rank_; ++t) {
+            v_cols[t][j] = src[t];
+        }
+    }
+
+    int32_t merged_cols = 0;
+    int32_t appended_cols = 0;
+    int32_t dropped_zero_cols = 0;
+
+    std::vector<int32_t> uk(M);
+    std::vector<int32_t> vk(N);
+    for (int32_t k = 0; k < delta_r; ++k) {
+        bool u_zero = true;
+        for (uint32_t i = 0; i < M; ++i) {
+            const int32_t val = scaled_delta_u[size_t(i) * size_t(delta_r) + size_t(k)];
+            uk[i] = val;
+            if (val != 0) u_zero = false;
+        }
+        bool v_zero = true;
+        bool v_fits_i16 = true;
+        for (uint32_t j = 0; j < N; ++j) {
+            const int32_t val = delta_v[size_t(j) * size_t(delta_r) + size_t(k)];
+            vk[j] = val;
+            if (val != 0) v_zero = false;
+            if (val < -32767 || val > 32767) v_fits_i16 = false;
+        }
+        if (u_zero || v_zero) continue;
+
+        bool merged = false;
+        if (cfg.enable_collinear_merge) {
+            for (size_t t = 0; t < u_cols.size(); ++t) {
+                const int u_sign = match_sign_i32(u_cols[t], uk);
+                if (u_sign != 0) {
+                    bool fits = true;
+                    for (uint32_t j = 0; j < N; ++j) {
+                        const int64_t sum = int64_t(v_cols[t][j]) + int64_t(u_sign) * int64_t(vk[j]);
+                        if (sum < -32767 || sum > 32767) { fits = false; break; }
+                    }
+                    if (fits) {
+                        for (uint32_t j = 0; j < N; ++j) {
+                            v_cols[t][j] = int16_t(int64_t(v_cols[t][j]) + int64_t(u_sign) * int64_t(vk[j]));
+                        }
+                        ++merged_cols;
+                        if (is_all_zero_i16(v_cols[t])) {
+                            u_cols.erase(u_cols.begin() + ptrdiff_t(t));
+                            v_cols.erase(v_cols.begin() + ptrdiff_t(t));
+                            ++dropped_zero_cols;
+                        }
+                        merged = true;
+                        break;
+                    }
+                }
+                if (v_fits_i16) {
+                    const int v_sign = match_sign_i16_i32(v_cols[t], vk);
+                    if (v_sign != 0) {
+                        bool fits = true;
+                        for (uint32_t i = 0; i < M; ++i) {
+                            const int64_t sum = int64_t(u_cols[t][i]) + int64_t(v_sign) * int64_t(uk[i]);
+                            if (sum < -int64_t(INT32_MAX) || sum > int64_t(INT32_MAX)) { fits = false; break; }
+                        }
+                        if (fits) {
+                            for (uint32_t i = 0; i < M; ++i) {
+                                u_cols[t][i] = int32_t(int64_t(u_cols[t][i]) + int64_t(v_sign) * int64_t(uk[i]));
+                            }
+                            ++merged_cols;
+                            if (is_all_zero_i32(u_cols[t])) {
+                                u_cols.erase(u_cols.begin() + ptrdiff_t(t));
+                                v_cols.erase(v_cols.begin() + ptrdiff_t(t));
+                                ++dropped_zero_cols;
+                            }
+                            merged = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (!merged) {
+            if (!v_fits_i16) return false;
+            if (int32_t(u_cols.size()) >= effective_max_rank) return false;
+            std::vector<int16_t> vk16(N);
+            for (uint32_t j = 0; j < N; ++j) vk16[j] = int16_t(vk[j]);
+            u_cols.push_back(uk);
+            v_cols.push_back(std::move(vk16));
+            ++appended_cols;
+        }
+    }
+
+    if (u_cols.empty()) {
+        u_cols.emplace_back(M, int32_t(0));
+        v_cols.emplace_back(N, int16_t(0));
+    }
+
+    const uint32_t new_rank = uint32_t(u_cols.size());
+    if (int32_t(new_rank) > effective_max_rank) return false;
+
+    uint64_t u_max = 0;
+    for (uint32_t t = 0; t < new_rank; ++t) {
+        for (uint32_t i = 0; i < M; ++i) {
+            const int64_t v = u_cols[t][i];
+            const uint64_t av = uint64_t(v < 0 ? -v : v);
+            if (av > u_max) u_max = av;
+        }
+    }
+    uint64_t v_max = 0;
+    for (uint32_t t = 0; t < new_rank; ++t) {
+        for (uint32_t j = 0; j < N; ++j) {
+            const int32_t v = v_cols[t][j];
+            const uint64_t av = uint64_t(v < 0 ? -v : v);
+            if (av > v_max) v_max = av;
+        }
+    }
+    if (!struct_detail::check_lowrank_overflow_safe(new_rank, N, u_max, v_max)) return false;
+
+    ExactLowRankMatrix next;
+    next.rows_ = M;
+    next.cols_ = N;
+    next.rank_ = new_rank;
+    next.denominator_ = target_denom;
+    next.u_.resize(size_t(M) * new_rank);
+    next.v_.resize(size_t(N) * new_rank);
+    for (uint32_t i = 0; i < M; ++i) {
+        int32_t* dst = next.u_.data() + size_t(i) * new_rank;
+        for (uint32_t t = 0; t < new_rank; ++t) dst[t] = u_cols[t][i];
+    }
+    for (uint32_t j = 0; j < N; ++j) {
+        int16_t* dst = next.v_.data() + size_t(j) * new_rank;
+        for (uint32_t t = 0; t < new_rank; ++t) dst[t] = v_cols[t][j];
+    }
+    next.res_row_ptr_ = base.res_row_ptr_;
+    next.res_col_idx_ = base.res_col_idx_;
+    next.res_values_ = base.res_values_;
+    next.update_element_widths();
+
+    *out = std::move(next);
+    if (stats) {
+        stats->patched = true;
+        stats->merged_cols = merged_cols;
+        stats->appended_cols = appended_cols;
+        stats->dropped_zero_cols = dropped_zero_cols;
+        stats->new_rank = int32_t(new_rank);
+        stats->residual_delta_nnz = 0;
+    }
+    return true;
+}
+
+inline int32_t integer_mode(std::vector<int32_t>& vals, size_t& out_count) {
+    out_count = 0;
+    if (vals.empty()) return 0;
+    std::sort(vals.begin(), vals.end());
+    int32_t best_val = vals[0];
+    size_t best_cnt = 1;
+    size_t cur_cnt = 1;
+    for (size_t i = 1; i < vals.size(); ++i) {
+        if (vals[i] == vals[i - 1]) {
+            ++cur_cnt;
+        } else {
+            if (cur_cnt > best_cnt) { best_cnt = cur_cnt; best_val = vals[i - 1]; }
+            cur_cnt = 1;
+        }
+    }
+    if (cur_cnt > best_cnt) { best_cnt = cur_cnt; best_val = vals.back(); }
+    out_count = best_cnt;
+    return best_val;
+}
+
+inline bool peel_rank1_consensus(
+    const std::vector<int32_t>& E,
+    uint32_t M, uint32_t N,
+    std::vector<int32_t>& out_u,
+    std::vector<int32_t>& out_v,
+    int64_t& out_net_reduction) {
+    out_net_reduction = 0;
+    std::vector<std::pair<uint32_t, uint32_t>> pivots;
+    pivots.reserve(8);
+
+    const uint32_t gr = std::min<uint32_t>(M, 8u);
+    const uint32_t gc = std::min<uint32_t>(N, 8u);
+    for (uint32_t a = 0; a < gr && pivots.size() < 8; ++a) {
+        const uint32_t r = uint32_t((uint64_t(a) * M) / gr);
+        for (uint32_t b = 0; b < gc && pivots.size() < 8; ++b) {
+            const uint32_t c = uint32_t(((uint64_t(b + a) % gc) * N) / gc);
+            if (E[size_t(r) * N + c] != 0) {
+                pivots.emplace_back(r, c);
+                break;
+            }
+        }
+    }
+    if (pivots.empty()) {
+        for (uint32_t r = 0; r < M && pivots.empty(); ++r) {
+            const int32_t* row = E.data() + size_t(r) * N;
+            for (uint32_t c = 0; c < N; ++c) {
+                if (row[c] != 0) {
+                    pivots.emplace_back(r, c);
+                    break;
+                }
+            }
+        }
+    }
+    if (pivots.empty()) return false;
+
+    const uint32_t sample_r_cnt = std::min<uint32_t>(M, 24u);
+    const uint32_t sample_c_cnt = std::min<uint32_t>(N, 24u);
+    std::vector<uint32_t> s_rows(sample_r_cnt), s_cols(sample_c_cnt);
+    for (uint32_t i = 0; i < sample_r_cnt; ++i) s_rows[i] = uint32_t((uint64_t(i) * M) / sample_r_cnt);
+    for (uint32_t j = 0; j < sample_c_cnt; ++j) s_cols[j] = uint32_t((uint64_t(j) * N) / sample_c_cnt);
+
+    std::vector<int32_t> cand_u(M), cand_v(N);
+    std::vector<int32_t> q_vals;
+    q_vals.reserve(24);
+    std::vector<uint32_t> active_r, active_c;
+    active_r.reserve(24);
+    active_c.reserve(24);
+
+    bool found = false;
+    for (const auto& pq : pivots) {
+        const uint32_t p = pq.first;
+        const uint32_t q = pq.second;
+        const int64_t piv = E[size_t(p) * N + q];
+        const int64_t abs_piv = piv < 0 ? -piv : piv;
+
+        std::vector<int64_t> divisors;
+        for (int64_t d = 1; d * d <= abs_piv && d <= 512; ++d) {
+            if ((abs_piv % d) == 0) {
+                divisors.push_back(d);
+                if (d * d != abs_piv) divisors.push_back(abs_piv / d);
+            }
+        }
+        if (divisors.empty()) divisors.push_back(1);
+
+        int64_t best_b = 1;
+        size_t best_div_score = 0;
+        for (int64_t b : divisors) {
+            const int64_t a = piv / b;
+            size_t score = 0;
+            for (uint32_t r : s_rows) {
+                if ((E[size_t(r) * N + q] % b) == 0) ++score;
+            }
+            for (uint32_t c : s_cols) {
+                if ((E[size_t(p) * N + c] % a) == 0) ++score;
+            }
+            if (score > best_div_score || (score == best_div_score && std::abs(a) > std::abs(piv / best_b))) {
+                best_div_score = score;
+                best_b = b;
+            }
+        }
+
+        // Initial u from column q
+        std::vector<uint32_t> nz_rows;
+        nz_rows.reserve(M);
+        for (uint32_t i = 0; i < M; ++i) {
+            const int64_t val = E[size_t(i) * N + q];
+            if ((val % best_b) == 0) {
+                const int64_t uval = val / best_b;
+                if (uval >= -int64_t(INT32_MAX) && uval <= int64_t(INT32_MAX)) {
+                    cand_u[i] = int32_t(uval);
+                    if (cand_u[i] != 0) nz_rows.push_back(i);
+                } else {
+                    cand_u[i] = 0;
+                }
+            } else {
+                cand_u[i] = 0;
+            }
+        }
+        if (nz_rows.empty()) continue;
+
+        active_r.clear();
+        const size_t nr_use = std::min<size_t>(nz_rows.size(), 24);
+        for (size_t k = 0; k < nr_use; ++k) {
+            active_r.push_back(nz_rows[(k * nz_rows.size()) / nr_use]);
+        }
+
+        // Refine v[j] by exact integer mode across active_r
+        bool v_ok = true;
+        std::vector<uint32_t> nz_cols;
+        nz_cols.reserve(N);
+        for (uint32_t j = 0; j < N; ++j) {
+            q_vals.clear();
+            for (uint32_t i : active_r) {
+                const int32_t ui = cand_u[i];
+                const int32_t eij = E[size_t(i) * N + j];
+                if ((eij % ui) == 0) q_vals.push_back(eij / ui);
+            }
+            size_t cnt = 0;
+            const int32_t mode = integer_mode(q_vals, cnt);
+            const size_t min_cnt = (active_r.size() >= 2) ? 2 : 1;
+            if (cnt >= min_cnt) {
+                if (mode < -32767 || mode > 32767) { v_ok = false; break; }
+                cand_v[j] = mode;
+                if (mode != 0) nz_cols.push_back(j);
+            } else {
+                cand_v[j] = 0;
+            }
+        }
+        if (!v_ok || nz_cols.empty()) continue;
+
+        active_c.clear();
+        const size_t nc_use = std::min<size_t>(nz_cols.size(), 24);
+        for (size_t k = 0; k < nc_use; ++k) {
+            active_c.push_back(nz_cols[(k * nz_cols.size()) / nc_use]);
+        }
+
+        // Refine u[i] by exact integer mode across active_c
+        for (uint32_t i = 0; i < M; ++i) {
+            q_vals.clear();
+            const int32_t* erow = E.data() + size_t(i) * N;
+            for (uint32_t j : active_c) {
+                const int32_t vj = cand_v[j];
+                const int32_t eij = erow[j];
+                if ((eij % vj) == 0) q_vals.push_back(eij / vj);
+            }
+            size_t cnt = 0;
+            const int32_t mode = integer_mode(q_vals, cnt);
+            const size_t min_cnt = (active_c.size() >= 2) ? 2 : 1;
+            cand_u[i] = (cnt >= min_cnt) ? mode : 0;
+        }
+
+        // Measure exact net nnz reduction on E
+        int64_t net_red = 0;
+        for (uint32_t i = 0; i < M; ++i) {
+            const int64_t ui = cand_u[i];
+            if (ui == 0) continue;
+            const int32_t* erow = E.data() + size_t(i) * N;
+            for (uint32_t j = 0; j < N; ++j) {
+                const int64_t vj = cand_v[j];
+                if (vj == 0) continue;
+                const int64_t old_e = erow[j];
+                const int64_t new_e = old_e - ui * vj;
+                if (old_e != 0 && new_e == 0) ++net_red;
+                else if (old_e == 0 && new_e != 0) --net_red;
+            }
+        }
+
+        if (net_red > out_net_reduction) {
+            out_net_reduction = net_red;
+            out_u = cand_u;
+            out_v = cand_v;
+            found = true;
+        }
+    }
+    return found;
+}
+
+inline bool verify_exact_reconstruct(const ExactLowRankMatrix& lr, const int8_t* new_w, size_t mn) {
+    const auto rec = lr.reconstruct();
+    if (rec.size() != mn) return false;
+    for (size_t idx = 0; idx < mn; ++idx) {
+        if (struct_detail::to_i8(rec[idx]) != new_w[idx]) return false;
+    }
+    return true;
+}
+
+inline bool try_skeleton_delta_i32(
+    const ExactLowRankMatrix& base,
+    const std::vector<int32_t>& delta_w,
+    const int8_t* new_w,
+    uint32_t r_cap,
+    size_t max_res_nnz,
+    const ExactLowRankLowRankPatchConfig& cfg,
+    ExactLowRankMatrix* out,
+    ExactLowRankLowRankPatchResult* stats) {
+    const uint32_t M = base.rows();
+    const uint32_t N = base.cols();
+    const size_t mn = size_t(M) * N;
+    if (r_cap == 0 || r_cap > 8u) return false;
+
+    std::vector<double> work(mn);
+    for (size_t idx = 0; idx < mn; ++idx) work[idx] = double(delta_w[idx]);
+
+    std::vector<uint32_t> P, Q;
+    P.reserve(r_cap);
+    Q.reserve(r_cap);
+    std::vector<double> col_vec(M), row_vec(N);
+    for (uint32_t step = 0; step < r_cap; ++step) {
+        double best = 0.0;
+        uint32_t best_r = 0, best_c = 0;
+        for (uint32_t r = 0; r < M; ++r) {
+            const double* wr = work.data() + size_t(r) * N;
+            for (uint32_t c = 0; c < N; ++c) {
+                const double av = std::abs(wr[c]);
+                if (av > best) { best = av; best_r = r; best_c = c; }
+            }
+        }
+        if (best < 0.5) break;
+        P.push_back(best_r);
+        Q.push_back(best_c);
+        const double piv = work[size_t(best_r) * N + best_c];
+        for (uint32_t r = 0; r < M; ++r) col_vec[r] = work[size_t(r) * N + best_c] / piv;
+        for (uint32_t c = 0; c < N; ++c) row_vec[c] = work[size_t(best_r) * N + c];
+        for (uint32_t r = 0; r < M; ++r) {
+            const double factor = col_vec[r];
+            if (factor == 0.0) continue;
+            double* wr = work.data() + size_t(r) * N;
+            for (uint32_t c = 0; c < N; ++c) wr[c] -= factor * row_vec[c];
+        }
+    }
+
+    const uint32_t r = uint32_t(P.size());
+    if (r == 0) return false;
+
+    size_t nz_rem = 0;
+    for (size_t idx = 0; idx < mn; ++idx) {
+        if (std::abs(work[idx]) >= 0.5) {
+            if (++nz_rem > max_res_nnz) return false;
+        }
+    }
+
+    std::vector<std::vector<i128>> W(r, std::vector<i128>(r, 0));
+    for (uint32_t a = 0; a < r; ++a) {
+        for (uint32_t b = 0; b < r; ++b) {
+            W[a][b] = i128(delta_w[size_t(P[a]) * N + Q[b]]);
+        }
+    }
+    i128 detW = 0;
+    if (!struct_detail::bareiss_det(W, detW) || detW == 0) return false;
+
+    std::vector<std::vector<i128>> adj(r, std::vector<i128>(r, 0));
+    if (r == 1) {
+        adj[0][0] = 1;
+    } else {
+        std::vector<std::vector<i128>> minor(r - 1, std::vector<i128>(r - 1, 0));
+        for (uint32_t a = 0; a < r; ++a) {
+            for (uint32_t b = 0; b < r; ++b) {
+                uint32_t mr = 0;
+                for (uint32_t i = 0; i < r; ++i) {
+                    if (i == b) continue;
+                    uint32_t mc = 0;
+                    for (uint32_t j = 0; j < r; ++j) {
+                        if (j == a) continue;
+                        minor[mr][mc++] = W[i][j];
+                    }
+                    ++mr;
+                }
+                i128 md = 0;
+                if (!struct_detail::bareiss_det(minor, md)) return false;
+                adj[a][b] = ((a + b) & 1u) ? -md : md;
+            }
+        }
+    }
+    if (detW < 0) {
+        detW = -detW;
+        for (auto& row_adj : adj) for (auto& x : row_adj) x = -x;
+    }
+
+    std::vector<i128> u_tilde(size_t(M) * r, 0);
+    i128 g = detW;
+    for (uint32_t i = 0; i < M; ++i) {
+        for (uint32_t t = 0; t < r; ++t) {
+            i128 acc = 0;
+            for (uint32_t b = 0; b < r; ++b) {
+                acc += i128(delta_w[size_t(i) * N + Q[b]]) * adj[b][t];
+            }
+            u_tilde[size_t(i) * r + t] = acc;
+            if (acc != 0) g = struct_detail::gcd128(g, acc);
+        }
+    }
+    if (g <= 0) return false;
+
+    const i128 denom128 = detW / g;
+    if (denom128 <= 0 || denom128 > (i128(1) << 30)) return false;
+    const int64_t denom_d = int64_t(denom128);
+
+    std::vector<int32_t> U_d(size_t(M) * r);
+    for (size_t idx = 0; idx < U_d.size(); ++idx) {
+        const i128 val = u_tilde[idx] / g;
+        if (val < -i128(INT32_MAX) || val > i128(INT32_MAX)) return false;
+        U_d[idx] = int32_t(val);
+    }
+
+    std::vector<int32_t> V_d(size_t(N) * r);
+    for (uint32_t j = 0; j < N; ++j) {
+        for (uint32_t t = 0; t < r; ++t) {
+            const int32_t vv = delta_w[size_t(P[t]) * N + j];
+            if (vv < -32767 || vv > 32767) return false;
+            V_d[size_t(j) * r + t] = vv;
+        }
+    }
+
+    // Verify exact divisibility and extract exact sparse residual delta_R
+    std::vector<SparseDeltaEntry> res_deltas;
+    for (uint32_t i = 0; i < M; ++i) {
+        const int32_t* ui = U_d.data() + size_t(i) * r;
+        for (uint32_t j = 0; j < N; ++j) {
+            const int32_t* vj = V_d.data() + size_t(j) * r;
+            i128 prod = 0;
+            for (uint32_t t = 0; t < r; ++t) prod += i128(ui[t]) * i128(vj[t]);
+            if ((prod % denom_d) != 0) return false;
+            const i128 diff = i128(delta_w[size_t(i) * N + j]) - (prod / denom_d);
+            if (diff != 0) {
+                if (diff < -32767 || diff > 32767) return false;
+                if (res_deltas.size() >= max_res_nnz) return false;
+                res_deltas.push_back(SparseDeltaEntry{i, j, int16_t(diff)});
+            }
+        }
+    }
+
+    const int64_t base_d = base.denominator();
+    const int64_t g_d = struct_detail::gcd64(base_d, denom_d);
+    const i128 lcm128 = (i128(base_d) / i128(g_d)) * i128(denom_d);
+    if (lcm128 <= 0 || lcm128 > (i128(1) << 30)) return false;
+    const int64_t target_denom = int64_t(lcm128);
+    const int64_t delta_scale = target_denom / denom_d;
+
+    std::vector<int32_t> U_scaled(U_d.size());
+    for (size_t idx = 0; idx < U_d.size(); ++idx) {
+        const int64_t val = int64_t(U_d[idx]) * delta_scale;
+        if (val < -int64_t(INT32_MAX) || val > int64_t(INT32_MAX)) return false;
+        U_scaled[idx] = int32_t(val);
+    }
+
+    ExactLowRankMatrix lr_after_factors;
+    ExactLowRankLowRankPatchResult f_stats{};
+    if (!patch_factors_scaled(base, target_denom, int32_t(r), U_scaled.data(), V_d.data(), cfg, &lr_after_factors, &f_stats)) {
+        return false;
+    }
+
+    ExactLowRankMatrix final_lr;
+    if (!res_deltas.empty()) {
+        if (!lr_after_factors.try_apply_sparse_delta(res_deltas, max_res_nnz, &final_lr)) return false;
+    } else {
+        final_lr = std::move(lr_after_factors);
+    }
+
+    if (!verify_exact_reconstruct(final_lr, new_w, mn)) return false;
+
+    *out = std::move(final_lr);
+    if (stats) {
+        *stats = f_stats;
+        stats->patched = true;
+        stats->new_rank = int32_t(out->rank());
+        stats->residual_delta_nnz = res_deltas.size();
+    }
+    return true;
+}
+
+} // namespace lowrank_patch_detail
+
+inline bool patch_exact_lowrank_factors(
+    const ExactLowRankMatrix& base,
+    int32_t delta_r,
+    const int32_t* delta_u,
+    const int32_t* delta_v,
+    const ExactLowRankLowRankPatchConfig& cfg,
+    ExactLowRankMatrix* out,
+    ExactLowRankLowRankPatchResult* stats) {
+    if (stats) *stats = ExactLowRankLowRankPatchResult{};
+    if (!out || !base.rows_ || !base.cols_ || !base.rank_) return false;
+    if (delta_r < 0 || cfg.max_rank <= 0) return false;
+    if (delta_r == 0) {
+        *out = base;
+        if (stats) {
+            stats->patched = true;
+            stats->new_rank = int32_t(base.rank_);
+        }
+        return true;
+    }
+    if (!delta_u || !delta_v) return false;
+
+    const uint32_t M = base.rows_;
+    const int64_t denom = base.denominator_;
+    if (denom == 1) {
+        return lowrank_patch_detail::patch_factors_scaled(
+            base, 1, delta_r, delta_u, delta_v, cfg, out, stats);
+    }
+
+    std::vector<int32_t> scaled_u(size_t(M) * size_t(delta_r));
+    for (size_t idx = 0; idx < scaled_u.size(); ++idx) {
+        const int64_t val = int64_t(delta_u[idx]) * denom;
+        if (val < -int64_t(INT32_MAX) || val > int64_t(INT32_MAX)) return false;
+        scaled_u[idx] = int32_t(val);
+    }
+    return lowrank_patch_detail::patch_factors_scaled(
+        base, denom, delta_r, scaled_u.data(), delta_v, cfg, out, stats);
+}
+
+inline bool try_patch_exact_lowrank_dense_delta(
+    const ExactLowRankMatrix& base,
+    const int8_t* old_w,
+    const int8_t* new_w,
+    const ExactLowRankLowRankPatchConfig& cfg,
+    ExactLowRankMatrix* out,
+    ExactLowRankLowRankPatchResult* stats) {
+    if (stats) *stats = ExactLowRankLowRankPatchResult{};
+    if (!out || !old_w || !new_w || !base.rows_ || !base.cols_ || !base.rank_) return false;
+    if (cfg.max_rank <= 0 || cfg.max_auto_delta_rank <= 0 || cfg.max_residual_ratio < 0.0) return false;
+
+    const uint32_t M = base.rows_;
+    const uint32_t N = base.cols_;
+    const size_t mn = size_t(M) * N;
+
+    std::vector<int32_t> delta_w(mn);
+    size_t delta_nnz = 0;
+    for (size_t idx = 0; idx < mn; ++idx) {
+        const int32_t d = int32_t(new_w[idx]) - int32_t(old_w[idx]);
+        delta_w[idx] = d;
+        if (d != 0) ++delta_nnz;
+    }
+
+    if (delta_nnz == 0) {
+        if (!lowrank_patch_detail::verify_exact_reconstruct(base, new_w, mn)) return false;
+        *out = base;
+        if (stats) {
+            stats->patched = true;
+            stats->new_rank = int32_t(base.rank_);
+            stats->residual_delta_nnz = 0;
+        }
+        return true;
+    }
+
+    const double clamped_ratio = std::min(cfg.max_residual_ratio, 0.5);
+    const size_t max_res_nnz = size_t(clamped_ratio * double(mn));
+    const int32_t effective_max_rank = std::min<int32_t>(cfg.max_rank, 64);
+    const int32_t max_peel_rank = std::min<int32_t>(cfg.max_auto_delta_rank, effective_max_rank);
+
+    bool have_best = false;
+    ExactLowRankMatrix best_lr;
+    ExactLowRankLowRankPatchResult best_stats{};
+
+    // Stage 1: Fast deterministic exact integer rank-1 consensus peeling (handles rank-1..r + sparse outliers)
+    {
+        std::vector<int32_t> E = delta_w;
+        size_t cur_nnz = delta_nnz;
+        std::vector<std::vector<int32_t>> peeled_u;
+        std::vector<std::vector<int32_t>> peeled_v;
+
+        for (int32_t step = 0; step < max_peel_rank && cur_nnz > 0; ++step) {
+            std::vector<int32_t> uk, vk;
+            int64_t net_red = 0;
+            if (!lowrank_patch_detail::peel_rank1_consensus(E, M, N, uk, vk, net_red) || net_red <= 0) {
+                break;
+            }
+            for (uint32_t i = 0; i < M; ++i) {
+                const int64_t ui = uk[i];
+                if (ui == 0) continue;
+                int32_t* erow = E.data() + size_t(i) * N;
+                for (uint32_t j = 0; j < N; ++j) {
+                    const int64_t vj = vk[j];
+                    if (vj == 0) continue;
+                    const int64_t old_e = erow[j];
+                    const int64_t new_e = old_e - ui * vj;
+                    if (old_e != 0 && new_e == 0) --cur_nnz;
+                    else if (old_e == 0 && new_e != 0) ++cur_nnz;
+                    erow[j] = int32_t(new_e);
+                }
+            }
+            peeled_u.push_back(std::move(uk));
+            peeled_v.push_back(std::move(vk));
+
+            if (cur_nnz <= max_res_nnz && (!have_best || cur_nnz < best_stats.residual_delta_nnz)) {
+                const int32_t r_peeled = int32_t(peeled_u.size());
+                std::vector<int32_t> du(size_t(M) * size_t(r_peeled));
+                std::vector<int32_t> dv(size_t(N) * size_t(r_peeled));
+                for (uint32_t i = 0; i < M; ++i) {
+                    for (int32_t k = 0; k < r_peeled; ++k) {
+                        du[size_t(i) * size_t(r_peeled) + size_t(k)] = peeled_u[size_t(k)][i];
+                    }
+                }
+                for (uint32_t j = 0; j < N; ++j) {
+                    for (int32_t k = 0; k < r_peeled; ++k) {
+                        dv[size_t(j) * size_t(r_peeled) + size_t(k)] = peeled_v[size_t(k)][j];
+                    }
+                }
+
+                ExactLowRankMatrix lr_after_factors;
+                ExactLowRankLowRankPatchResult f_stats{};
+                if (patch_exact_lowrank_factors(base, r_peeled, du.data(), dv.data(), cfg, &lr_after_factors, &f_stats)) {
+                    std::vector<SparseDeltaEntry> res_deltas;
+                    res_deltas.reserve(cur_nnz);
+                    bool res_ok = true;
+                    for (uint32_t i = 0; i < M && res_ok; ++i) {
+                        const int32_t* erow = E.data() + size_t(i) * N;
+                        for (uint32_t j = 0; j < N; ++j) {
+                            const int32_t ev = erow[j];
+                            if (ev != 0) {
+                                if (ev < -32767 || ev > 32767) { res_ok = false; break; }
+                                res_deltas.push_back(SparseDeltaEntry{i, j, int16_t(ev)});
+                            }
+                        }
+                    }
+                    if (res_ok) {
+                        ExactLowRankMatrix final_lr;
+                        bool merge_ok = true;
+                        if (!res_deltas.empty()) {
+                            merge_ok = lr_after_factors.try_apply_sparse_delta(res_deltas, max_res_nnz, &final_lr);
+                        } else {
+                            final_lr = std::move(lr_after_factors);
+                        }
+                        if (merge_ok && lowrank_patch_detail::verify_exact_reconstruct(final_lr, new_w, mn)) {
+                            have_best = true;
+                            best_lr = std::move(final_lr);
+                            best_stats = f_stats;
+                            best_stats.patched = true;
+                            best_stats.new_rank = int32_t(best_lr.rank());
+                            best_stats.residual_delta_nnz = res_deltas.size();
+                            if (res_deltas.empty()) break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Stage 2: Multi-rank exact integer skeleton fallback for general rank-2..r LoRA deltas
+    if ((!have_best || best_stats.residual_delta_nnz > 0) && max_peel_rank >= 2) {
+        const uint32_t r_cap = std::min<uint32_t>({uint32_t(max_peel_rank), 8u, M, N});
+        ExactLowRankMatrix skel_lr;
+        ExactLowRankLowRankPatchResult skel_stats{};
+        const size_t skel_budget = have_best ? best_stats.residual_delta_nnz : max_res_nnz;
+        if (lowrank_patch_detail::try_skeleton_delta_i32(base, delta_w, new_w, r_cap, skel_budget, cfg, &skel_lr, &skel_stats)) {
+            if (!have_best || skel_stats.residual_delta_nnz < best_stats.residual_delta_nnz) {
+                have_best = true;
+                best_lr = std::move(skel_lr);
+                best_stats = skel_stats;
+            }
+        }
+    }
+
+    if (!have_best) return false;
+    *out = std::move(best_lr);
+    if (stats) *stats = best_stats;
+    return true;
+}
 
 } // namespace nse
