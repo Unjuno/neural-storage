@@ -19,6 +19,8 @@
 namespace {
 
 using nse::ExactLowRankMatrix;
+using nse::FusedCtaLaunchConfig;
+using nse::FusedCtaStats;
 using nse::FusedLowRankCtaStats;
 using nse::StructuredBlobHeader;
 using nse::StructuredKind;
@@ -70,6 +72,14 @@ std::vector<uint8_t> make_random_x(uint32_t cols, uint32_t k_cols, uint64_t seed
         }
     }
     return x;
+}
+
+std::vector<int8_t> to_signed_x(const std::vector<uint8_t>& x) {
+    std::vector<int8_t> out(x.size());
+    for (size_t i = 0; i < x.size(); ++i) {
+        out[i] = nse::struct_detail::to_i8(x[i]);
+    }
+    return out;
 }
 
 // Build a clean rank-r int8 matrix A = U_small * V_small^T (exact integer rank r)
@@ -210,6 +220,8 @@ void verify_blob_against_oracles(
         NSE_REQUIRE(stats.inter_kernel_syncs == 0);
         NSE_REQUIRE(stats.global_z_bytes == 0);
         NSE_REQUIRE(stats.smem_bytes_per_cta == 4096);
+        NSE_REQUIRE(stats.m_tiles_per_cta == 1);
+        NSE_REQUIRE(stats.z_projections_computed == uint64_t(expected_gx) * uint64_t(expected_gy));
 
         NSE_REQUIRE(y_cta.size() == y_lr.size());
         NSE_REQUIRE(y_cta.size() == y_dense.size());
@@ -221,6 +233,67 @@ void verify_blob_against_oracles(
                           << " lr=" << y_lr[idx]
                           << " dense=" << y_dense[idx] << "\n";
                 std::abort();
+            }
+        }
+    }
+}
+
+void verify_persistent_blob_against_oracles(
+    const std::vector<uint8_t>& blob,
+    const std::vector<uint8_t>& dense_a,
+    const ExactLowRankMatrix& lr,
+    const std::vector<uint32_t>& k_values,
+    const std::vector<uint32_t>& m_tiles_list,
+    uint64_t seed_base,
+    bool extremes = false) {
+    const uint32_t rows = lr.rows();
+    const uint32_t cols = lr.cols();
+    const uint32_t total_m_tiles = (rows + nse::kFusedLrTileM - 1) / nse::kFusedLrTileM;
+
+    for (uint32_t k_cols : k_values) {
+        const auto x_u8 = make_random_x(cols, k_cols, seed_base + k_cols * 131ull, extremes);
+        const auto x_i8 = to_signed_x(x_u8);
+        const auto y_lr = lr.gemm(x_u8.data(), k_cols);
+        const auto y_dense = naive_dense_gemm(dense_a.data(), rows, cols, x_u8.data(), k_cols);
+
+        const uint32_t expected_gx = (k_cols + nse::kFusedLrTileK - 1) / nse::kFusedLrTileK;
+        uint64_t prev_z_proj = UINT64_MAX;
+        uint32_t prev_gy = UINT32_MAX;
+
+        for (uint32_t mt : m_tiles_list) {
+            std::vector<int64_t> y_pers(size_t(rows) * k_cols, 0x5555555555555555ll);
+            FusedCtaStats stats{};
+            FusedCtaLaunchConfig cfg{mt};
+            nse::fused_exact_lowrank_gemm_cta_persistent(
+                blob.data(), blob.size(), x_i8.data(), k_cols, y_pers.data(), cfg, &stats);
+
+            const uint32_t expected_gy = (total_m_tiles + mt - 1) / mt;
+            const uint64_t expected_z = uint64_t(expected_gx) * uint64_t(expected_gy);
+
+            NSE_REQUIRE(stats.grid_x == expected_gx);
+            NSE_REQUIRE(stats.grid_y == expected_gy);
+            NSE_REQUIRE(stats.kernel_launches == 1);
+            NSE_REQUIRE(stats.inter_kernel_syncs == 0);
+            NSE_REQUIRE(stats.global_z_bytes == 0);
+            NSE_REQUIRE(stats.smem_bytes_per_cta == 4096);
+            NSE_REQUIRE(stats.m_tiles_per_cta == mt);
+            NSE_REQUIRE(stats.z_projections_computed == expected_z);
+
+            if (prev_z_proj != UINT64_MAX) {
+                if (expected_gy < prev_gy) {
+                    NSE_REQUIRE(stats.z_projections_computed < prev_z_proj);
+                } else {
+                    NSE_REQUIRE(stats.z_projections_computed == prev_z_proj);
+                }
+            }
+            prev_z_proj = stats.z_projections_computed;
+            prev_gy = expected_gy;
+
+            NSE_REQUIRE(y_pers.size() == y_lr.size());
+            NSE_REQUIRE(y_pers.size() == y_dense.size());
+            for (size_t idx = 0; idx < y_pers.size(); ++idx) {
+                NSE_REQUIRE(y_pers[idx] == y_lr[idx]);
+                NSE_REQUIRE(y_pers[idx] == y_dense[idx]);
             }
         }
     }
@@ -250,8 +323,6 @@ void test_shapes_ranks_and_k_tiles() {
                 verify_blob_against_oracles(blob, a, lr, k_vals, seed++);
             }
             // 2) Low-rank + sparse outliers (residual present)
-            // Build directly with exact sparse residual when r == 8 or via try_encode for r <= 4
-            // (and verify try_encode when it succeeds).
             {
                 const uint32_t outliers = std::max<uint32_t>(8, (rows * cols) / 500);
                 const auto a = make_lowrank_matrix(rows, cols, r, seed++, outliers);
@@ -261,8 +332,6 @@ void test_shapes_ranks_and_k_tiles() {
                     const auto blob = lr.serialize();
                     verify_blob_against_oracles(blob, a, lr, k_vals, seed++, /*extremes=*/true);
                 } else {
-                    // Fallback: construct exact rank-r + explicit sparse residual blob directly
-                    // so every (shape, rank) pair is strictly tested with non-empty residual.
                     Rng rng(seed++);
                     const int bound = (r <= 2) ? 6 : ((r <= 4) ? 4 : 2);
                     std::vector<int32_t> u(size_t(rows) * r);
@@ -303,10 +372,6 @@ void test_shapes_ranks_and_k_tiles() {
 }
 
 void test_rational_denominator_gt_1_and_widths() {
-    // Craft an exact rational rank-2 matrix where denominator D = 3 > 1:
-    //   u0[i] = 3*a[i] + 1, v0[j] = 3*b[j] + 1
-    //   u1[i] = 3*c[i] - 1, v1[j] = 3*d[j] + 1
-    // Then u0[i]*v0[j] + u1[i]*v1[j] == 0 (mod 3) for ALL (i, j)!
     const uint32_t rows = 73;
     const uint32_t cols = 69;
     const uint32_t rank = 2;
@@ -324,7 +389,6 @@ void test_rational_denominator_gt_1_and_widths() {
         v[size_t(j) * rank + 1] = int16_t(3 * rng.range_i8(-4, 4) + 1);
     }
 
-    // Add a few sparse residual entries
     std::vector<uint32_t> res_row_ptr(size_t(rows) + 1, 0);
     std::vector<uint32_t> res_col_idx;
     std::vector<int16_t> res_values;
@@ -350,7 +414,6 @@ void test_rational_denominator_gt_1_and_widths() {
 
     const std::vector<uint32_t> k_vals = {1, 7, 16, 33, 64, 100};
 
-    // Test all combinations of u_bytes in {1, 2, 4}, v_bytes in {1, 2}, col_u16 in {false, true}
     for (uint8_t ub : {uint8_t(1), uint8_t(2), uint8_t(4)}) {
         for (uint8_t vb : {uint8_t(1), uint8_t(2)}) {
             for (bool cu16 : {false, true}) {
@@ -366,8 +429,6 @@ void test_rational_denominator_gt_1_and_widths() {
         }
     }
 
-    // Also test large U values requiring u_bytes == 4 (|U| > 32767) and |V| > 127 (v_bytes == 2)
-    // with D = 100000 so (U * V^T) / 100000 = +-80 (exact int8).
     {
         const uint32_t r2 = 65;
         const uint32_t c2 = 66;
@@ -398,7 +459,6 @@ void test_rational_denominator_gt_1_and_widths() {
         verify_blob_against_oracles(blob, dense_big, lr, {1, 64, 100}, 77777, /*extremes=*/true);
     }
 
-    // Also verify ExactLowRankMatrix::try_encode on the rational rank-2 matrix
     {
         ExactLowRankMatrix lr_auto;
         const bool ok = ExactLowRankMatrix::try_encode(dense_a.data(), rows, cols, lr_auto, 4);
@@ -466,6 +526,7 @@ void test_corruption_and_rejection() {
     NSE_REQUIRE(ExactLowRankMatrix::try_encode(a.data(), rows, cols, lr, 2));
     const auto valid_blob = lr.serialize();
     const auto x = make_random_x(cols, 4, 888);
+    const auto x_i8 = to_signed_x(x);
     std::vector<int64_t> y(size_t(rows) * 4, 0);
 
     // 1. Null pointers and zero K
@@ -538,7 +599,226 @@ void test_corruption_and_rejection() {
         expect_throws([&]() { nse::fused_lowrank_gemm_cta_cpu(bad_div.data(), bad_div.size(), x_ones.data(), 1, y1.data()); }, "divisibility violation");
     }
 
-    std::cout << "[PASS] test_corruption_and_rejection (all 13 negative cases rejected)\n";
+    // 8. H9b persistent CTA: m_tiles_per_cta == 0 safely rejected across all entry points
+    expect_throws([&]() {
+        nse::fused_exact_lowrank_gemm_cta_persistent(
+            valid_blob.data(), valid_blob.size(), x_i8.data(), 4, y.data(), FusedCtaLaunchConfig{0}, nullptr);
+    }, "persistent m_tiles_per_cta == 0 (int8)");
+    expect_throws([&]() {
+        nse::fused_lowrank_gemm_cta_persistent_cpu(
+            valid_blob.data(), valid_blob.size(), x.data(), 4, y.data(), FusedCtaLaunchConfig{0}, nullptr);
+    }, "persistent m_tiles_per_cta == 0 (uint8)");
+    expect_throws([&]() {
+        const auto decoded = nse::decode_exact_lowrank_blob_for_cta(valid_blob.data(), valid_blob.size());
+        nse::fused_lowrank_gemm_cta_persistent_view_cpu(
+            decoded.view(), x.data(), 4, y.data(), FusedCtaLaunchConfig{0}, nullptr);
+    }, "persistent m_tiles_per_cta == 0 (view)");
+    expect_throws([&]() {
+        nse::fused_exact_lowrank_gemm_cta_persistent(
+            valid_blob.data(), valid_blob.size(), nullptr, 4, y.data(), FusedCtaLaunchConfig{2}, nullptr);
+    }, "persistent null x");
+
+    std::cout << "[PASS] test_corruption_and_rejection (all 17 negative cases rejected)\n";
+}
+
+// ============================================================================
+// H9b Persistent-CTA Z-Reuse Tests
+// ============================================================================
+
+void test_persistent_cta_shapes_ranks_and_m_tiles() {
+    const std::vector<std::pair<uint32_t, uint32_t>> shapes = {
+        {67, 71},
+        {130, 97},
+        {256, 256},
+    };
+    const std::vector<uint32_t> ranks = {1, 4, 8};
+    const std::vector<uint32_t> k_vals = {1, 7, 16, 64, 100};
+    const std::vector<uint32_t> m_tiles_list = {1, 2, 4, 8, 16};
+
+    uint64_t seed = 202609;
+    for (const auto& [rows, cols] : shapes) {
+        for (uint32_t r : ranks) {
+            Rng rng(seed++);
+            const int bound = (r <= 1) ? 9 : ((r <= 4) ? 4 : 2);
+            std::vector<int32_t> u(size_t(rows) * r);
+            std::vector<int16_t> v(size_t(cols) * r);
+            for (auto& e : u) e = rng.range_i8(-bound, bound);
+            for (auto& e : v) e = rng.range_i8(-bound, bound);
+
+            std::vector<uint32_t> rp(size_t(rows) + 1, 0);
+            std::vector<uint32_t> ci;
+            std::vector<int16_t> rv;
+            std::vector<uint8_t> dense(size_t(rows) * cols);
+            for (uint32_t i = 0; i < rows; ++i) {
+                for (uint32_t j = 0; j < cols; ++j) {
+                    int32_t acc = 0;
+                    for (uint32_t t = 0; t < r; ++t) {
+                        acc += u[size_t(i) * r + t] * int32_t(v[size_t(j) * r + t]);
+                    }
+                    if ((i * 19 + j * 37) % 199 == 0) {
+                        const int16_t delta = (i % 2 == 0) ? int16_t(13) : int16_t(-15);
+                        ci.push_back(j);
+                        rv.push_back(delta);
+                        acc += delta;
+                    }
+                    NSE_REQUIRE(acc >= -128 && acc <= 127);
+                    dense[size_t(i) * cols + j] = nse::struct_detail::from_i8(acc);
+                }
+                rp[size_t(i) + 1] = uint32_t(ci.size());
+            }
+
+            const auto blob = build_raw_exact_lowrank_blob(
+                rows, cols, r, /*denominator=*/1, /*u_bytes=*/1, /*v_bytes=*/1,
+                /*col_u16=*/true, u, v, rp, ci, rv);
+            const ExactLowRankMatrix lr = ExactLowRankMatrix::deserialize(blob.data(), blob.size());
+            verify_persistent_blob_against_oracles(
+                blob, dense, lr, k_vals, m_tiles_list, seed++, /*extremes=*/true);
+        }
+    }
+
+    std::cout << "[PASS] test_persistent_cta_shapes_ranks_and_m_tiles (67x71, 130x97, 256x256; r=1,4,8; K=1,7,16,64,100; m_tiles=1,2,4,8,16)\n";
+}
+
+void test_persistent_cta_rational_d3_and_signed_extremes() {
+    // D = 3 rational rank-2 + sparse residual + signed extremes (-128 / 127)
+    const uint32_t rows = 130;
+    const uint32_t cols = 97;
+    const uint32_t rank = 2;
+    const int64_t denom = 3;
+    Rng rng(987654);
+
+    std::vector<int32_t> u(size_t(rows) * rank);
+    std::vector<int16_t> v(size_t(cols) * rank);
+    for (uint32_t i = 0; i < rows; ++i) {
+        u[size_t(i) * rank + 0] = 3 * rng.range_i8(-4, 4) + 1;
+        u[size_t(i) * rank + 1] = 3 * rng.range_i8(-4, 4) - 1;
+    }
+    for (uint32_t j = 0; j < cols; ++j) {
+        v[size_t(j) * rank + 0] = int16_t(3 * rng.range_i8(-4, 4) + 1);
+        v[size_t(j) * rank + 1] = int16_t(3 * rng.range_i8(-4, 4) + 1);
+    }
+
+    std::vector<uint32_t> rp(size_t(rows) + 1, 0);
+    std::vector<uint32_t> ci;
+    std::vector<int16_t> rv;
+    std::vector<uint8_t> dense(size_t(rows) * cols);
+    for (uint32_t i = 0; i < rows; ++i) {
+        for (uint32_t j = 0; j < cols; ++j) {
+            const int64_t prod =
+                int64_t(u[size_t(i) * rank + 0]) * int64_t(v[size_t(j) * rank + 0]) +
+                int64_t(u[size_t(i) * rank + 1]) * int64_t(v[size_t(j) * rank + 1]);
+            NSE_REQUIRE((prod % denom) == 0);
+            int64_t val = prod / denom;
+            if ((i * 11 + j * 23) % 113 == 0) {
+                const int16_t delta = (i % 2 == 0) ? int16_t(127 - val) : int16_t(-128 - val);
+                ci.push_back(j);
+                rv.push_back(delta);
+                val += delta;
+            }
+            NSE_REQUIRE(val >= -128 && val <= 127);
+            dense[size_t(i) * cols + j] = nse::struct_detail::from_i8(int32_t(val));
+        }
+        rp[size_t(i) + 1] = uint32_t(ci.size());
+    }
+
+    const auto blob = build_raw_exact_lowrank_blob(
+        rows, cols, rank, denom, /*u_bytes=*/2, /*v_bytes=*/2,
+        /*col_u16=*/true, u, v, rp, ci, rv);
+    const ExactLowRankMatrix lr = ExactLowRankMatrix::deserialize(blob.data(), blob.size());
+    verify_persistent_blob_against_oracles(
+        blob, dense, lr, {1, 7, 16, 64, 100}, {1, 2, 4, 8, 16}, 515051, /*extremes=*/true);
+
+    std::cout << "[PASS] test_persistent_cta_rational_d3_and_signed_extremes (D=3, -128/127, m_tiles=1..16)\n";
+}
+
+void test_persistent_cta_strict_z_projection_decrease() {
+    // 1024 rows -> 16 M-tiles, so m_tiles_per_cta in {1, 2, 4, 8, 16} yields
+    // strictly decreasing grid_y_eff in {16, 8, 4, 2, 1} and strictly decreasing
+    // z_projections_computed = grid_x * grid_y_eff.
+    const uint32_t rows = 1024;
+    const uint32_t cols = 64;
+    const uint32_t rank = 4;
+    const uint32_t k_cols = 100; // grid_x = 2
+    Rng rng(102464);
+
+    std::vector<int32_t> u(size_t(rows) * rank);
+    std::vector<int16_t> v(size_t(cols) * rank);
+    for (auto& e : u) e = rng.range_i8(-3, 3);
+    for (auto& e : v) e = rng.range_i8(-3, 3);
+    std::vector<uint8_t> dense(size_t(rows) * cols);
+    for (uint32_t i = 0; i < rows; ++i) {
+        for (uint32_t j = 0; j < cols; ++j) {
+            int32_t acc = 0;
+            for (uint32_t t = 0; t < rank; ++t) {
+                acc += u[size_t(i) * rank + t] * int32_t(v[size_t(j) * rank + t]);
+            }
+            NSE_REQUIRE(acc >= -128 && acc <= 127);
+            dense[size_t(i) * cols + j] = nse::struct_detail::from_i8(acc);
+        }
+    }
+
+    const auto blob = build_raw_exact_lowrank_blob(
+        rows, cols, rank, 1, 1, 1, true, u, v, {}, {}, {});
+    const ExactLowRankMatrix lr = ExactLowRankMatrix::deserialize(blob.data(), blob.size());
+    const auto x_u8 = make_random_x(cols, k_cols, 777123, /*extremes=*/true);
+    const auto x_i8 = to_signed_x(x_u8);
+    const auto y_lr = lr.gemm(x_u8.data(), k_cols);
+    const auto y_dense = naive_dense_gemm(dense.data(), rows, cols, x_u8.data(), k_cols);
+
+    const std::vector<uint32_t> m_tiles_seq = {1, 2, 4, 8, 16};
+    uint64_t prev_z = UINT64_MAX;
+    for (uint32_t mt : m_tiles_seq) {
+        std::vector<int64_t> y_out(size_t(rows) * k_cols, 0);
+        FusedCtaStats stats{};
+        nse::fused_exact_lowrank_gemm_cta_persistent(
+            blob.data(), blob.size(), x_i8.data(), k_cols, y_out.data(), FusedCtaLaunchConfig{mt}, &stats);
+        NSE_REQUIRE(stats.grid_x == 2);
+        NSE_REQUIRE(stats.grid_y == 16 / mt);
+        NSE_REQUIRE(stats.m_tiles_per_cta == mt);
+        NSE_REQUIRE(stats.z_projections_computed == uint64_t(2) * uint64_t(16 / mt));
+        NSE_REQUIRE(stats.z_projections_computed < prev_z);
+        NSE_REQUIRE(stats.global_z_bytes == 0);
+        NSE_REQUIRE(stats.kernel_launches == 1);
+        NSE_REQUIRE(stats.inter_kernel_syncs == 0);
+        prev_z = stats.z_projections_computed;
+
+        for (size_t idx = 0; idx < y_out.size(); ++idx) {
+            NSE_REQUIRE(y_out[idx] == y_lr[idx]);
+            NSE_REQUIRE(y_out[idx] == y_dense[idx]);
+        }
+    }
+
+    std::cout << "[PASS] test_persistent_cta_strict_z_projection_decrease (1024x64 K=100: z_proj 32->16->8->4->2)\n";
+}
+
+void test_select_fused_lowrank_m_tiles_per_cta() {
+    // Edge cases
+    NSE_REQUIRE(nse::select_fused_lowrank_m_tiles_per_cta(0, 64, 16) == 1);
+    NSE_REQUIRE(nse::select_fused_lowrank_m_tiles_per_cta(64, 0, 16) == 1);
+    NSE_REQUIRE(nse::select_fused_lowrank_m_tiles_per_cta(64, 64, 0) == 1);
+
+    // Key hardware profile points:
+    // edge_orin_class (16 SMs) at 1024x1024, K=128 -> tiles_m=16, tiles_k=2 -> m_tiles_per_cta=8 (8x replication cut)
+    NSE_REQUIRE(nse::select_fused_lowrank_m_tiles_per_cta(1024, 128, 16) == 8);
+    // edge_orin_class (16 SMs) at 1024x1024, K=64 -> tiles_m=16, tiles_k=1 -> m_tiles_per_cta=4 (4x replication cut)
+    NSE_REQUIRE(nse::select_fused_lowrank_m_tiles_per_cta(1024, 64, 16) == 4);
+
+    // Exhaustive bounds check across representative shapes, K values, and SM counts
+    const std::vector<uint32_t> row_vals = {1, 32, 64, 67, 130, 256, 512, 1024, 2048};
+    const std::vector<uint32_t> k_vals = {1, 7, 16, 64, 100, 128, 256, 512};
+    const std::vector<uint32_t> sm_vals = {1, 4, 16, 48, 108, 132};
+    for (uint32_t rows : row_vals) {
+        const uint32_t max_mt = (rows + nse::kFusedLrTileM - 1) / nse::kFusedLrTileM;
+        for (uint32_t k : k_vals) {
+            for (uint32_t sm : sm_vals) {
+                const uint32_t mt = nse::select_fused_lowrank_m_tiles_per_cta(rows, k, sm);
+                NSE_REQUIRE(mt >= 1);
+                NSE_REQUIRE(mt <= max_mt);
+            }
+        }
+    }
+
+    std::cout << "[PASS] test_select_fused_lowrank_m_tiles_per_cta (bounds + Orin/A100/H100 configs verified)\n";
 }
 
 } // namespace
@@ -548,6 +828,10 @@ int main() {
     test_rational_denominator_gt_1_and_widths();
     test_signed_extremes();
     test_corruption_and_rejection();
-    std::cout << "ALL H8a FUSED STRUCTURED CTA TESTS PASSED!\n";
+    test_persistent_cta_shapes_ranks_and_m_tiles();
+    test_persistent_cta_rational_d3_and_signed_extremes();
+    test_persistent_cta_strict_z_projection_decrease();
+    test_select_fused_lowrank_m_tiles_per_cta();
+    std::cout << "ALL H8a/H9b FUSED STRUCTURED CTA TESTS PASSED!\n";
     return 0;
 }
