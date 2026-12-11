@@ -67,6 +67,9 @@ struct Control {
     std::list<CacheEntry> plan_cache; // MRU at front, LRU at back
     uint64_t plan_cache_bytes=0;
     uint64_t incremental_plan_patches=0;
+    uint64_t lowrank_factor_patches=0;
+    uint64_t lowrank_collinear_merges=0;
+    uint64_t auto_dense_lowrank_patches=0;
     void prune_expired_cache() noexcept {
         for(auto it=plan_cache.begin();it!=plan_cache.end();){
             if(it->version.expired()){
@@ -381,6 +384,8 @@ StorageCapability StorageService::write(const StorageCapability& cap,uint32_t ca
     struct PatchedCandidate {
         StructuredDispatchOptions options;
         std::shared_ptr<const StructuredDispatch> plan;
+        bool used_auto_lowrank=false;
+        ExactLowRankLowRankPatchResult lr_stats{};
     };
     std::vector<PatchedCandidate> patched_candidates;
     if(c.options.max_prepared_cache_bytes>0){
@@ -401,9 +406,12 @@ StorageCapability StorageService::write(const StorageCapability& cap,uint32_t ca
             // Iterate in reverse (LRU -> MRU) so admitting puts MRU at front
             for(auto it=eligible.rbegin();it!=eligible.rend();++it){
                 StructuredDispatch patched;
-                if(it->second->try_patch_sparse_delta(old_raw,new_raw,it->first,&patched)&&
+                bool used_auto_lr=false;
+                ExactLowRankLowRankPatchResult lr_stats{};
+                if(it->second->try_patch_sparse_delta(old_raw,new_raw,it->first,&patched,&used_auto_lr,&lr_stats)&&
                    patched.working_bytes()<=c.options.max_prepared_cache_bytes){
-                    patched_candidates.push_back({it->first,std::make_shared<const StructuredDispatch>(std::move(patched))});
+                    patched_candidates.push_back({it->first,std::make_shared<const StructuredDispatch>(std::move(patched)),
+                                                  used_auto_lr,lr_stats});
                 }
             }
         }
@@ -448,6 +456,111 @@ StorageCapability StorageService::write(const StorageCapability& cap,uint32_t ca
                 ce.charge_bytes=charge;
                 c.admit_cache_entry(std::move(ce));
                 ++c.incremental_plan_patches;
+                if(cand.used_auto_lowrank){
+                    ++c.auto_dense_lowrank_patches;
+                    c.lowrank_collinear_merges+=uint64_t(cand.lr_stats.merged_cols);
+                }
+            }
+        }
+    }
+    return new_cap;
+}
+StorageCapability StorageService::write_lowrank_delta(const StorageCapability& cap,uint32_t caller,
+                                                      int32_t delta_r,const int32_t* delta_u,const int32_t* delta_v,
+                                                      const ExactLowRankLowRankPatchConfig& cfg){
+    auto& c=healthy(control_);
+    const auto old_ver=authorize(c,cap,caller,Write).current;
+    if(delta_r<0)throw std::invalid_argument("write_lowrank_delta: negative delta_r");
+    if(delta_r==0)return issue(c,cap.handle,caller);
+    if(!delta_u||!delta_v)throw std::invalid_argument("write_lowrank_delta: null factor pointer");
+
+    const auto& version=*old_ver;
+    const auto view=version.view();
+    const uint32_t rows=version.rows;
+    const uint32_t cols=version.cols;
+    const auto old_raw=read_version(version,0,view.logical_bytes);
+    if(old_raw.size()!=uint64_t(rows)*cols)throw std::logic_error("write_lowrank_delta: logical byte shape mismatch");
+
+    // Validate strict int8 [-128, 127] range for every entry before mutating state
+    std::vector<uint8_t> new_raw(old_raw.size());
+    for(uint32_t i=0;i<rows;++i){
+        const int32_t* ui=delta_u+size_t(i)*size_t(delta_r);
+        const uint8_t* old_row=old_raw.data()+size_t(i)*cols;
+        uint8_t* new_row=new_raw.data()+size_t(i)*cols;
+        for(uint32_t j=0;j<cols;++j){
+            const int32_t* vj=delta_v+size_t(j)*size_t(delta_r);
+            i128 acc=i128(struct_detail::to_i8(old_row[j]));
+            for(int32_t k=0;k<delta_r;++k){
+                acc+=i128(ui[k])*i128(vj[k]);
+            }
+            if(acc<-128||acc>127){
+                throw std::overflow_error("write_lowrank_delta: updated int8 value out of range [-128, 127]");
+            }
+            new_row[j]=struct_detail::from_i8(int32_t(acc));
+        }
+    }
+
+    // H10a: Patch eligible cached ExactLowRank plans pinned to old_ver in O((M + N) * delta_r)
+    struct PatchedCandidate {
+        StructuredDispatchOptions options;
+        std::shared_ptr<const StructuredDispatch> plan;
+        ExactLowRankLowRankPatchResult lr_stats{};
+    };
+    std::vector<PatchedCandidate> patched_candidates;
+    if(c.options.max_prepared_cache_bytes>0){
+        c.prune_expired_cache();
+        std::vector<std::pair<StructuredDispatchOptions,std::shared_ptr<const StructuredDispatch>>> eligible;
+        for(const auto& entry:c.plan_cache){
+            if(entry.structured&&entry.handle==cap.handle&&entry.version.lock()==old_ver&&entry.structured_plan&&
+               entry.structured_plan->route()==StructuredRoute::ExactLowRank){
+                eligible.emplace_back(entry.structured_options,entry.structured_plan);
+            }
+        }
+        for(auto it=eligible.rbegin();it!=eligible.rend();++it){
+            StructuredDispatch patched;
+            ExactLowRankLowRankPatchResult lr_stats{};
+            if(it->second->try_patch_plan_lowrank_factors(delta_r,delta_u,delta_v,it->first,&patched,&lr_stats,cfg)&&
+               patched.working_bytes()<=c.options.max_prepared_cache_bytes){
+                patched_candidates.push_back({it->first,std::make_shared<const StructuredDispatch>(std::move(patched)),lr_stats});
+            }
+        }
+    }
+
+    // Re-encode changed pages into a new CoW PackedMatrix (old_ver remains immutable)
+    PackedMatrix updated=version.metadata;updated.pages.clear();
+    uint8_t coded[kPageSize],best[kPageSize];
+    for(uint64_t page=0;page<view.page_count;++page){
+        TileAccess a{};if(!access_tile(view,page,a))throw std::logic_error("stored descriptor invalid");
+        const uint8_t* plain=new_raw.data()+a.address;
+        PageMeta chosen{a.length,kRaw,crc32(plain,a.length)};uint32_t selector=0;
+        std::copy_n(plain,a.length,best);
+        for(uint32_t model=0;model<view.model_count;++model){
+            const auto candidate=view.types[model]==kCoordinateModel?
+                encode_coordinate(view.models[model],a.address,plain,a.length,coded):
+                encode_page(view.models[model],plain,a.length,coded);
+            if(candidate.size<chosen.size){chosen=candidate;selector=model+1;std::copy_n(coded,chosen.size,best);}
+        }
+        updated.pages.push_back({updated.payload.size(),chosen.size,selector,chosen.crc,0});
+        if(chosen.size)updated.payload.insert(updated.payload.end(),best,best+chosen.size);
+    }
+
+    const auto new_cap=replace(c,cap,caller,updated);
+    if(!patched_candidates.empty()){
+        const auto new_ver=c.state.slots[uint32_t(cap.handle)].current;
+        for(auto& cand:patched_candidates){
+            const uint64_t charge=cand.plan->working_bytes();
+            if(charge<=c.options.max_prepared_cache_bytes){
+                CacheEntry ce{};
+                ce.structured=true;
+                ce.handle=cap.handle;
+                ce.version=new_ver;
+                ce.structured_options=cand.options;
+                ce.structured_plan=std::move(cand.plan);
+                ce.charge_bytes=charge;
+                c.admit_cache_entry(std::move(ce));
+                ++c.incremental_plan_patches;
+                ++c.lowrank_factor_patches;
+                c.lowrank_collinear_merges+=uint64_t(cand.lr_stats.merged_cols);
             }
         }
     }
@@ -521,6 +634,10 @@ size_t StorageService::prepared_cache_entries() const{
     return c.plan_cache.size();
 }
 uint64_t StorageService::incremental_plan_patches() const{return healthy(control_).incremental_plan_patches;}
+StructuredStats StorageService::structured_stats() const{
+    const auto& c=healthy(control_);
+    return {c.incremental_plan_patches,c.lowrank_factor_patches,c.lowrank_collinear_merges,c.auto_dense_lowrank_patches};
+}
 uint64_t StorageService::journal_sequence() const{const auto& c=healthy(control_);return c.journal?c.journal->sequence():0;}
 bool StorageService::repaired_tail() const{const auto& c=healthy(control_);return c.journal&&c.journal->repaired_tail();}
 
