@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <filesystem>
 #include <iomanip>
 #include <iostream>
 #include <random>
@@ -296,6 +297,242 @@ InterleavedLruResult bench_interleaved_lru(const std::vector<Dataset>& layers,
         lru_total_ms > 0.0 ? dense_total_ms / lru_total_ms : 0.0
     };
 }
+
+struct MutationLruResult {
+    uint32_t layers;
+    uint32_t steps;
+    uint32_t mutate_every;
+    uint32_t total_calls;
+    uint32_t mutations;
+    uint32_t incremental_hits;
+    uint32_t incremental_cold_prepares;
+    uint64_t incremental_patches;
+    double incremental_reprepare_ms;
+    double incremental_total_ms;
+    uint32_t selective_hits;
+    uint32_t selective_cold_prepares;
+    double selective_reprepare_ms;
+    double selective_total_ms;
+    uint32_t flush_hits;
+    uint32_t flush_cold_prepares;
+    double flush_reprepare_ms;
+    double flush_total_ms;
+    double dense_total_ms;
+    double speedup_vs_flush;
+    double speedup_vs_dense;
+    double h8a_speedup_vs_h7b;
+    double h8a_speedup_vs_flush;
+    double h8a_speedup_vs_dense;
+};
+
+MutationLruResult bench_mutation_lru(const std::vector<Dataset>& layers,
+                                     uint32_t k_cols, uint32_t steps,
+                                     uint32_t mutate_every) {
+    const uint32_t n_layers = uint32_t(layers.size());
+    const uint32_t total_calls = n_layers * steps;
+    std::mt19937 rng(7777);
+    std::vector<std::vector<uint8_t>> xs(steps, std::vector<uint8_t>(size_t(layers[0].cols) * k_cols));
+    for (auto& x : xs) for (auto& b : x) b = uint8_t(rng() & 0xFFu);
+
+    auto run_mode = [&](bool selective, bool incremental, bool dense_only,
+                        uint32_t& hits_out, uint32_t& cold_out,
+                        uint64_t& patches_out,
+                        double& reprepare_ms_out, double& total_ms_out,
+                        uint32_t& mut_count_out,
+                        std::vector<int64_t>* last_out) {
+        nse::StorageOptions opt;
+        opt.arena_bytes = 16ull << 20;
+        opt.max_logical_bytes = 16ull << 20;
+        opt.max_prepared_cache_bytes = 16ull << 20;
+        opt.selective_cache_invalidation = selective;
+        opt.incremental_plan_patching = incremental;
+
+        nse::StructuredDispatchOptions dopt;
+        if (dense_only) {
+            dopt.allow_lowrank = false;
+            dopt.allow_sparse = false;
+            dopt.allow_byte_plane = false;
+            dopt.allow_direct = false;
+            dopt.allow_dictionary = false;
+        }
+
+        nse::StorageService store(opt);
+        std::vector<nse::StorageCapability> caps;
+        for (const auto& ds : layers) caps.push_back(store.create_bytes(ds.bytes, ds.rows, ds.cols, 1));
+
+        hits_out = 0;
+        cold_out = 0;
+        patches_out = 0;
+        mut_count_out = 0;
+        reprepare_ms_out = 0.0;
+
+        auto t_start = Clock::now();
+        for (uint32_t s = 0; s < steps; ++s) {
+            if (s > 0 && (s % mutate_every) == 0) {
+                const uint32_t target = (s / mutate_every - 1) % n_layers;
+                std::vector<uint8_t> patch(16, uint8_t(1 + (s & 0x3Fu)));
+                caps[target] = store.write(caps[target], 1, uint64_t(s * 16) % layers[target].bytes.size(), patch);
+                ++mut_count_out;
+            }
+            for (uint32_t l = 0; l < n_layers; ++l) {
+                auto jt0 = Clock::now();
+                auto j = store.submit_gemm(caps[l], 1, xs[s], k_cols, dopt);
+                auto y = run_job(j);
+                const double j_ms = ms_since(jt0);
+                if (j->reused_preparation()) {
+                    ++hits_out;
+                } else {
+                    ++cold_out;
+                    if (s > 0) reprepare_ms_out += j_ms;
+                }
+                if (last_out && s + 1 == steps && l + 1 == n_layers) *last_out = std::move(y);
+            }
+        }
+        total_ms_out = ms_since(t_start);
+        patches_out = store.incremental_plan_patches();
+    };
+
+    MutationLruResult res{};
+    res.layers = n_layers;
+    res.steps = steps;
+    res.mutate_every = mutate_every;
+    res.total_calls = total_calls;
+
+    uint32_t m0 = 0, m1 = 0, m2 = 0, m3 = 0, dhits = 0, dcold = 0;
+    uint64_t p1 = 0, p2 = 0, p3 = 0;
+    double dreprep = 0.0;
+    std::vector<int64_t> y_inc, y_dense;
+    run_mode(true, true, false, res.incremental_hits, res.incremental_cold_prepares,
+             res.incremental_patches, res.incremental_reprepare_ms, res.incremental_total_ms, m0, &y_inc);
+    run_mode(true, false, false, res.selective_hits, res.selective_cold_prepares,
+             p1, res.selective_reprepare_ms, res.selective_total_ms, m1, nullptr);
+    run_mode(false, false, false, res.flush_hits, res.flush_cold_prepares,
+             p2, res.flush_reprepare_ms, res.flush_total_ms, m2, nullptr);
+    run_mode(true, false, true, dhits, dcold, p3, dreprep, res.dense_total_ms, m3, &y_dense);
+    if (y_inc != y_dense) {
+        throw std::runtime_error("H8a incremental delta parity mismatch vs Dense oracle");
+    }
+    res.mutations = m0;
+    res.speedup_vs_flush = res.selective_total_ms > 0.0 ? (res.flush_total_ms / res.selective_total_ms) : 0.0;
+    res.speedup_vs_dense = res.selective_total_ms > 0.0 ? (res.dense_total_ms / res.selective_total_ms) : 0.0;
+    res.h8a_speedup_vs_h7b = res.incremental_total_ms > 0.0 ? (res.selective_total_ms / res.incremental_total_ms) : 0.0;
+    res.h8a_speedup_vs_flush = res.incremental_total_ms > 0.0 ? (res.flush_total_ms / res.incremental_total_ms) : 0.0;
+    res.h8a_speedup_vs_dense = res.incremental_total_ms > 0.0 ? (res.dense_total_ms / res.incremental_total_ms) : 0.0;
+    return res;
+}
+
+struct WarmRestartResult {
+    uint32_t layers;
+    uint32_t steps;
+    uint32_t total_calls;
+    uint64_t sidecar_bytes;
+    size_t sidecar_loaded;
+    uint32_t cold_hits;
+    uint32_t cold_prepares;
+    double cold_startup_ms;
+    double cold_total_ms;
+    uint32_t warm_hits;
+    uint32_t warm_prepares;
+    double sidecar_load_ms;
+    double warm_startup_ms;
+    double warm_total_ms;
+    double startup_speedup;
+    double total_speedup;
+};
+
+WarmRestartResult bench_warm_restart(const std::vector<Dataset>& layers,
+                                     uint32_t k_cols, uint32_t steps) {
+    const uint32_t n_layers = uint32_t(layers.size());
+    const uint32_t total_calls = n_layers * steps;
+    std::mt19937 rng(6666);
+    std::vector<std::vector<uint8_t>> xs(steps, std::vector<uint8_t>(size_t(layers[0].cols) * k_cols));
+    for (auto& x : xs) for (auto& b : x) b = uint8_t(rng() & 0xFFu);
+
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "nse_h8b_bench_tmp";
+    std::filesystem::remove_all(tmp_dir);
+    std::filesystem::create_directories(tmp_dir);
+    const auto journal_path = tmp_dir / "store.journal";
+    const auto sidecar_path = tmp_dir / "plans.sidecar";
+
+    nse::StorageOptions opt;
+    opt.arena_bytes = 16ull << 20;
+    opt.max_logical_bytes = 16ull << 20;
+    opt.max_prepared_cache_bytes = 16ull << 20;
+
+    std::vector<uint64_t> handles;
+    {
+        nse::StorageService store(opt, journal_path);
+        for (const auto& ds : layers) {
+            auto cap = store.create_bytes(ds.bytes, ds.rows, ds.cols, 1);
+            handles.push_back(cap.handle);
+            (void)run_job(store.submit_gemm(cap, 1, xs[0], k_cols));
+        }
+        (void)store.save_plan_cache(sidecar_path);
+    }
+
+    WarmRestartResult res{};
+    res.layers = n_layers;
+    res.steps = steps;
+    res.total_calls = total_calls;
+    res.sidecar_bytes = std::filesystem::file_size(sidecar_path);
+
+    std::vector<int64_t> y_cold_last, y_warm_last;
+
+    // 1. Cold restart (reopen journal, no sidecar)
+    {
+        nse::StorageService store(opt, journal_path);
+        std::vector<nse::StorageCapability> caps;
+        for (uint64_t h : handles) caps.push_back(store.capability(h, 1));
+
+        auto t0 = Clock::now();
+        for (uint32_t s = 0; s < steps; ++s) {
+            for (uint32_t l = 0; l < n_layers; ++l) {
+                auto j = store.submit_gemm(caps[l], 1, xs[s], k_cols);
+                auto y = run_job(j);
+                if (j->reused_preparation()) ++res.cold_hits;
+                else ++res.cold_prepares;
+                if (s + 1 == steps && l + 1 == n_layers) y_cold_last = std::move(y);
+            }
+            if (s == 0) res.cold_startup_ms = ms_since(t0);
+        }
+        res.cold_total_ms = ms_since(t0);
+    }
+
+    // 2. Warm sidecar restart (reopen journal + load_plan_cache)
+    {
+        nse::StorageService store(opt, journal_path);
+        std::vector<nse::StorageCapability> caps;
+        for (uint64_t h : handles) caps.push_back(store.capability(h, 1));
+
+        auto t0 = Clock::now();
+        const auto lstats = store.load_plan_cache(sidecar_path);
+        res.sidecar_load_ms = ms_since(t0);
+        res.sidecar_loaded = lstats.loaded;
+        if (!lstats.header_valid || lstats.loaded != n_layers) {
+            throw std::runtime_error("H8b sidecar warm restart failed to load all plans");
+        }
+        for (uint32_t s = 0; s < steps; ++s) {
+            for (uint32_t l = 0; l < n_layers; ++l) {
+                auto j = store.submit_gemm(caps[l], 1, xs[s], k_cols);
+                auto y = run_job(j);
+                if (j->reused_preparation()) ++res.warm_hits;
+                else ++res.warm_prepares;
+                if (s + 1 == steps && l + 1 == n_layers) y_warm_last = std::move(y);
+            }
+            if (s == 0) res.warm_startup_ms = ms_since(t0);
+        }
+        res.warm_total_ms = ms_since(t0);
+    }
+
+    if (y_cold_last != y_warm_last) {
+        throw std::runtime_error("H8b warm restart parity mismatch vs cold restart");
+    }
+
+    std::filesystem::remove_all(tmp_dir);
+    res.startup_speedup = res.warm_startup_ms > 0.0 ? (res.cold_startup_ms / res.warm_startup_ms) : 0.0;
+    res.total_speedup = res.warm_total_ms > 0.0 ? (res.cold_total_ms / res.warm_total_ms) : 0.0;
+    return res;
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -332,6 +569,15 @@ int main(int argc, char** argv) {
     const uint64_t max_single_charge = std::max({rows[0].cache_bytes, rows[1].cache_bytes,
                                                  rows[2].cache_bytes, rows[4].cache_bytes});
     const auto lru_res = bench_interleaved_lru(interleaved_layers, k_cols, hot_iters, max_single_charge + 1024);
+    // 4-layer Transformer + periodic weight/KV mutation benchmark (1 layer mutated every 20 steps)
+    const std::vector<Dataset> mut_layers = {
+        datasets[0], // bf16_dense_mantissa_heldout (BytePlane)
+        datasets[1], // bf16_structured_heldout (ExactLowRank)
+        datasets[3], // nn_lora_r4_out3_heldout (ExactLowRank)
+        datasets[4], // nn_pruned_98_heldout (SparseCSR)
+    };
+    const auto mut_res = bench_mutation_lru(mut_layers, k_cols, hot_iters, 20);
+    const auto warm_res = bench_warm_restart(mut_layers, k_cols, hot_iters);
 
     if (json) {
         std::cout << "{\n  \"measurement_type\": \"CPU_MEASURED_SERVICE_END_TO_END\",\n"
@@ -370,6 +616,52 @@ int main(int argc, char** argv) {
                   << "    \"dense_total_ms\": " << lru_res.dense_total_ms << ",\n"
                   << "    \"speedup_vs_single_slot\": " << lru_res.speedup_vs_single_slot << ",\n"
                   << "    \"speedup_vs_dense\": " << lru_res.speedup_vs_dense << "\n"
+                  << "  },\n"
+                  << "  \"mutation_lru\": {\n"
+                  << "    \"layers\": " << mut_res.layers << ",\n"
+                  << "    \"steps\": " << mut_res.steps << ",\n"
+                  << "    \"mutate_every\": " << mut_res.mutate_every << ",\n"
+                  << "    \"total_calls\": " << mut_res.total_calls << ",\n"
+                  << "    \"mutations\": " << mut_res.mutations << ",\n"
+                  << "    \"incremental_hits\": " << mut_res.incremental_hits << ",\n"
+                  << "    \"incremental_cold_prepares\": " << mut_res.incremental_cold_prepares << ",\n"
+                  << "    \"incremental_patches\": " << mut_res.incremental_patches << ",\n"
+                  << std::fixed << std::setprecision(4)
+                  << "    \"incremental_reprepare_ms\": " << mut_res.incremental_reprepare_ms << ",\n"
+                  << "    \"incremental_total_ms\": " << mut_res.incremental_total_ms << ",\n"
+                  << "    \"selective_hits\": " << mut_res.selective_hits << ",\n"
+                  << "    \"selective_cold_prepares\": " << mut_res.selective_cold_prepares << ",\n"
+                  << "    \"selective_reprepare_ms\": " << mut_res.selective_reprepare_ms << ",\n"
+                  << "    \"selective_total_ms\": " << mut_res.selective_total_ms << ",\n"
+                  << "    \"flush_hits\": " << mut_res.flush_hits << ",\n"
+                  << "    \"flush_cold_prepares\": " << mut_res.flush_cold_prepares << ",\n"
+                  << "    \"flush_reprepare_ms\": " << mut_res.flush_reprepare_ms << ",\n"
+                  << "    \"flush_total_ms\": " << mut_res.flush_total_ms << ",\n"
+                  << "    \"dense_total_ms\": " << mut_res.dense_total_ms << ",\n"
+                  << "    \"speedup_vs_flush\": " << mut_res.speedup_vs_flush << ",\n"
+                  << "    \"speedup_vs_dense\": " << mut_res.speedup_vs_dense << ",\n"
+                  << "    \"h8a_speedup_vs_h7b\": " << mut_res.h8a_speedup_vs_h7b << ",\n"
+                  << "    \"h8a_speedup_vs_flush\": " << mut_res.h8a_speedup_vs_flush << ",\n"
+                  << "    \"h8a_speedup_vs_dense\": " << mut_res.h8a_speedup_vs_dense << "\n"
+                  << "  },\n"
+                  << "  \"warm_restart_sidecar\": {\n"
+                  << "    \"layers\": " << warm_res.layers << ",\n"
+                  << "    \"steps\": " << warm_res.steps << ",\n"
+                  << "    \"total_calls\": " << warm_res.total_calls << ",\n"
+                  << "    \"sidecar_bytes\": " << warm_res.sidecar_bytes << ",\n"
+                  << "    \"sidecar_loaded\": " << warm_res.sidecar_loaded << ",\n"
+                  << "    \"cold_hits\": " << warm_res.cold_hits << ",\n"
+                  << "    \"cold_prepares\": " << warm_res.cold_prepares << ",\n"
+                  << std::fixed << std::setprecision(4)
+                  << "    \"cold_startup_ms\": " << warm_res.cold_startup_ms << ",\n"
+                  << "    \"cold_total_ms\": " << warm_res.cold_total_ms << ",\n"
+                  << "    \"warm_hits\": " << warm_res.warm_hits << ",\n"
+                  << "    \"warm_prepares\": " << warm_res.warm_prepares << ",\n"
+                  << "    \"sidecar_load_ms\": " << warm_res.sidecar_load_ms << ",\n"
+                  << "    \"warm_startup_ms\": " << warm_res.warm_startup_ms << ",\n"
+                  << "    \"warm_total_ms\": " << warm_res.warm_total_ms << ",\n"
+                  << "    \"startup_speedup\": " << warm_res.startup_speedup << ",\n"
+                  << "    \"total_speedup\": " << warm_res.total_speedup << "\n"
                   << "  }\n}\n";
     } else {
         std::cout << "CPU MEASURED StorageService::submit_gemm Amortization (K=" << k_cols
@@ -411,6 +703,45 @@ int main(int argc, char** argv) {
                   << std::setprecision(2)
                   << "  LRU speedup vs single-slot thrashing: " << lru_res.speedup_vs_single_slot << "x\n"
                   << "  LRU speedup vs Dense baseline (incl. cold): " << lru_res.speedup_vs_dense << "x\n";
+        std::cout << "\nCPU MEASURED 4-Layer Transformer + Periodic Mutation (" << mut_res.layers
+                  << " layers x " << mut_res.steps << " steps = " << mut_res.total_calls
+                  << " calls, mutate 1 layer every " << mut_res.mutate_every << " steps, "
+                  << mut_res.mutations << " mutations, K=" << k_cols << ")\n"
+                  << std::fixed << std::setprecision(3)
+                  << "  Full-cache flush on mutation (baseline):   " << mut_res.flush_total_ms
+                  << " ms (hits " << mut_res.flush_hits << "/" << mut_res.total_calls
+                  << ", cold " << mut_res.flush_cold_prepares
+                  << ", re-prepare " << mut_res.flush_reprepare_ms << " ms)\n"
+                  << "  Selective per-handle invalidation (H7b):   " << mut_res.selective_total_ms
+                  << " ms (hits " << mut_res.selective_hits << "/" << mut_res.total_calls
+                  << ", cold " << mut_res.selective_cold_prepares
+                  << ", re-prepare " << mut_res.selective_reprepare_ms << " ms)\n"
+                  << "  Incremental delta-residual patch (H8a):    " << mut_res.incremental_total_ms
+                  << " ms (hits " << mut_res.incremental_hits << "/" << mut_res.total_calls
+                  << ", cold " << mut_res.incremental_cold_prepares
+                  << ", patches " << mut_res.incremental_patches
+                  << ", re-prepare " << mut_res.incremental_reprepare_ms << " ms)\n"
+                  << "  Dense-only baseline (4 cached Dense):      " << mut_res.dense_total_ms << " ms\n"
+                  << std::setprecision(2)
+                  << "  H8a speedup vs H7b selective invalidation: " << mut_res.h8a_speedup_vs_h7b << "x\n"
+                  << "  H8a speedup vs full-flush (H7a):           " << mut_res.h8a_speedup_vs_flush << "x\n"
+                  << "  H8a speedup vs Dense baseline:             " << mut_res.h8a_speedup_vs_dense << "x\n";
+        std::cout << "\nCPU MEASURED 4-Layer Warm Sidecar Restart (H8b, " << warm_res.layers
+                  << " layers x " << warm_res.steps << " steps = " << warm_res.total_calls
+                  << " calls, K=" << k_cols << ", sidecar=" << warm_res.sidecar_bytes << " B)\n"
+                  << std::fixed << std::setprecision(3)
+                  << "  Cold restart (journal only):   startup " << warm_res.cold_startup_ms
+                  << " ms, total " << warm_res.cold_total_ms
+                  << " ms (hits " << warm_res.cold_hits << "/" << warm_res.total_calls
+                  << ", cold " << warm_res.cold_prepares << ")\n"
+                  << "  Warm restart (plan sidecar):   load " << warm_res.sidecar_load_ms
+                  << " ms, startup " << warm_res.warm_startup_ms
+                  << " ms, total " << warm_res.warm_total_ms
+                  << " ms (hits " << warm_res.warm_hits << "/" << warm_res.total_calls
+                  << ", cold " << warm_res.warm_prepares << ")\n"
+                  << std::setprecision(2)
+                  << "  H8b startup speedup:           " << warm_res.startup_speedup << "x\n"
+                  << "  H8b total wall-time speedup:   " << warm_res.total_speedup << "x\n";
     }
     return 0;
 }

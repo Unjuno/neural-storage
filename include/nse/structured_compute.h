@@ -156,8 +156,14 @@ class StructuredDispatch {
         // Candidate 5: Exact Byte-Plane De-Interleaved (BF16/FP16/INT16/FP32/INT32 tensors)
         std::unique_ptr<BytePlaneMatrix> byteplane;
         if (opt.allow_byte_plane && rows >= 2 && cols >= 4 && ((cols % 2) == 0)) {
+            uint64_t work_bound = UINT64_MAX;
+            for (const auto& est : out.estimates_) {
+                if (est.working_bytes <= opt.max_working_bytes && est.work_units < work_bound) {
+                    work_bound = est.work_units;
+                }
+            }
             BytePlaneMatrix bp;
-            if (BytePlaneMatrix::try_encode(dense.data(), rows, cols, bp, opt.max_rank, K)) {
+            if (BytePlaneMatrix::try_encode(dense.data(), rows, cols, bp, opt.max_rank, K, work_bound)) {
                 byteplane = std::make_unique<BytePlaneMatrix>(std::move(bp));
                 const uint64_t bp_stored = byteplane->serialized_bytes();
                 const uint64_t bp_resident = byteplane->resident_bytes();
@@ -254,6 +260,211 @@ public:
     uint64_t stored_bytes() const noexcept { return stored_bytes_; }
     uint64_t max_working_bytes() const noexcept { return max_working_bytes_; }
     const std::vector<StructuredRouteEstimate>& estimates() const noexcept { return estimates_; }
+
+    bool can_patch_plan() const noexcept {
+        return route_ == StructuredRoute::ExactLowRank ||
+               route_ == StructuredRoute::SparseCSR ||
+               route_ == StructuredRoute::BytePlane ||
+               route_ == StructuredRoute::Dense;
+    }
+
+    bool can_serialize_plan() const noexcept {
+        return can_patch_plan();
+    }
+
+    // Deep-copy a patchable/serializable plan (used for CoW when an in-flight
+    // job holds a shared_ptr to the old plan).
+    StructuredDispatch clone() const {
+        if (!can_patch_plan()) {
+            throw std::logic_error("StructuredDispatch::clone unsupported route");
+        }
+        StructuredDispatch out;
+        out.route_ = route_;
+        out.rows_ = rows_;
+        out.cols_ = cols_;
+        out.unique_rows_ = unique_rows_;
+        out.working_bytes_ = working_bytes_;
+        out.stored_bytes_ = stored_bytes_;
+        out.max_working_bytes_ = max_working_bytes_;
+        out.records_bytes_ = records_bytes_;
+        out.estimates_ = estimates_;
+        if (sparse_) out.sparse_ = std::make_unique<SparseCsrMatrix>(*sparse_);
+        if (lowrank_) out.lowrank_ = std::make_unique<ExactLowRankMatrix>(*lowrank_);
+        if (byteplane_) out.byteplane_ = std::make_unique<BytePlaneMatrix>(byteplane_->clone());
+        out.values_ = values_;
+        out.row_ids_ = row_ids_;
+        return out;
+    }
+
+    // Incrementally patch this hot plan in-place within Pareto work and
+    // max_working_bytes_ bounds. Returns false without modifying *this if
+    // patching is unsupported or exceeds the Pareto/memory bound.
+    bool try_patch_entries(const std::vector<PatchEntry>& diffs, uint32_t batch_cols_hint) {
+        using struct_detail::checked_add64;
+        using struct_detail::checked_mul64;
+        if (!rows_ || !cols_ || !batch_cols_hint || !can_patch_plan()) return false;
+        const uint64_t K = batch_cols_hint;
+        const uint64_t logical = checked_mul64(rows_, cols_);
+        const uint64_t dense_work = checked_add64(checked_mul64(logical, K), checked_mul64(rows_, K));
+        const uint64_t io = io_bytes_for(rows_, cols_, K);
+        const uint64_t base = checked_add64(io, records_bytes_);
+
+        if (route_ == StructuredRoute::Dense) {
+            for (const auto& d : diffs) {
+                if (d.row >= rows_ || d.col >= cols_) return false;
+            }
+            for (const auto& d : diffs) {
+                values_[size_t(d.row) * cols_ + d.col] = d.new_val;
+            }
+            working_bytes_ = runtime_working_bytes(batch_cols_hint);
+            stored_bytes_ = values_.size();
+            return working_bytes_ <= max_working_bytes_;
+        }
+
+        if (route_ == StructuredRoute::SparseCSR) {
+            const uint64_t row_term = checked_mul64(rows_, K);
+            if (dense_work <= row_term + 1) return false;
+            uint64_t max_nnz = std::min<uint64_t>((dense_work - row_term - 1) / (K + 1), logical / 2);
+            if (max_working_bytes_ != UINT64_MAX) {
+                const uint64_t fixed = checked_add64(base, checked_mul64(uint64_t(rows_) + 1, sizeof(uint32_t)));
+                if (fixed > max_working_bytes_) return false;
+                const uint64_t budget_nnz = (max_working_bytes_ - fixed) / (sizeof(uint32_t) + sizeof(int8_t));
+                max_nnz = std::min(max_nnz, budget_nnz);
+            }
+            if (!sparse_->try_patch_entries(diffs, size_t(max_nnz))) return false;
+            working_bytes_ = runtime_working_bytes(batch_cols_hint);
+            stored_bytes_ = sparse_->serialized_bytes();
+            return true;
+        }
+
+        if (route_ == StructuredRoute::ExactLowRank) {
+            const uint64_t proj_recon = checked_mul64(checked_mul64(checked_add64(rows_, cols_), lowrank_->rank()), K);
+            const uint64_t row_term = checked_mul64(rows_, K);
+            const uint64_t fixed_work = checked_add64(proj_recon, row_term);
+            if (dense_work <= fixed_work + 1) return false;
+            uint64_t max_res = std::min<uint64_t>((dense_work - fixed_work - 1) / (K + 1), logical / 4);
+            if (max_working_bytes_ != UINT64_MAX) {
+                uint64_t scratch = checked_mul64(checked_mul64(lowrank_->rank(), K), sizeof(int64_t));
+                if (K > 1 && lowrank_->denominator() != 1) {
+                    scratch = checked_add64(scratch, checked_mul64(K, sizeof(int64_t)));
+                }
+                const uint64_t uv_bytes = checked_add64(
+                    checked_mul64(checked_mul64(rows_, lowrank_->rank()), sizeof(int32_t)),
+                    checked_mul64(checked_mul64(cols_, lowrank_->rank()), sizeof(int16_t)));
+                const uint64_t fixed_no_res = checked_add64(checked_add64(uv_bytes, scratch), base);
+                if (fixed_no_res > max_working_bytes_) return false;
+                const uint64_t rp_bytes = checked_mul64(uint64_t(rows_) + 1, sizeof(uint32_t));
+                if (fixed_no_res + rp_bytes > max_working_bytes_) {
+                    max_res = 0;
+                } else {
+                    const uint64_t budget_res = (max_working_bytes_ - fixed_no_res - rp_bytes) /
+                                                (sizeof(uint32_t) + sizeof(int16_t));
+                    max_res = std::min(max_res, budget_res);
+                }
+            }
+            if (!lowrank_->try_patch_entries(diffs, size_t(max_res))) return false;
+            working_bytes_ = runtime_working_bytes(batch_cols_hint);
+            stored_bytes_ = lowrank_->serialized_bytes();
+            return true;
+        }
+
+        if (route_ == StructuredRoute::BytePlane) {
+            if (dense_work <= 1) return false;
+            const uint64_t max_work = dense_work - 1;
+            if (max_working_bytes_ != UINT64_MAX) {
+                BytePlaneMatrix cand = byteplane_->clone();
+                if (!cand.try_patch_entries(diffs, K, max_work)) return false;
+                const uint64_t new_ws = checked_add64(checked_add64(cand.resident_bytes(), cand.scratch_bytes(batch_cols_hint)), base);
+                if (new_ws > max_working_bytes_) return false;
+                *byteplane_ = std::move(cand);
+                working_bytes_ = new_ws;
+                stored_bytes_ = byteplane_->serialized_bytes();
+                return true;
+            }
+            if (!byteplane_->try_patch_entries(diffs, K, max_work)) return false;
+            working_bytes_ = runtime_working_bytes(batch_cols_hint);
+            stored_bytes_ = byteplane_->serialized_bytes();
+            return true;
+        }
+
+        return false;
+    }
+
+    std::vector<uint8_t> serialize_plan() const {
+        if (!can_serialize_plan()) {
+            throw std::logic_error("StructuredDispatch::serialize_plan unsupported route");
+        }
+        switch (route_) {
+            case StructuredRoute::SparseCSR: return sparse_->serialize();
+            case StructuredRoute::ExactLowRank: return lowrank_->serialize();
+            case StructuredRoute::BytePlane: return byteplane_->serialize();
+            case StructuredRoute::Dense: return values_;
+            default: break;
+        }
+        throw std::logic_error("StructuredDispatch::serialize_plan invalid route");
+    }
+
+    static StructuredDispatch deserialize_plan(StructuredRoute route, uint32_t rows, uint32_t cols,
+                                               const StructuredDispatchOptions& opt,
+                                               const uint8_t* blob, size_t blob_size) {
+        using struct_detail::checked_mul64;
+        if (!rows || !cols || !opt.batch_cols) {
+            throw std::invalid_argument("StructuredDispatch::deserialize_plan invalid shape or batch_cols");
+        }
+        const uint64_t logical = checked_mul64(rows, cols);
+        StructuredDispatch out;
+        out.route_ = route;
+        out.rows_ = rows;
+        out.cols_ = cols;
+        out.max_working_bytes_ = opt.max_working_bytes;
+        out.records_bytes_ = checked_mul64(6, sizeof(StructuredRouteEstimate));
+
+        switch (route) {
+            case StructuredRoute::SparseCSR: {
+                auto sp = SparseCsrMatrix::deserialize(blob, blob_size);
+                if (sp.rows() != rows || sp.cols() != cols) {
+                    throw std::invalid_argument("StructuredDispatch::deserialize_plan SparseCSR shape mismatch");
+                }
+                out.stored_bytes_ = sp.serialized_bytes();
+                out.sparse_ = std::make_unique<SparseCsrMatrix>(std::move(sp));
+                break;
+            }
+            case StructuredRoute::ExactLowRank: {
+                auto lr = ExactLowRankMatrix::deserialize(blob, blob_size);
+                if (lr.rows() != rows || lr.cols() != cols) {
+                    throw std::invalid_argument("StructuredDispatch::deserialize_plan ExactLowRank shape mismatch");
+                }
+                out.stored_bytes_ = lr.serialized_bytes();
+                out.lowrank_ = std::make_unique<ExactLowRankMatrix>(std::move(lr));
+                break;
+            }
+            case StructuredRoute::BytePlane: {
+                auto bp = BytePlaneMatrix::deserialize(blob, blob_size);
+                if (bp.rows() != rows || bp.cols() != cols) {
+                    throw std::invalid_argument("StructuredDispatch::deserialize_plan BytePlane shape mismatch");
+                }
+                out.stored_bytes_ = bp.serialized_bytes();
+                out.byteplane_ = std::make_unique<BytePlaneMatrix>(std::move(bp));
+                break;
+            }
+            case StructuredRoute::Dense: {
+                if (blob_size != logical) {
+                    throw std::invalid_argument("StructuredDispatch::deserialize_plan Dense size mismatch");
+                }
+                out.values_.assign(blob, blob + blob_size);
+                out.stored_bytes_ = logical;
+                break;
+            }
+            default:
+                throw std::invalid_argument("StructuredDispatch::deserialize_plan unsupported route");
+        }
+
+        out.working_bytes_ = out.runtime_working_bytes(opt.batch_cols);
+        if (out.working_bytes_ > opt.max_working_bytes) {
+            throw std::length_error("StructuredDispatch::deserialize_plan exceeds max_working_bytes");
+        }
+        return out;
+    }
 
     uint64_t runtime_working_bytes(uint32_t k_cols) const {
         using struct_detail::checked_add64;

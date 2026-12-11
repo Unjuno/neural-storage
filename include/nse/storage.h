@@ -33,6 +33,24 @@ struct StorageOptions {
     // selected logical working-set estimates (including input/output/scratch).
     // Zero disables retention. This is not a total process/VRAM memory cap.
     uint64_t max_prepared_cache_bytes=0;
+    // When true (default), mutating/erasing handle H invalidates only cached
+    // plans belonging to H, preserving hot plans for untouched handles.
+    // When false, every committed mutation flushes the entire plan cache.
+    bool selective_cache_invalidation=true;
+    // When true (default, requires selective_cache_invalidation), small
+    // localized mutations via write()/patch_region() patch hot structured plans
+    // (ExactLowRank, SparseCSR, BytePlane, Dense) in-place instead of evicting
+    // them, falling back to selective invalidation if diff count exceeds
+    // incremental_patch_max_fraction or the Pareto work/memory bound.
+    bool incremental_plan_patching=true;
+    double incremental_patch_max_fraction=0.02;
+};
+struct PlanCacheLoadStats {
+    size_t loaded=0;
+    size_t skipped_stale=0;
+    size_t skipped_budget=0;
+    size_t skipped_corrupt=0;
+    bool header_valid=false;
 };
 enum class JobStatus { Queued, Prepared, Computed, Completed, Cancelled, Failed };
 namespace storage_detail { struct Control;struct Job; }
@@ -87,6 +105,8 @@ public:
     // Copy-on-write: changed pages are re-encoded using the existing model bank.
     // Old jobs pin their admitted version; new readers must obtain the new cap.
     StorageCapability write(const StorageCapability&,uint32_t caller_asid,uint64_t offset,const std::vector<uint8_t>&);
+    // Localized CoW byte-region mutation with incremental plan patching when eligible.
+    StorageCapability patch_region(const StorageCapability&,uint32_t caller_asid,uint64_t offset,const uint8_t* data,size_t len);
     // Refit a bounded coordinate candidate; replace only if packed arrays shrink.
     StorageCapability optimize(const StorageCapability&,uint32_t caller_asid);
     StorageCapability grant(const StorageCapability&,uint32_t caller_asid,uint32_t target_asid,uint32_t rights);
@@ -104,7 +124,16 @@ public:
     uint64_t current_object_bytes() const;
     // Conservative logical charge of retained LRU cache entries, not allocation/RSS.
     uint64_t prepared_cache_charge() const;
+    uint64_t prepared_cache_bytes() const;
     size_t prepared_cache_entries() const;
+    uint64_t incremental_plan_patches() const;
+    uint64_t incremental_plan_fallbacks() const;
+    // Persistent plan-sidecar serialization bound to (handle, content_version, raw_crc32)
+    // with header + payload + per-entry CRC-32 verification (fail-closed on mismatch/corruption).
+    std::vector<uint8_t> serialize_plan_cache() const;
+    size_t save_plan_cache(const std::filesystem::path& path) const;
+    PlanCacheLoadStats load_plan_cache_bytes(const std::vector<uint8_t>& bytes);
+    PlanCacheLoadStats load_plan_cache(const std::filesystem::path& path);
     uint64_t journal_sequence() const;
     bool repaired_tail() const;
 };

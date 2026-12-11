@@ -17,6 +17,13 @@ namespace nse {
 
 __extension__ using i128 = __int128;
 
+struct PatchEntry {
+    uint32_t row = 0;
+    uint32_t col = 0;
+    uint8_t old_val = 0;
+    uint8_t new_val = 0;
+};
+
 struct StructuredGemmStats {
     uint64_t dense_macs = 0;
     uint64_t factor_proj_macs = 0;   // V^T * X
@@ -202,6 +209,173 @@ public:
             rows_,
             uint32_t(values_.size())
         };
+    }
+
+    // Incrementally patch CSR entries in-place within max_nnz.
+    // Returns true if patched (preserving exact lossless parity); returns false
+    // without modifying *this if the patched nnz would exceed max_nnz or bounds fail.
+    bool try_patch_entries(const std::vector<PatchEntry>& diffs, size_t max_nnz) {
+        if (!rows_ || !cols_) return false;
+        if (diffs.empty()) return values_.size() <= max_nnz;
+
+        // Sort a local copy by (row, col) and coalesce duplicates (last new_val wins).
+        std::vector<PatchEntry> sorted = diffs;
+        for (const auto& d : sorted) {
+            if (d.row >= rows_ || d.col >= cols_) return false;
+        }
+        std::stable_sort(sorted.begin(), sorted.end(), [](const PatchEntry& a, const PatchEntry& b) {
+            return std::tie(a.row, a.col) < std::tie(b.row, b.col);
+        });
+        std::vector<PatchEntry> merged;
+        merged.reserve(sorted.size());
+        for (const auto& d : sorted) {
+            if (!merged.empty() && merged.back().row == d.row && merged.back().col == d.col) {
+                merged.back().new_val = d.new_val;
+            } else {
+                merged.push_back(d);
+            }
+        }
+
+        // First pass: merge each touched row and compute exact new nnz without mutating *this.
+        struct PatchedRow {
+            uint32_t row = 0;
+            std::vector<uint32_t> cols;
+            std::vector<int8_t> vals;
+        };
+        std::vector<PatchedRow> touched;
+        int64_t nnz_delta = 0;
+        bool structural_change = false;
+
+        size_t idx = 0;
+        while (idx < merged.size()) {
+            const uint32_t r = merged[idx].row;
+            size_t end_idx = idx;
+            while (end_idx < merged.size() && merged[end_idx].row == r) ++end_idx;
+
+            const uint32_t r_begin = row_ptr_[r];
+            const uint32_t r_end = row_ptr_[size_t(r) + 1];
+            const uint32_t old_len = r_end - r_begin;
+
+            PatchedRow pr;
+            pr.row = r;
+            pr.cols.reserve(old_len + (end_idx - idx));
+            pr.vals.reserve(old_len + (end_idx - idx));
+
+            uint32_t p = r_begin;
+            size_t d = idx;
+            while (p < r_end && d < end_idx) {
+                const uint32_t c_old = col_idx_[p];
+                const uint32_t c_new = merged[d].col;
+                if (c_old < c_new) {
+                    pr.cols.push_back(c_old);
+                    pr.vals.push_back(values_[p]);
+                    ++p;
+                } else if (c_new < c_old) {
+                    const int8_t nv = struct_detail::to_i8(merged[d].new_val);
+                    if (nv != 0) {
+                        pr.cols.push_back(c_new);
+                        pr.vals.push_back(nv);
+                        structural_change = true;
+                    }
+                    ++d;
+                } else {
+                    const int8_t nv = struct_detail::to_i8(merged[d].new_val);
+                    if (nv != 0) {
+                        pr.cols.push_back(c_old);
+                        pr.vals.push_back(nv);
+                    } else {
+                        structural_change = true;
+                    }
+                    ++p;
+                    ++d;
+                }
+            }
+            while (p < r_end) {
+                pr.cols.push_back(col_idx_[p]);
+                pr.vals.push_back(values_[p]);
+                ++p;
+            }
+            while (d < end_idx) {
+                const int8_t nv = struct_detail::to_i8(merged[d].new_val);
+                if (nv != 0) {
+                    pr.cols.push_back(merged[d].col);
+                    pr.vals.push_back(nv);
+                    structural_change = true;
+                }
+                ++d;
+            }
+
+            if (pr.cols.size() != old_len) structural_change = true;
+            nnz_delta += int64_t(pr.cols.size()) - int64_t(old_len);
+            touched.push_back(std::move(pr));
+            idx = end_idx;
+        }
+
+        const int64_t new_nnz_signed = int64_t(values_.size()) + nnz_delta;
+        if (new_nnz_signed < 0 || uint64_t(new_nnz_signed) > max_nnz || uint64_t(new_nnz_signed) > UINT32_MAX) {
+            return false;
+        }
+
+        if (!structural_change) {
+            // Fast path: pure in-place value updates, zero reallocation.
+            for (const auto& pr : touched) {
+                const uint32_t r_begin = row_ptr_[pr.row];
+                std::copy(pr.vals.begin(), pr.vals.end(), values_.begin() + r_begin);
+            }
+            return true;
+        }
+
+        // Rebuild col_idx_ and values_ using contiguous slice copies for untouched rows.
+        const size_t new_nnz = size_t(new_nnz_signed);
+        std::vector<uint32_t> new_rp(size_t(rows_) + 1, 0);
+        std::vector<uint32_t> new_ci;
+        std::vector<int8_t> new_vl;
+        new_ci.reserve(new_nnz);
+        new_vl.reserve(new_nnz);
+
+        uint32_t cur_row = 0;
+        for (const auto& pr : touched) {
+            if (cur_row < pr.row) {
+                const uint32_t seg_begin = row_ptr_[cur_row];
+                const uint32_t seg_end = row_ptr_[pr.row];
+                const int64_t shift = int64_t(new_ci.size()) - int64_t(seg_begin);
+                for (uint32_t r = cur_row; r < pr.row; ++r) {
+                    new_rp[size_t(r) + 1] = uint32_t(int64_t(row_ptr_[size_t(r) + 1]) + shift);
+                }
+                new_ci.insert(new_ci.end(), col_idx_.begin() + seg_begin, col_idx_.begin() + seg_end);
+                new_vl.insert(new_vl.end(), values_.begin() + seg_begin, values_.begin() + seg_end);
+            }
+            new_ci.insert(new_ci.end(), pr.cols.begin(), pr.cols.end());
+            new_vl.insert(new_vl.end(), pr.vals.begin(), pr.vals.end());
+            new_rp[size_t(pr.row) + 1] = uint32_t(new_ci.size());
+            cur_row = pr.row + 1;
+        }
+        if (cur_row < rows_) {
+            const uint32_t seg_begin = row_ptr_[cur_row];
+            const uint32_t seg_end = row_ptr_[rows_];
+            const int64_t shift = int64_t(new_ci.size()) - int64_t(seg_begin);
+            for (uint32_t r = cur_row; r < rows_; ++r) {
+                new_rp[size_t(r) + 1] = uint32_t(int64_t(row_ptr_[size_t(r) + 1]) + shift);
+            }
+            new_ci.insert(new_ci.end(), col_idx_.begin() + seg_begin, col_idx_.begin() + seg_end);
+            new_vl.insert(new_vl.end(), values_.begin() + seg_begin, values_.begin() + seg_end);
+        }
+
+        row_ptr_ = std::move(new_rp);
+        col_idx_ = std::move(new_ci);
+        values_ = std::move(new_vl);
+        return true;
+    }
+
+    static SparseCsrMatrix make_empty(uint32_t rows, uint32_t cols) {
+        if (!rows || !cols) throw std::invalid_argument("SparseCsrMatrix: zero dimension");
+        (void)struct_detail::checked_mul64(rows, cols);
+        SparseCsrMatrix out;
+        out.rows_ = rows;
+        out.cols_ = cols;
+        out.col_u16_ = (cols <= 65536u);
+        out.row_ptr_.assign(size_t(rows) + 1, 0);
+        return out;
     }
 
     std::vector<uint8_t> reconstruct() const {
