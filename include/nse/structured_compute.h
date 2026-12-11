@@ -246,15 +246,77 @@ public:
         return prepare_from_dense_and_optional_direct(std::move(dense), std::move(direct), rows, cols, opt);
     }
 
-    // Incrementally patch an existing SparseCSR or ExactLowRank dispatch plan from old_raw -> new_raw
-    // without running full candidate re-preparation. Returns false if route is ineligible, mutation rate
-    // exceeds max(64, nbytes/16), nnz cap is exceeded, patched work >= dense work, or working_bytes exceeds budget.
-    bool try_patch_sparse_delta(const uint8_t* old_raw, const uint8_t* new_raw, size_t nbytes,
-                                const StructuredDispatchOptions& opts,
-                                StructuredDispatch* out) const {
+    // Incrementally patch an existing ExactLowRank dispatch plan via algebraic factor append &
+    // collinear merging in O((M + N) * delta_r), preserving CoW immutability of *this.
+    bool try_patch_plan_lowrank_factors(int32_t delta_r,
+                                        const int32_t* delta_u,
+                                        const int32_t* delta_v,
+                                        const StructuredDispatchOptions& opts,
+                                        StructuredDispatch* out,
+                                        ExactLowRankLowRankPatchResult* stats = nullptr,
+                                        const ExactLowRankLowRankPatchConfig& cfg = {}) const {
         using struct_detail::checked_add64;
         using struct_detail::checked_mul64;
 
+        if (stats) *stats = ExactLowRankLowRankPatchResult{};
+        if (!out || !rows_ || !cols_ || !opts.batch_cols) return false;
+        if (route_ != StructuredRoute::ExactLowRank || !lowrank_ || !opts.allow_lowrank) return false;
+
+        ExactLowRankMatrix patched;
+        ExactLowRankLowRankPatchResult lr_stats{};
+        if (!patch_exact_lowrank_factors(*lowrank_, delta_r, delta_u, delta_v, cfg, &patched, &lr_stats)) {
+            return false;
+        }
+
+        const uint64_t logical = checked_mul64(rows_, cols_);
+        const uint64_t K = opts.batch_cols;
+        const uint64_t io_bytes = io_bytes_for(rows_, cols_, K);
+        const uint64_t records = checked_mul64(6, sizeof(StructuredRouteEstimate));
+        const uint64_t dense_ws = checked_add64(checked_add64(logical, io_bytes), records);
+        const uint64_t dense_work = checked_add64(checked_mul64(logical, K), checked_mul64(rows_, K));
+
+        const uint64_t lr_stored = patched.serialized_bytes();
+        const uint64_t lr_resident = patched.resident_bytes();
+        uint64_t lr_scratch = checked_mul64(checked_mul64(patched.rank(), K), sizeof(int64_t));
+        if (K > 1 && patched.denominator() != 1) {
+            lr_scratch = checked_add64(lr_scratch, checked_mul64(K, sizeof(int64_t)));
+        }
+        const uint64_t lr_ws = checked_add64(checked_add64(lr_resident, lr_scratch), checked_add64(io_bytes, records));
+        const uint64_t proj_recon = checked_mul64(checked_mul64(checked_add64(rows_, cols_), patched.rank()), K);
+        const uint64_t res_work = checked_mul64(patched.nnz_residual(), checked_add64(K, 1));
+        const uint64_t lr_work = checked_add64(checked_add64(proj_recon, res_work), checked_mul64(rows_, K));
+        if (lr_work >= dense_work || lr_ws > opts.max_working_bytes) return false;
+
+        StructuredDispatch next;
+        next.rows_ = rows_;
+        next.cols_ = cols_;
+        next.max_working_bytes_ = opts.max_working_bytes;
+        next.records_bytes_ = records;
+        next.route_ = StructuredRoute::ExactLowRank;
+        next.working_bytes_ = lr_ws;
+        next.stored_bytes_ = lr_stored;
+        next.estimates_.push_back({StructuredRoute::ExactLowRank, lr_ws, lr_stored, lr_work, true});
+        next.estimates_.push_back({StructuredRoute::Dense, dense_ws, logical, dense_work, dense_ws <= opts.max_working_bytes});
+        next.lowrank_ = std::make_unique<ExactLowRankMatrix>(std::move(patched));
+        *out = std::move(next);
+        if (stats) *stats = lr_stats;
+        return true;
+    }
+
+    // Incrementally patch an existing SparseCSR or ExactLowRank dispatch plan from old_raw -> new_raw
+    // without running full candidate re-preparation. When sparse-delta exceeds max(64, nbytes/16)
+    // on an ExactLowRank plan, automatically attempts H10a exact low-rank + sparse-outlier delta
+    // detection before falling back to invalidation.
+    bool try_patch_sparse_delta(const uint8_t* old_raw, const uint8_t* new_raw, size_t nbytes,
+                                const StructuredDispatchOptions& opts,
+                                StructuredDispatch* out,
+                                bool* out_used_auto_lowrank = nullptr,
+                                ExactLowRankLowRankPatchResult* out_lr_stats = nullptr) const {
+        using struct_detail::checked_add64;
+        using struct_detail::checked_mul64;
+
+        if (out_used_auto_lowrank) *out_used_auto_lowrank = false;
+        if (out_lr_stats) *out_lr_stats = ExactLowRankLowRankPatchResult{};
         if (!out || !old_raw || !new_raw || !rows_ || !cols_ || !opts.batch_cols) return false;
         if (route_ != StructuredRoute::SparseCSR && route_ != StructuredRoute::ExactLowRank) return false;
         if (route_ == StructuredRoute::SparseCSR && (!sparse_ || !opts.allow_sparse)) return false;
@@ -263,16 +325,54 @@ public:
         const uint64_t logical = checked_mul64(rows_, cols_);
         if (nbytes != logical) return false;
 
+        const uint64_t K = opts.batch_cols;
+        const uint64_t io_bytes = io_bytes_for(rows_, cols_, K);
+        const uint64_t records = checked_mul64(6, sizeof(StructuredRouteEstimate));
+        const uint64_t dense_ws = checked_add64(checked_add64(logical, io_bytes), records);
+        const uint64_t dense_work = checked_add64(checked_mul64(logical, K), checked_mul64(rows_, K));
+
+        auto finalize_lowrank = [&](ExactLowRankMatrix&& patched) -> bool {
+            const uint64_t lr_stored = patched.serialized_bytes();
+            const uint64_t lr_resident = patched.resident_bytes();
+            uint64_t lr_scratch = checked_mul64(checked_mul64(patched.rank(), K), sizeof(int64_t));
+            if (K > 1 && patched.denominator() != 1) {
+                lr_scratch = checked_add64(lr_scratch, checked_mul64(K, sizeof(int64_t)));
+            }
+            const uint64_t lr_ws = checked_add64(checked_add64(lr_resident, lr_scratch), checked_add64(io_bytes, records));
+            const uint64_t proj_recon = checked_mul64(checked_mul64(checked_add64(rows_, cols_), patched.rank()), K);
+            const uint64_t res_work = checked_mul64(patched.nnz_residual(), checked_add64(K, 1));
+            const uint64_t lr_work = checked_add64(checked_add64(proj_recon, res_work), checked_mul64(rows_, K));
+            if (lr_work >= dense_work || lr_ws > opts.max_working_bytes) return false;
+
+            StructuredDispatch next;
+            next.rows_ = rows_;
+            next.cols_ = cols_;
+            next.max_working_bytes_ = opts.max_working_bytes;
+            next.records_bytes_ = records;
+            next.route_ = StructuredRoute::ExactLowRank;
+            next.working_bytes_ = lr_ws;
+            next.stored_bytes_ = lr_stored;
+            next.estimates_.push_back({StructuredRoute::ExactLowRank, lr_ws, lr_stored, lr_work, true});
+            next.estimates_.push_back({StructuredRoute::Dense, dense_ws, logical, dense_work, dense_ws <= opts.max_working_bytes});
+            next.lowrank_ = std::make_unique<ExactLowRankMatrix>(std::move(patched));
+            *out = std::move(next);
+            return true;
+        };
+
         const size_t max_deltas = std::max<size_t>(64, nbytes / 16);
         std::vector<SparseDeltaEntry> deltas;
         deltas.reserve(std::min<size_t>(max_deltas, 256));
-        for (uint32_t r = 0; r < rows_; ++r) {
+        bool exceeded_sparse_delta = false;
+        for (uint32_t r = 0; r < rows_ && !exceeded_sparse_delta; ++r) {
             const size_t row_off = size_t(r) * cols_;
             const uint8_t* old_row = old_raw + row_off;
             const uint8_t* new_row = new_raw + row_off;
             for (uint32_t c = 0; c < cols_; ++c) {
                 if (old_row[c] != new_row[c]) {
-                    if (deltas.size() >= max_deltas) return false;
+                    if (deltas.size() >= max_deltas) {
+                        exceeded_sparse_delta = true;
+                        break;
+                    }
                     const int16_t d = int16_t(struct_detail::to_i8(new_row[c])) -
                                       int16_t(struct_detail::to_i8(old_row[c]));
                     deltas.push_back(SparseDeltaEntry{r, c, d});
@@ -280,17 +380,24 @@ public:
             }
         }
 
-        const uint64_t K = opts.batch_cols;
-        const uint64_t io_bytes = io_bytes_for(rows_, cols_, K);
-        const uint64_t records = checked_mul64(6, sizeof(StructuredRouteEstimate));
-        const uint64_t dense_ws = checked_add64(checked_add64(logical, io_bytes), records);
-        const uint64_t dense_work = checked_add64(checked_mul64(logical, K), checked_mul64(rows_, K));
-
-        StructuredDispatch next;
-        next.rows_ = rows_;
-        next.cols_ = cols_;
-        next.max_working_bytes_ = opts.max_working_bytes;
-        next.records_bytes_ = records;
+        if (exceeded_sparse_delta) {
+            if (route_ != StructuredRoute::ExactLowRank) return false;
+            ExactLowRankLowRankPatchConfig cfg{};
+            cfg.max_rank = std::max<int32_t>(cfg.max_rank, int32_t(opts.max_rank));
+            ExactLowRankMatrix patched;
+            ExactLowRankLowRankPatchResult lr_stats{};
+            if (!try_patch_exact_lowrank_dense_delta(
+                    *lowrank_,
+                    reinterpret_cast<const int8_t*>(old_raw),
+                    reinterpret_cast<const int8_t*>(new_raw),
+                    cfg, &patched, &lr_stats)) {
+                return false;
+            }
+            if (!finalize_lowrank(std::move(patched))) return false;
+            if (out_used_auto_lowrank) *out_used_auto_lowrank = true;
+            if (out_lr_stats) *out_lr_stats = lr_stats;
+            return true;
+        }
 
         if (route_ == StructuredRoute::SparseCSR) {
             const size_t max_nnz = nbytes / 4;
@@ -304,6 +411,11 @@ public:
                 checked_mul64(rows_, K));
             if (sp_work >= dense_work || sp_ws > opts.max_working_bytes) return false;
 
+            StructuredDispatch next;
+            next.rows_ = rows_;
+            next.cols_ = cols_;
+            next.max_working_bytes_ = opts.max_working_bytes;
+            next.records_bytes_ = records;
             next.route_ = StructuredRoute::SparseCSR;
             next.working_bytes_ = sp_ws;
             next.stored_bytes_ = sp_stored;
@@ -314,49 +426,38 @@ public:
             return true;
         }
 
-        // ExactLowRank
+        // ExactLowRank sparse-delta path
         const size_t max_res_nnz = nbytes / 6;
         ExactLowRankMatrix patched;
         if (!lowrank_->try_apply_sparse_delta(deltas, max_res_nnz, &patched)) return false;
-        const uint64_t lr_stored = patched.serialized_bytes();
-        const uint64_t lr_resident = patched.resident_bytes();
-        uint64_t lr_scratch = checked_mul64(checked_mul64(patched.rank(), K), sizeof(int64_t));
-        if (K > 1 && patched.denominator() != 1) {
-            lr_scratch = checked_add64(lr_scratch, checked_mul64(K, sizeof(int64_t)));
-        }
-        const uint64_t lr_ws = checked_add64(checked_add64(lr_resident, lr_scratch), checked_add64(io_bytes, records));
-        const uint64_t proj_recon = checked_mul64(checked_mul64(checked_add64(rows_, cols_), patched.rank()), K);
-        const uint64_t res_work = checked_mul64(patched.nnz_residual(), checked_add64(K, 1));
-        const uint64_t lr_work = checked_add64(checked_add64(proj_recon, res_work), checked_mul64(rows_, K));
-        if (lr_work >= dense_work || lr_ws > opts.max_working_bytes) return false;
-
-        next.route_ = StructuredRoute::ExactLowRank;
-        next.working_bytes_ = lr_ws;
-        next.stored_bytes_ = lr_stored;
-        next.estimates_.push_back({StructuredRoute::ExactLowRank, lr_ws, lr_stored, lr_work, true});
-        next.estimates_.push_back({StructuredRoute::Dense, dense_ws, logical, dense_work, dense_ws <= opts.max_working_bytes});
-        next.lowrank_ = std::make_unique<ExactLowRankMatrix>(std::move(patched));
-        *out = std::move(next);
-        return true;
+        return finalize_lowrank(std::move(patched));
     }
 
     bool try_patch_sparse_delta(const std::vector<uint8_t>& old_raw,
                                 const std::vector<uint8_t>& new_raw,
                                 const StructuredDispatchOptions& opts,
-                                StructuredDispatch* out) const {
+                                StructuredDispatch* out,
+                                bool* out_used_auto_lowrank = nullptr,
+                                ExactLowRankLowRankPatchResult* out_lr_stats = nullptr) const {
         if (old_raw.size() != new_raw.size()) return false;
-        return try_patch_sparse_delta(old_raw.data(), new_raw.data(), old_raw.size(), opts, out);
+        return try_patch_sparse_delta(old_raw.data(), new_raw.data(), old_raw.size(), opts, out,
+                                      out_used_auto_lowrank, out_lr_stats);
     }
 
     bool try_patch_sparse_delta(const std::vector<int8_t>& old_raw,
                                 const std::vector<int8_t>& new_raw,
                                 const StructuredDispatchOptions& opts,
-                                StructuredDispatch* out) const {
+                                StructuredDispatch* out,
+                                bool* out_used_auto_lowrank = nullptr,
+                                ExactLowRankLowRankPatchResult* out_lr_stats = nullptr) const {
         if (old_raw.size() != new_raw.size()) return false;
         return try_patch_sparse_delta(reinterpret_cast<const uint8_t*>(old_raw.data()),
                                       reinterpret_cast<const uint8_t*>(new_raw.data()),
-                                      old_raw.size(), opts, out);
+                                      old_raw.size(), opts, out,
+                                      out_used_auto_lowrank, out_lr_stats);
     }
+
+    const ExactLowRankMatrix* lowrank_matrix() const noexcept { return lowrank_.get(); }
 
     StructuredRoute route() const noexcept { return route_; }
     uint32_t rows() const noexcept { return rows_; }

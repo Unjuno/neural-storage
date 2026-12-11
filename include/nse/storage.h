@@ -34,6 +34,12 @@ struct StorageOptions {
     // Zero disables retention. This is not a total process/VRAM memory cap.
     uint64_t max_prepared_cache_bytes=0;
 };
+struct StructuredStats {
+    uint64_t incremental_plan_patches=0;
+    uint64_t lowrank_factor_patches=0;
+    uint64_t lowrank_collinear_merges=0;
+    uint64_t auto_dense_lowrank_patches=0;
+};
 enum class JobStatus { Queued, Prepared, Computed, Completed, Cancelled, Failed };
 namespace storage_detail { struct Control;struct Job; }
 
@@ -87,6 +93,12 @@ public:
     // Copy-on-write: changed pages are re-encoded using the existing model bank.
     // Old jobs pin their admitted version; new readers must obtain the new cap.
     StorageCapability write(const StorageCapability&,uint32_t caller_asid,uint64_t offset,const std::vector<uint8_t>&);
+    // Online algebraic low-rank update: validates old_w + delta_U * delta_V^T in [-128, 127],
+    // commits a new CoW version, and incrementally patches cached ExactLowRank plans in
+    // O((M + N) * delta_r) with collinear factor merging.
+    StorageCapability write_lowrank_delta(const StorageCapability&,uint32_t caller_asid,
+                                          int32_t delta_r,const int32_t* delta_u,const int32_t* delta_v,
+                                          const ExactLowRankLowRankPatchConfig& cfg={});
     // Refit a bounded coordinate candidate; replace only if packed arrays shrink.
     StorageCapability optimize(const StorageCapability&,uint32_t caller_asid);
     StorageCapability grant(const StorageCapability&,uint32_t caller_asid,uint32_t target_asid,uint32_t rights);
@@ -106,6 +118,7 @@ public:
     uint64_t prepared_cache_charge() const;
     size_t prepared_cache_entries() const;
     uint64_t incremental_plan_patches() const;
+    StructuredStats structured_stats() const;
     uint64_t journal_sequence() const;
     bool repaired_tail() const;
 };
