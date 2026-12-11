@@ -408,6 +408,263 @@ MutablePatchRow bench_mutable_sparse_update(const Dataset& ds, uint32_t k_cols,
         avg_patch > 0.0 ? avg_dense / avg_patch : 0.0
     };
 }
+
+struct MutableLowRankRow {
+    std::string dataset;
+    std::string mode;
+    uint32_t steps;
+    uint32_t mutated_entries_per_step;
+    uint64_t patches;
+    uint64_t collinear_merges;
+    uint32_t post_write_hits;
+    double patched_post_write_gemm_ms;
+    double cold_reprepare_gemm_ms;
+    double dense_post_write_gemm_ms;
+    double post_write_speedup_vs_cold;
+    double post_write_speedup_vs_dense;
+};
+
+Dataset make_lora_r4_mutable(uint32_t rows, uint32_t cols, uint32_t seed) {
+    std::mt19937 rng(seed);
+    const uint32_t rank = 4;
+    std::vector<int8_t> u(rows * rank), v(rank * cols);
+    for (auto& e : u) e = int8_t(int(rng() % 5) - 2);
+    for (auto& e : v) e = int8_t(int(rng() % 5) - 2);
+    std::vector<uint8_t> d(size_t(rows) * cols);
+    for (uint32_t r = 0; r < rows; ++r) {
+        for (uint32_t c = 0; c < cols; ++c) {
+            int acc = 0;
+            for (uint32_t k = 0; k < rank; ++k) acc += int(u[r * rank + k]) * int(v[k * cols + c]);
+            d[size_t(r) * cols + c] = uint8_t(int8_t(acc));
+        }
+    }
+    // 0.3% bounded outliers in [-60, 60] so dense rank-1 updates remain strictly within int8 [-128, 127].
+    const uint32_t outliers = uint32_t(size_t(rows) * cols * 3 / 1000);
+    for (uint32_t i = 0; i < outliers; ++i) {
+        const size_t idx = rng() % (rows * cols);
+        const int val = int(rng() % 121) - 60;
+        d[idx] = uint8_t(int8_t(val));
+    }
+    return {"nn_lora_r4_mutable", rows, cols, std::move(d)};
+}
+
+MutableLowRankRow bench_mutable_lowrank_explicit(const Dataset& ds, uint32_t k_cols, uint32_t steps) {
+    const size_t nbytes = ds.bytes.size();
+    std::mt19937 rng(83001u);
+
+    // Fixed u across steps 1..steps so steps 2..steps exercise H10a collinear factor merging;
+    // all entries of u and v are non-zero so 100% of matrix entries mutate per step.
+    std::vector<int32_t> delta_u(ds.rows);
+    for (uint32_t r = 0; r < ds.rows; ++r) {
+        delta_u[r] = (rng() % 2 == 0) ? 1 : -1;
+    }
+    std::vector<std::vector<int32_t>> delta_vs(steps, std::vector<int32_t>(ds.cols));
+    std::vector<std::vector<uint8_t>> expected_versions(steps + 1);
+    expected_versions[0] = ds.bytes;
+    for (uint32_t s = 0; s < steps; ++s) {
+        for (uint32_t c = 0; c < ds.cols; ++c) {
+            const int mag = 1 + int(rng() % 2);
+            delta_vs[s][c] = (rng() % 2 == 0) ? mag : -mag;
+        }
+        auto next = expected_versions[s];
+        for (uint32_t r = 0; r < ds.rows; ++r) {
+            for (uint32_t c = 0; c < ds.cols; ++c) {
+                const int val = int(static_cast<int8_t>(next[size_t(r) * ds.cols + c])) +
+                                int(delta_u[r] * delta_vs[s][c]);
+                next[size_t(r) * ds.cols + c] = uint8_t(int8_t(val));
+            }
+        }
+        expected_versions[s + 1] = std::move(next);
+    }
+
+    std::vector<std::vector<uint8_t>> xs(steps + 1, std::vector<uint8_t>(size_t(ds.cols) * k_cols));
+    for (auto& x : xs) for (auto& b : x) b = uint8_t(rng() & 0xFFu);
+
+    nse::StorageOptions opt;
+    opt.arena_bytes = 16ull << 20;
+    opt.max_logical_bytes = 16ull << 20;
+    opt.max_prepared_cache_bytes = 16ull << 20;
+
+    // 1. H10a explicit write_lowrank_delta path
+    nse::StorageService store_lr(opt);
+    auto cap_lr = store_lr.create_bytes(expected_versions[0], ds.rows, ds.cols, 1);
+    (void)run_job(store_lr.submit_gemm(cap_lr, 1, xs[0], k_cols));
+
+    uint32_t post_write_hits = 0;
+    double patched_gemm_ms = 0.0;
+    std::vector<std::vector<int64_t>> patch_outputs;
+    patch_outputs.reserve(steps);
+    for (uint32_t s = 0; s < steps; ++s) {
+        cap_lr = store_lr.write_lowrank_delta(cap_lr, 1, 1, delta_u.data(), delta_vs[s].data());
+        auto t0 = Clock::now();
+        auto js = store_lr.submit_gemm(cap_lr, 1, xs[s + 1], k_cols);
+        auto ys = run_job(js);
+        patched_gemm_ms += ms_since(t0);
+        if (js->reused_preparation()) ++post_write_hits;
+        patch_outputs.push_back(std::move(ys));
+    }
+    const auto st = store_lr.structured_stats();
+
+    // 2. Cold re-prepare baseline
+    nse::StorageOptions no_cache_opt = opt;
+    no_cache_opt.max_prepared_cache_bytes = 0;
+    nse::StorageService store_cold(no_cache_opt);
+    auto cap_cold = store_cold.create_bytes(expected_versions[0], ds.rows, ds.cols, 1);
+    double cold_gemm_ms = 0.0;
+    for (uint32_t s = 0; s < steps; ++s) {
+        cap_cold = store_cold.write(cap_cold, 1, 0, expected_versions[s + 1]);
+        auto t0 = Clock::now();
+        auto js = store_cold.submit_gemm(cap_cold, 1, xs[s + 1], k_cols);
+        auto ys = run_job(js);
+        cold_gemm_ms += ms_since(t0);
+        if (ys != patch_outputs[s]) {
+            throw std::runtime_error("H10a explicit lowrank parity mismatch vs cold");
+        }
+    }
+
+    // 3. Dense-only baseline
+    nse::StructuredDispatchOptions dense_opt;
+    dense_opt.allow_lowrank = false;
+    dense_opt.allow_sparse = false;
+    dense_opt.allow_byte_plane = false;
+    dense_opt.allow_direct = false;
+    dense_opt.allow_dictionary = false;
+    nse::StorageService store_dense(opt);
+    auto cap_dense = store_dense.create_bytes(expected_versions[0], ds.rows, ds.cols, 1);
+    double dense_gemm_ms = 0.0;
+    for (uint32_t s = 0; s < steps; ++s) {
+        cap_dense = store_dense.write(cap_dense, 1, 0, expected_versions[s + 1]);
+        auto t0 = Clock::now();
+        auto js = store_dense.submit_gemm(cap_dense, 1, xs[s + 1], k_cols, dense_opt);
+        auto ys = run_job(js);
+        dense_gemm_ms += ms_since(t0);
+        if (ys != patch_outputs[s]) {
+            throw std::runtime_error("H10a explicit lowrank parity mismatch vs dense");
+        }
+    }
+
+    const double avg_patch = patched_gemm_ms / double(steps);
+    const double avg_cold = cold_gemm_ms / double(steps);
+    const double avg_dense = dense_gemm_ms / double(steps);
+    return {
+        ds.name, "write_lowrank_delta", steps, uint32_t(nbytes),
+        st.lowrank_factor_patches, st.lowrank_collinear_merges, post_write_hits,
+        avg_patch, avg_cold, avg_dense,
+        avg_patch > 0.0 ? avg_cold / avg_patch : 0.0,
+        avg_patch > 0.0 ? avg_dense / avg_patch : 0.0
+    };
+}
+
+MutableLowRankRow bench_mutable_lowrank_auto_write(const Dataset& ds, uint32_t k_cols, uint32_t steps) {
+    const size_t nbytes = ds.bytes.size();
+    std::mt19937 rng(85001u);
+
+    std::vector<std::vector<uint8_t>> versions(steps + 1);
+    versions[0] = ds.bytes;
+    for (uint32_t s = 0; s < steps; ++s) {
+        std::vector<int32_t> du(ds.rows), dv(ds.cols);
+        for (uint32_t r = 0; r < ds.rows; ++r) du[r] = (rng() % 2 == 0) ? 1 : -1;
+        for (uint32_t c = 0; c < ds.cols; ++c) {
+            const int mag = 1 + int(rng() % 2);
+            dv[c] = (rng() % 2 == 0) ? mag : -mag;
+        }
+        auto next = versions[s];
+        for (uint32_t r = 0; r < ds.rows; ++r) {
+            for (uint32_t c = 0; c < ds.cols; ++c) {
+                const int val = int(static_cast<int8_t>(next[size_t(r) * ds.cols + c])) +
+                                int(du[r] * dv[c]);
+                next[size_t(r) * ds.cols + c] = uint8_t(int8_t(val));
+            }
+        }
+        // Add 32 sparse outlier tweaks on top of the 100%-dense rank-1 update.
+        for (uint32_t o = 0; o < 32; ++o) {
+            const size_t idx = rng() % nbytes;
+            int val = int(static_cast<int8_t>(next[idx])) + ((o % 2 == 0) ? 5 : -5);
+            if (val > 120) val = 120;
+            if (val < -120) val = -120;
+            next[idx] = uint8_t(int8_t(val));
+        }
+        versions[s + 1] = std::move(next);
+    }
+
+    std::vector<std::vector<uint8_t>> xs(steps + 1, std::vector<uint8_t>(size_t(ds.cols) * k_cols));
+    for (auto& x : xs) for (auto& b : x) b = uint8_t(rng() & 0xFFu);
+
+    nse::StorageOptions opt;
+    opt.arena_bytes = 16ull << 20;
+    opt.max_logical_bytes = 16ull << 20;
+    opt.max_prepared_cache_bytes = 16ull << 20;
+
+    // 1. Plain write() with H10a automatic dense low-rank delta detection
+    nse::StorageService store_auto(opt);
+    auto cap_auto = store_auto.create_bytes(versions[0], ds.rows, ds.cols, 1);
+    (void)run_job(store_auto.submit_gemm(cap_auto, 1, xs[0], k_cols));
+
+    uint32_t post_write_hits = 0;
+    double patched_gemm_ms = 0.0;
+    std::vector<std::vector<int64_t>> patch_outputs;
+    patch_outputs.reserve(steps);
+    for (uint32_t s = 0; s < steps; ++s) {
+        cap_auto = store_auto.write(cap_auto, 1, 0, versions[s + 1]);
+        auto t0 = Clock::now();
+        auto js = store_auto.submit_gemm(cap_auto, 1, xs[s + 1], k_cols);
+        auto ys = run_job(js);
+        patched_gemm_ms += ms_since(t0);
+        if (js->reused_preparation()) ++post_write_hits;
+        patch_outputs.push_back(std::move(ys));
+    }
+    const auto st = store_auto.structured_stats();
+
+    // 2. Cold re-prepare baseline
+    nse::StorageOptions no_cache_opt = opt;
+    no_cache_opt.max_prepared_cache_bytes = 0;
+    nse::StorageService store_cold(no_cache_opt);
+    auto cap_cold = store_cold.create_bytes(versions[0], ds.rows, ds.cols, 1);
+    double cold_gemm_ms = 0.0;
+    for (uint32_t s = 0; s < steps; ++s) {
+        cap_cold = store_cold.write(cap_cold, 1, 0, versions[s + 1]);
+        auto t0 = Clock::now();
+        auto js = store_cold.submit_gemm(cap_cold, 1, xs[s + 1], k_cols);
+        auto ys = run_job(js);
+        cold_gemm_ms += ms_since(t0);
+        if (ys != patch_outputs[s]) {
+            throw std::runtime_error("H10a auto-write lowrank parity mismatch vs cold");
+        }
+    }
+
+    // 3. Dense-only baseline
+    nse::StructuredDispatchOptions dense_opt;
+    dense_opt.allow_lowrank = false;
+    dense_opt.allow_sparse = false;
+    dense_opt.allow_byte_plane = false;
+    dense_opt.allow_direct = false;
+    dense_opt.allow_dictionary = false;
+    nse::StorageService store_dense(opt);
+    auto cap_dense = store_dense.create_bytes(versions[0], ds.rows, ds.cols, 1);
+    double dense_gemm_ms = 0.0;
+    for (uint32_t s = 0; s < steps; ++s) {
+        cap_dense = store_dense.write(cap_dense, 1, 0, versions[s + 1]);
+        auto t0 = Clock::now();
+        auto js = store_dense.submit_gemm(cap_dense, 1, xs[s + 1], k_cols, dense_opt);
+        auto ys = run_job(js);
+        dense_gemm_ms += ms_since(t0);
+        if (ys != patch_outputs[s]) {
+            throw std::runtime_error("H10a auto-write lowrank parity mismatch vs dense");
+        }
+    }
+
+    const double avg_patch = patched_gemm_ms / double(steps);
+    const double avg_cold = cold_gemm_ms / double(steps);
+    const double avg_dense = dense_gemm_ms / double(steps);
+    return {
+        ds.name, "plain_write_auto_lowrank", steps, uint32_t(nbytes),
+        st.auto_dense_lowrank_patches, st.lowrank_collinear_merges, post_write_hits,
+        avg_patch, avg_cold, avg_dense,
+        avg_patch > 0.0 ? avg_cold / avg_patch : 0.0,
+        avg_patch > 0.0 ? avg_dense / avg_patch : 0.0
+    };
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -449,6 +706,13 @@ int main(int argc, char** argv) {
     const std::vector<MutablePatchRow> mutable_rows = {
         bench_mutable_sparse_update(datasets[3], k_cols, 4, 328), // nn_lora_r4_out3_heldout (ExactLowRank)
         bench_mutable_sparse_update(datasets[4], k_cols, 4, 328), // nn_pruned_98_heldout (SparseCSR)
+    };
+
+    // H10a online low-rank update benchmark (4 x 100%-mutated rank-1 LoRA steps)
+    const Dataset lora_mutable = make_lora_r4_mutable(256, 256, 7099);
+    const std::vector<MutableLowRankRow> lowrank_mutable_rows = {
+        bench_mutable_lowrank_explicit(lora_mutable, k_cols, 4),
+        bench_mutable_lowrank_auto_write(lora_mutable, k_cols, 4),
     };
 
     if (json) {
@@ -505,6 +769,23 @@ int main(int argc, char** argv) {
                       << ", \"post_write_speedup_vs_dense\": " << m.post_write_speedup_vs_dense << "}"
                       << (i + 1 < mutable_rows.size() ? "," : "") << "\n";
         }
+        std::cout << "  ],\n  \"mutable_lowrank_updates\": [\n";
+        for (size_t i = 0; i < lowrank_mutable_rows.size(); ++i) {
+            const auto& m = lowrank_mutable_rows[i];
+            std::cout << std::fixed << std::setprecision(4)
+                      << "    {\"dataset\": \"" << m.dataset << "\", \"mode\": \"" << m.mode
+                      << "\", \"steps\": " << m.steps
+                      << ", \"mutated_entries_per_step\": " << m.mutated_entries_per_step
+                      << ", \"patches\": " << m.patches
+                      << ", \"collinear_merges\": " << m.collinear_merges
+                      << ", \"post_write_hits\": " << m.post_write_hits
+                      << ", \"patched_post_write_gemm_ms\": " << m.patched_post_write_gemm_ms
+                      << ", \"cold_reprepare_gemm_ms\": " << m.cold_reprepare_gemm_ms
+                      << ", \"dense_post_write_gemm_ms\": " << m.dense_post_write_gemm_ms
+                      << ", \"post_write_speedup_vs_cold\": " << m.post_write_speedup_vs_cold
+                      << ", \"post_write_speedup_vs_dense\": " << m.post_write_speedup_vs_dense << "}"
+                      << (i + 1 < lowrank_mutable_rows.size() ? "," : "") << "\n";
+        }
         std::cout << "  ]\n}\n";
     } else {
         std::cout << "CPU MEASURED StorageService::submit_gemm Amortization (K=" << k_cols
@@ -553,6 +834,20 @@ int main(int argc, char** argv) {
             std::cout << std::fixed << std::setprecision(4)
                       << "  " << m.dataset << " (" << m.route << "): patches=" << m.incremental_patches
                       << "/" << m.mutations << ", hits=" << m.post_write_hits << "/" << m.mutations
+                      << ", patched_gemm=" << m.patched_post_write_gemm_ms << " ms"
+                      << " vs cold_reprepare=" << m.cold_reprepare_gemm_ms << " ms"
+                      << " (" << std::setprecision(1) << m.post_write_speedup_vs_cold << "x)"
+                      << ", vs dense=" << std::setprecision(4) << m.dense_post_write_gemm_ms << " ms"
+                      << " (" << std::setprecision(1) << m.post_write_speedup_vs_dense << "x)\n";
+        }
+
+        std::cout << "\nCPU MEASURED H10a Online Low-Rank Updates (4 x 100%-mutated rank-1 LoRA steps, K="
+                  << k_cols << ")\n";
+        for (const auto& m : lowrank_mutable_rows) {
+            std::cout << std::fixed << std::setprecision(4)
+                      << "  " << m.dataset << " [" << m.mode << "]: patches=" << m.patches
+                      << "/" << m.steps << ", collinear_merges=" << m.collinear_merges
+                      << ", hits=" << m.post_write_hits << "/" << m.steps
                       << ", patched_gemm=" << m.patched_post_write_gemm_ms << " ms"
                       << " vs cold_reprepare=" << m.cold_reprepare_gemm_ms << " ms"
                       << " (" << std::setprecision(1) << m.post_write_speedup_vs_cold << "x)"
