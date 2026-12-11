@@ -456,6 +456,123 @@ void test_revocation_scheduler_validation_and_journal(){
     }
     std::cout<<"storage structured: revocation, validation, mixed scheduler, journal reopen PASS\n";
 }
+void test_selective_handle_invalidation(){
+    StorageService store(make_options(4ull<<20,4ull<<20,2ull<<20));
+    const uint32_t R=64,C=64,K=8;
+    auto a=make_sparse_matrix(R,C,50,701);
+    auto b=make_sparse_matrix(R,C,50,702);
+    auto m=make_sparse_matrix(R,C,50,703);
+
+    auto cap_a=store.create_bytes(a,R,C,1);
+    auto cap_b=store.create_bytes(b,R,C,1);
+    auto cap_m=store.create_bytes(m,R,C,1);
+
+    // 1. Warm A, B, M into the LRU cache
+    auto x1=random_x(C,K,710);
+    {
+        auto ja=store.submit_gemm(cap_a,1,x1,K);
+        complete_structured(ja,gemm_oracle(a,R,C,x1,K),K);
+        check(!ja->reused_preparation(),"cold A should miss");
+        auto jb=store.submit_gemm(cap_b,1,x1,K);
+        complete_structured(jb,gemm_oracle(b,R,C,x1,K),K);
+        check(!jb->reused_preparation(),"cold B should miss");
+        auto jm=store.submit_gemm(cap_m,1,x1,K);
+        complete_structured(jm,gemm_oracle(m,R,C,x1,K),K);
+        check(!jm->reused_preparation(),"cold M should miss");
+    }
+    check(store.prepared_cache_entries()==3,"expected A, B, M all cached");
+    const uint64_t charge_all3=store.prepared_cache_charge();
+    check(charge_all3>0,"expected positive cache charge for 3 handles");
+
+    // 2. write() to M -> evicts ONLY M; A and B still hit with exact oracle parity
+    std::vector<uint8_t> patch(16,37);
+    std::copy(patch.begin(),patch.end(),m.begin()+64);
+    cap_m=store.write(cap_m,1,64,patch);
+    check(store.prepared_cache_entries()==2,"write(M) must evict only M, keeping A and B");
+    check(store.prepared_cache_charge()<charge_all3,"cache charge did not decrease after write(M)");
+
+    auto x2=random_x(C,K,711);
+    {
+        auto ja=store.submit_gemm(cap_a,1,x2,K);
+        complete_structured(ja,gemm_oracle(a,R,C,x2,K),K);
+        check(ja->reused_preparation(),"A must remain cached after write(M)");
+        auto jb=store.submit_gemm(cap_b,1,x2,K);
+        complete_structured(jb,gemm_oracle(b,R,C,x2,K),K);
+        check(jb->reused_preparation(),"B must remain cached after write(M)");
+        auto jm=store.submit_gemm(cap_m,1,x2,K);
+        complete_structured(jm,gemm_oracle(m,R,C,x2,K),K);
+        check(!jm->reused_preparation(),"mutated M must miss and recompute");
+    }
+    check(store.prepared_cache_entries()==3,"M should be re-admitted alongside A and B");
+
+    // 3. create_bytes() a new object D -> does NOT invalidate existing handles
+    auto d=make_sparse_matrix(R,C,40,704);
+    (void)store.create_bytes(d,R,C,1);
+    check(store.prepared_cache_entries()==3,"create_bytes(D) must not invalidate A, B, or M");
+    auto x3=random_x(C,K,712);
+    {
+        auto ja=store.submit_gemm(cap_a,1,x3,K);
+        complete_structured(ja,gemm_oracle(a,R,C,x3,K),K);
+        check(ja->reused_preparation(),"A must remain cached after create_bytes(D)");
+        auto jb=store.submit_gemm(cap_b,1,x3,K);
+        complete_structured(jb,gemm_oracle(b,R,C,x3,K),K);
+        check(jb->reused_preparation(),"B must remain cached after create_bytes(D)");
+        auto jm=store.submit_gemm(cap_m,1,x3,K);
+        complete_structured(jm,gemm_oracle(m,R,C,x3,K),K);
+        check(jm->reused_preparation(),"M must remain cached after create_bytes(D)");
+    }
+
+    // 4. grant() on M -> invalidates ONLY M; A and B still hit
+    auto guest_m=store.grant(cap_m,1,7,nse::Compute);
+    check(store.prepared_cache_entries()==2,"grant(M) must invalidate only M");
+    auto x4=random_x(C,K,713);
+    {
+        auto ja=store.submit_gemm(cap_a,1,x4,K);
+        complete_structured(ja,gemm_oracle(a,R,C,x4,K),K);
+        check(ja->reused_preparation(),"A must remain cached after grant(M)");
+        auto jb=store.submit_gemm(cap_b,1,x4,K);
+        complete_structured(jb,gemm_oracle(b,R,C,x4,K),K);
+        check(jb->reused_preparation(),"B must remain cached after grant(M)");
+        // Re-warm M via guest capability
+        auto jm=store.submit_gemm(guest_m,7,x4,K);
+        complete_structured(jm,gemm_oracle(m,R,C,x4,K),K);
+        check(!jm->reused_preparation(),"M must miss after grant(M)");
+    }
+    check(store.prepared_cache_entries()==3,"M should be cached again after guest run");
+
+    // 5. revoke() on M -> invalidates ONLY M; A and B still hit
+    store.revoke(cap_m,1,7);
+    check(store.prepared_cache_entries()==2,"revoke(M) must invalidate only M");
+    auto x5=random_x(C,K,714);
+    {
+        auto ja=store.submit_gemm(cap_a,1,x5,K);
+        complete_structured(ja,gemm_oracle(a,R,C,x5,K),K);
+        check(ja->reused_preparation(),"A must remain cached after revoke(M)");
+        auto jb=store.submit_gemm(cap_b,1,x5,K);
+        complete_structured(jb,gemm_oracle(b,R,C,x5,K),K);
+        check(jb->reused_preparation(),"B must remain cached after revoke(M)");
+        // Re-warm M as owner before erase
+        auto jm=store.submit_gemm(cap_m,1,x5,K);
+        complete_structured(jm,gemm_oracle(m,R,C,x5,K),K);
+        check(!jm->reused_preparation(),"M must miss after revoke(M)");
+    }
+    check(store.prepared_cache_entries()==3,"M should be cached again before erase");
+
+    // 6. erase() M -> invalidates ONLY M; A and B still hit
+    store.erase(cap_m,1);
+    check(store.prepared_cache_entries()==2,"erase(M) must invalidate only M");
+    auto x6=random_x(C,K,715);
+    {
+        auto ja=store.submit_gemm(cap_a,1,x6,K);
+        complete_structured(ja,gemm_oracle(a,R,C,x6,K),K);
+        check(ja->reused_preparation(),"A must remain cached after erase(M)");
+        auto jb=store.submit_gemm(cap_b,1,x6,K);
+        complete_structured(jb,gemm_oracle(b,R,C,x6,K),K);
+        check(jb->reused_preparation(),"B must remain cached after erase(M)");
+    }
+    check(store.prepared_cache_entries()==2,"only A and B should remain cached after erase(M)");
+    std::cout<<"storage structured: per-handle selective LRU invalidation PASS\n";
+}
 } // namespace
 
 int main(){
@@ -464,6 +581,7 @@ int main(){
         test_cache_reuse_invalidation_and_cow();
         test_multi_entry_lru_eviction();
         test_revocation_scheduler_validation_and_journal();
+        test_selective_handle_invalidation();
         std::cout<<"storage_structured PASS\n";
         return 0;
     }catch(const std::exception& e){

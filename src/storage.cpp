@@ -49,6 +49,7 @@ bool same_structured_options(const StructuredDispatchOptions& a,const Structured
 }
 struct CacheEntry {
     bool structured=false;
+    uint64_t handle=0;
     std::weak_ptr<const Version> version;
     uint64_t legacy_budget=0;
     StructuredDispatchOptions structured_options{};
@@ -76,6 +77,16 @@ struct Control {
         }
     }
     void clear_cache() noexcept {plan_cache.clear();plan_cache_bytes=0;}
+    void invalidate_handle_cache(uint64_t h) noexcept {
+        for(auto it=plan_cache.begin();it!=plan_cache.end();){
+            if(it->handle==h||it->version.expired()){
+                plan_cache_bytes-=it->charge_bytes;
+                it=plan_cache.erase(it);
+            }else{
+                ++it;
+            }
+        }
+    }
     std::shared_ptr<const PreparedDispatch> lookup_legacy(const std::shared_ptr<const Version>& v,uint64_t budget) noexcept {
         prune_expired_cache();
         for(auto it=plan_cache.begin();it!=plan_cache.end();++it){
@@ -250,15 +261,16 @@ State deserialize(Control& c,const std::vector<uint8_t>& bytes){
     if(r.at!=bytes.size()-4)throw std::invalid_argument("storage snapshot trailing bytes");
     return out;
 }
-void commit(Control& c,State&& next){
+void commit(Control& c,State&& next,uint64_t invalidate_handle=0){
     if(c.journal){
         const auto bytes=serialize(next);
         try{c.journal->append(bytes);}catch(...){if(c.journal->poisoned())c.poisoned=true;throw;}
     }
     c.state=std::move(next); // no allocation or fallible operation after fsync
-    // Conservative invalidation on every successful mutation. In-flight
-    // jobs own their admitted plan and version independently.
-    c.clear_cache();
+    // Selective per-handle invalidation on mutation. In-flight jobs own their
+    // admitted plan and version independently. Creating a brand-new handle (0)
+    // leaves cached plans for existing handles intact.
+    if(invalidate_handle)c.invalidate_handle_cache(invalidate_handle);
 }
 uint64_t version_number(State& state){
     if(state.next_content==UINT64_MAX)throw std::overflow_error("content version space exhausted");
@@ -301,7 +313,7 @@ StorageCapability replace(Control& c,const StorageCapability& cap,uint32_t calle
     State next=c.state;const auto id=version_number(next);
     auto image=encode_packed_image(packed,current.current->rows,current.current->cols);
     next.slots[uint32_t(cap.handle)].current=make_version(c,image,id);
-    commit(c,std::move(next));return issue(c,cap.handle,caller);
+    commit(c,std::move(next),cap.handle);return issue(c,cap.handle,caller);
 }
 } // storage_detail
 
@@ -404,7 +416,7 @@ StorageCapability StorageService::grant(const StorageCapability& cap,uint32_t ca
         if(found->second.epoch==UINT64_MAX)throw std::overflow_error("access epoch exhausted");
         ++found->second.epoch;
     }
-    found->second.rights=rights;commit(c,std::move(next));return issue(c,cap.handle,target);
+    found->second.rights=rights;commit(c,std::move(next),cap.handle);return issue(c,cap.handle,target);
 }
 void StorageService::revoke(const StorageCapability& cap,uint32_t caller,uint32_t target){
     auto& c=healthy(control_);const auto& old=authorize(c,cap,caller,Manage);
@@ -412,13 +424,13 @@ void StorageService::revoke(const StorageCapability& cap,uint32_t caller,uint32_
     const auto found=old.access.find(target);if(found==old.access.end())return;
     if(found->second.epoch==UINT64_MAX)throw std::overflow_error("access epoch exhausted");
     State next=c.state;auto& access=next.slots[uint32_t(cap.handle)].access.at(target);++access.epoch;access.rights=0;
-    commit(c,std::move(next));
+    commit(c,std::move(next),cap.handle);
 }
 void StorageService::erase(const StorageCapability& cap,uint32_t caller){
     auto& c=healthy(control_);(void)authorize(c,cap,caller,Manage);
     State next=c.state;auto& slot=next.slots[uint32_t(cap.handle)];
     slot.live=false;slot.owner=0;slot.current.reset();slot.access.clear();slot.retired=slot.generation==UINT32_MAX;
-    commit(c,std::move(next));
+    commit(c,std::move(next),cap.handle);
 }
 std::shared_ptr<ComputeJob> StorageService::submit(const StorageCapability& cap,uint32_t caller,const std::vector<uint8_t>& x,DispatchOptions options){
     auto& c=healthy(control_);const auto& v=authorize(c,cap,caller,Compute).current;
@@ -507,6 +519,7 @@ void ComputeJob::step(){
                     if(resolve(control,job_->cap.handle).current==job_->version){
                         CacheEntry entry{};
                         entry.structured=true;
+                        entry.handle=job_->cap.handle;
                         entry.version=job_->version;
                         entry.structured_options=job_->structured_options;
                         entry.structured_plan=job_->structured_prepared;
@@ -525,6 +538,7 @@ void ComputeJob::step(){
                     if(resolve(control,job_->cap.handle).current==job_->version){
                         CacheEntry entry{};
                         entry.structured=false;
+                        entry.handle=job_->cap.handle;
                         entry.version=job_->version;
                         entry.legacy_budget=job_->options.max_working_bytes;
                         entry.legacy_plan=job_->prepared;
