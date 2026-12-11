@@ -55,6 +55,13 @@ std::vector<uint8_t> random_x(uint32_t cols,uint32_t k_cols,uint32_t seed){
     return x;
 }
 
+std::vector<uint8_t> make_sparse_matrix(uint32_t rows,uint32_t cols,uint32_t nnz,uint32_t seed){
+    std::mt19937 rng(seed);
+    std::vector<uint8_t> a(size_t(rows)*cols,0);
+    for(uint32_t i=0;i<nnz;++i)a[rng()%(size_t(rows)*cols)]=uint8_t(1+(rng()%120));
+    return a;
+}
+
 void complete_structured(const std::shared_ptr<nse::ComputeJob>& job,
                          const std::vector<int64_t>& expected,
                          uint32_t expected_k){
@@ -100,9 +107,7 @@ void test_all_six_routes_through_service(){
     // 1. SparseCSR: 98% zeros
     {
         const uint32_t R=64,C=64,K=8;
-        std::vector<uint8_t> a(R*C,0);
-        std::mt19937 rng(101);
-        for(uint32_t i=0;i<60;++i)a[rng()%(R*C)]=uint8_t(1+(rng()%120));
+        auto a=make_sparse_matrix(R,C,60,101);
         auto cap=store.create_bytes(a,R,C,1);
         auto x=random_x(C,K,201);
         auto job=store.submit_gemm(cap,1,x,K);
@@ -172,8 +177,6 @@ void test_all_six_routes_through_service(){
 
     // 5. Direct: coordinate-encoded PackedMatrix with structured candidates disabled
     {
-        auto fixture=compute_test::mixed();
-        // Build a purely linear ramp matrix so Direct beats Dense and Dictionary
         const uint32_t R=64,C=64,K=2;
         std::vector<uint8_t> a(R*C);
         for(uint32_t i=0;i<R*C;++i)a[i]=uint8_t((i*3+7)&0xFFu);
@@ -206,9 +209,7 @@ void test_cache_reuse_invalidation_and_cow(){
     auto cfg=make_options(4ull<<20,4ull<<20,2ull<<20);
     StorageService store(cfg);
     const uint32_t R=64,C=64;
-    std::vector<uint8_t> a(R*C,0);
-    std::mt19937 rng(301);
-    for(uint32_t i=0;i<40;++i)a[rng()%(R*C)]=uint8_t(1+rng()%100);
+    auto a=make_sparse_matrix(R,C,40,301);
     auto cap=store.create_bytes(a,R,C,1);
 
     // Cold admission
@@ -218,6 +219,7 @@ void test_cache_reuse_invalidation_and_cow(){
     check(!j1->reused_preparation(),"first structured job cannot reuse");
     const uint64_t charge1=store.prepared_cache_charge();
     check(charge1>0&&charge1<=cfg.max_prepared_cache_bytes,"structured cache charge out of bounds");
+    check(store.prepared_cache_entries()==1,"expected 1 cached plan after cold admission");
 
     // Hot cache hit with fresh X
     auto x2=random_x(C,8,303);
@@ -249,7 +251,7 @@ void test_cache_reuse_invalidation_and_cow(){
     complete_structured(j_after_fail,gemm_oracle(a,R,C,x_k16,16),16);
     check(j_after_fail->reused_preparation(),"failed job destroyed valid structured cache");
 
-    // Interleaving legacy submit() keeps mutually exclusive cache within budget
+    // Multi-entry LRU: interleaving legacy submit() coexists with structured plans within budget
     auto x_vec=random_x(C,1,306);
     auto j_leg=store.submit(cap,1,x_vec);
     rejects([&]{(void)j_leg->structured_route();},"structured_route must reject legacy job");
@@ -258,10 +260,10 @@ void test_cache_reuse_invalidation_and_cow(){
     check(j_leg->status()==JobStatus::Completed&&!j_leg->is_structured()&&j_leg->batch_cols()==1,
           "legacy job broken by structured integration");
     check(store.prepared_cache_charge()<=cfg.max_prepared_cache_bytes,"interleaved cache exceeded budget");
-    // Re-warming structured cache evicts legacy slot cleanly
+    check(store.prepared_cache_entries()>=2,"multi-entry LRU should retain both structured and legacy plans");
     auto j_rewarm=store.submit_gemm(cap,1,x_k16,16,presized);
     complete_structured(j_rewarm,gemm_oracle(a,R,C,x_k16,16),16);
-    check(!j_rewarm->reused_preparation(),"structured slot was not evicted by legacy install");
+    check(j_rewarm->reused_preparation(),"structured slot should remain cached alongside legacy plan under 2 MiB budget");
 
     // CoW: pin old version in queued job, write new version, verify old finishes without polluting cache
     auto pinned=store.submit_gemm(cap,1,x_k16,16,presized);
@@ -269,7 +271,7 @@ void test_cache_reuse_invalidation_and_cow(){
     std::vector<uint8_t> patch(16,42);
     std::copy(patch.begin(),patch.end(),a.begin()+100);
     auto new_cap=store.write(cap,1,100,patch);
-    check(!store.prepared_cache_charge(),"write did not invalidate structured cache");
+    check(!store.prepared_cache_charge()&&store.prepared_cache_entries()==0,"write did not invalidate structured cache");
     check(store.arena_used_bytes()>store.current_object_bytes(),"queued structured job did not pin old version");
     complete_structured(pinned,gemm_oracle(old_a,R,C,x_k16,16),16);
     check(!pinned->reused_preparation()&&!store.prepared_cache_charge(),
@@ -279,7 +281,8 @@ void test_cache_reuse_invalidation_and_cow(){
     // New version computes updated result
     auto j_new=store.submit_gemm(new_cap,1,x_k16,16,presized);
     complete_structured(j_new,gemm_oracle(a,R,C,x_k16,16),16);
-    check(!j_new->reused_preparation()&&store.prepared_cache_charge()>0,"new version cache admission failed");
+    check(!j_new->reused_preparation()&&store.prepared_cache_charge()>0&&store.prepared_cache_entries()==1,
+          "new version cache admission failed");
 
     // Disabled / tiny cache never retains
     auto no_cache_cfg=make_options(4ull<<20,4ull<<20,0);
@@ -288,9 +291,107 @@ void test_cache_reuse_invalidation_and_cow(){
     for(int i=0;i<2;++i){
         auto j=no_cache.submit_gemm(nc,1,x1,8);
         complete_structured(j,gemm_oracle(a,R,C,x1,8),8);
-        check(!j->reused_preparation()&&!no_cache.prepared_cache_charge(),"disabled cache retained structured plan");
+        check(!j->reused_preparation()&&!no_cache.prepared_cache_charge()&&no_cache.prepared_cache_entries()==0,
+              "disabled cache retained structured plan");
     }
     std::cout<<"storage structured: cache reuse, pre-sized K, budget isolation, CoW pinning PASS\n";
+}
+
+void test_multi_entry_lru_eviction(){
+    const uint32_t R=64,C=64,K=8;
+    auto a=make_sparse_matrix(R,C,45,501);
+    auto b=make_sparse_matrix(R,C,45,502);
+    auto c=make_sparse_matrix(R,C,45,503);
+    auto d=make_sparse_matrix(R,C,45,504);
+    auto x=random_x(C,K,510);
+
+    // 1. 4-object interleaved hot reuse under generous budget
+    {
+        StorageService store(make_options(4ull<<20,4ull<<20,2ull<<20));
+        auto ca=store.create_bytes(a,R,C,1);
+        auto cb=store.create_bytes(b,R,C,1);
+        auto cc=store.create_bytes(c,R,C,1);
+        auto cd=store.create_bytes(d,R,C,1);
+        const std::vector<StorageCapability> caps={ca,cb,cc,cd};
+        const std::vector<std::vector<uint8_t>> mats={a,b,c,d};
+        // Cold pass
+        for(size_t i=0;i<4;++i){
+            auto j=store.submit_gemm(caps[i],1,x,K);
+            complete_structured(j,gemm_oracle(mats[i],R,C,x,K),K);
+            check(!j->reused_preparation(),"cold layer unexpectedly reported hit");
+        }
+        check(store.prepared_cache_entries()==4,"expected 4 distinct layers cached simultaneously");
+        // Interleaved hot pass: 3 rounds x 4 layers = 12/12 hits
+        for(uint32_t round=0;round<3;++round){
+            auto xr=random_x(C,K,600+round);
+            for(size_t i=0;i<4;++i){
+                auto j=store.submit_gemm(caps[i],1,xr,K);
+                complete_structured(j,gemm_oracle(mats[i],R,C,xr,K),K);
+                check(j->reused_preparation(),"interleaved 4-layer hot pass missed cache");
+            }
+        }
+        check(store.prepared_cache_entries()==4,"entry count drifted during hot interleaved pass");
+    }
+
+    // 2. Exact 2-entry budget LRU eviction: admit A, B -> touch A -> admit C (evicts B) -> A & C hit, B misses
+    {
+        // First measure single-entry charge on A
+        uint64_t single_charge=0;
+        {
+            StorageService probe(make_options());
+            auto ca=probe.create_bytes(a,R,C,1);
+            auto j=probe.submit_gemm(ca,1,x,K);
+            complete_structured(j,gemm_oracle(a,R,C,x,K),K);
+            single_charge=probe.prepared_cache_charge();
+            check(single_charge>0,"probe charge must be positive");
+        }
+        // Budget fits 2 entries (A + B), NOT 3 (A + B + C)
+        const uint64_t two_entry_budget=single_charge*2+512;
+        StorageService store(make_options(4ull<<20,4ull<<20,two_entry_budget));
+        auto ca=store.create_bytes(a,R,C,1);
+        auto cb=store.create_bytes(b,R,C,1);
+        auto cc=store.create_bytes(c,R,C,1);
+
+        // Admit A, then B -> order [B (MRU), A (LRU)]
+        auto ja=store.submit_gemm(ca,1,x,K);
+        complete_structured(ja,gemm_oracle(a,R,C,x,K),K);
+        auto jb=store.submit_gemm(cb,1,x,K);
+        complete_structured(jb,gemm_oracle(b,R,C,x,K),K);
+        check(store.prepared_cache_entries()==2&&store.prepared_cache_charge()<=two_entry_budget,
+              "A and B should both fit in 2-entry LRU budget");
+
+        // Touch A -> order becomes [A (MRU), B (LRU)]
+        auto x2=random_x(C,K,511);
+        auto ja_hit=store.submit_gemm(ca,1,x2,K);
+        complete_structured(ja_hit,gemm_oracle(a,R,C,x2,K),K);
+        check(ja_hit->reused_preparation(),"touching A must hit cache");
+
+        // Admit C -> must evict B (LRU), keeping [C (MRU), A]
+        auto jc=store.submit_gemm(cc,1,x2,K);
+        complete_structured(jc,gemm_oracle(c,R,C,x2,K),K);
+        check(!jc->reused_preparation(),"cold C must miss");
+        check(store.prepared_cache_entries()==2&&store.prepared_cache_charge()<=two_entry_budget,
+              "eviction after admitting C failed to maintain 2-entry budget");
+
+        // Verify A still hits (was refreshed before C arrived)
+        auto x3=random_x(C,K,512);
+        auto ja_still=store.submit_gemm(ca,1,x3,K);
+        complete_structured(ja_still,gemm_oracle(a,R,C,x3,K),K);
+        check(ja_still->reused_preparation(),"A was wrongly evicted instead of LRU B");
+
+        // Verify C still hits
+        auto jc_still=store.submit_gemm(cc,1,x3,K);
+        complete_structured(jc_still,gemm_oracle(c,R,C,x3,K),K);
+        check(jc_still->reused_preparation(),"C was wrongly evicted");
+
+        // Verify B was evicted (misses)
+        auto jb_miss=store.submit_gemm(cb,1,x3,K);
+        complete_structured(jb_miss,gemm_oracle(b,R,C,x3,K),K);
+        check(!jb_miss->reused_preparation(),"B should have been evicted as LRU");
+        check(store.prepared_cache_entries()==2&&store.prepared_cache_charge()<=two_entry_budget,
+              "cache exceeded budget after B re-admission");
+    }
+    std::cout<<"storage structured: multi-entry LRU coexistence & eviction PASS\n";
 }
 
 void test_revocation_scheduler_validation_and_journal(){
@@ -321,7 +422,8 @@ void test_revocation_scheduler_validation_and_journal(){
         j_rev->step();j_rev->step();
         check(j_rev->status()==JobStatus::Computed,"revocation fixture not computed");
         store.revoke(owner,1,7);
-        check(!store.prepared_cache_charge(),"revoke did not invalidate structured cache");
+        check(!store.prepared_cache_charge()&&store.prepared_cache_entries()==0,
+              "revoke did not invalidate structured cache");
         j_rev->step();
         check(j_rev->status()==JobStatus::Cancelled&&!j_rev->error().empty(),"revoked structured job published");
         rejects([&]{(void)j_rev->result();},"revoked structured result exposed");
@@ -344,7 +446,8 @@ void test_revocation_scheduler_validation_and_journal(){
     {
         // Reopen journal and run structured GEMM cleanly
         StorageService reopened(cfg,path);
-        check(!reopened.prepared_cache_charge(),"cache leaked across reopen");
+        check(!reopened.prepared_cache_charge()&&reopened.prepared_cache_entries()==0,
+              "cache leaked across reopen");
         auto cap=reopened.capability(handle,1);
         auto j=reopened.submit_gemm(cap,1,x,K);
         complete_structured(j,expected,K);
@@ -359,6 +462,7 @@ int main(){
     try{
         test_all_six_routes_through_service();
         test_cache_reuse_invalidation_and_cow();
+        test_multi_entry_lru_eviction();
         test_revocation_scheduler_validation_and_journal();
         std::cout<<"storage_structured PASS\n";
         return 0;

@@ -1,4 +1,5 @@
 #include "nse/storage.h"
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <iomanip>
@@ -139,12 +140,10 @@ BenchRow bench_dataset(const Dataset& ds, uint32_t k_cols, uint32_t hot_iters) {
     opt.max_logical_bytes = 16ull << 20;
     opt.max_prepared_cache_bytes = 16ull << 20;
 
-    // Pre-generate fresh X matrices (excluded from timing)
     std::mt19937 rng(9999);
     std::vector<std::vector<uint8_t>> xs(hot_iters + 1, std::vector<uint8_t>(size_t(ds.cols) * k_cols));
     for (auto& x : xs) for (auto& b : x) b = uint8_t(rng() & 0xFFu);
 
-    // 1. Auto 6-route StorageService::submit_gemm
     nse::StorageService store_auto(opt);
     auto cap_auto = store_auto.create_bytes(ds.bytes, ds.rows, ds.cols, 1);
 
@@ -164,13 +163,13 @@ BenchRow bench_dataset(const Dataset& ds, uint32_t k_cols, uint32_t hot_iters) {
     }
     const double auto_hot_ms = ms_since(t0) / double(hot_iters);
 
-    // 2. Dense-only baseline via StorageService::submit_gemm (all structured routes disabled)
     nse::StructuredDispatchOptions dense_opt;
     dense_opt.allow_lowrank = false;
     dense_opt.allow_sparse = false;
     dense_opt.allow_byte_plane = false;
     dense_opt.allow_direct = false;
     dense_opt.allow_dictionary = false;
+
     nse::StorageService store_dense(opt);
     auto cap_dense = store_dense.create_bytes(ds.bytes, ds.rows, ds.cols, 1);
 
@@ -202,6 +201,101 @@ BenchRow bench_dataset(const Dataset& ds, uint32_t k_cols, uint32_t hot_iters) {
             auto_cold_ms, auto_hot_ms, dense_cold_ms, dense_hot_ms, hot_speedup,
             breakeven, hits, hot_iters};
 }
+
+struct InterleavedLruResult {
+    uint32_t layers;
+    uint32_t steps;
+    uint32_t total_calls;
+    uint32_t lru_hits;
+    uint32_t single_slot_hits;
+    uint64_t lru_cache_bytes;
+    uint64_t single_slot_budget_bytes;
+    size_t lru_cache_entries;
+    double lru_total_ms;
+    double single_slot_total_ms;
+    double dense_total_ms;
+    double speedup_vs_single_slot;
+    double speedup_vs_dense;
+};
+
+InterleavedLruResult bench_interleaved_lru(const std::vector<Dataset>& layers,
+                                           uint32_t k_cols, uint32_t steps,
+                                           uint64_t single_slot_budget) {
+    const uint32_t n_layers = uint32_t(layers.size());
+    const uint32_t total_calls = n_layers * steps;
+    std::mt19937 rng(8888);
+    std::vector<std::vector<uint8_t>> xs(steps, std::vector<uint8_t>(size_t(layers[0].cols) * k_cols));
+    for (auto& x : xs) for (auto& b : x) b = uint8_t(rng() & 0xFFu);
+
+    // 1. Multi-entry LRU (16 MiB budget -> all 4 layers resident)
+    nse::StorageOptions lru_opt;
+    lru_opt.arena_bytes = 16ull << 20;
+    lru_opt.max_logical_bytes = 16ull << 20;
+    lru_opt.max_prepared_cache_bytes = 16ull << 20;
+    nse::StorageService store_lru(lru_opt);
+    std::vector<nse::StorageCapability> caps_lru;
+    for (const auto& ds : layers) caps_lru.push_back(store_lru.create_bytes(ds.bytes, ds.rows, ds.cols, 1));
+
+    uint32_t lru_hits = 0;
+    auto t0 = Clock::now();
+    for (uint32_t s = 0; s < steps; ++s) {
+        for (uint32_t l = 0; l < n_layers; ++l) {
+            auto j = store_lru.submit_gemm(caps_lru[l], 1, xs[s], k_cols);
+            (void)run_job(j);
+            if (j->reused_preparation()) ++lru_hits;
+        }
+    }
+    const double lru_total_ms = ms_since(t0);
+    const uint64_t lru_cache_bytes = store_lru.prepared_cache_charge();
+    const size_t lru_cache_entries = store_lru.prepared_cache_entries();
+
+    // 2. Single-entry-sized budget (simulates pre-H6 1-entry cache thrashing across interleaved layers)
+    nse::StorageOptions single_opt = lru_opt;
+    single_opt.max_prepared_cache_bytes = single_slot_budget;
+    nse::StorageService store_single(single_opt);
+    std::vector<nse::StorageCapability> caps_single;
+    for (const auto& ds : layers) caps_single.push_back(store_single.create_bytes(ds.bytes, ds.rows, ds.cols, 1));
+
+    uint32_t single_hits = 0;
+    t0 = Clock::now();
+    for (uint32_t s = 0; s < steps; ++s) {
+        for (uint32_t l = 0; l < n_layers; ++l) {
+            auto j = store_single.submit_gemm(caps_single[l], 1, xs[s], k_cols);
+            (void)run_job(j);
+            if (j->reused_preparation()) ++single_hits;
+        }
+    }
+    const double single_total_ms = ms_since(t0);
+
+    // 3. Dense-only baseline (multi-entry LRU enabled so Dense isn't penalized by cache thrash)
+    nse::StructuredDispatchOptions dense_opt;
+    dense_opt.allow_lowrank = false;
+    dense_opt.allow_sparse = false;
+    dense_opt.allow_byte_plane = false;
+    dense_opt.allow_direct = false;
+    dense_opt.allow_dictionary = false;
+
+    nse::StorageService store_dense(lru_opt);
+    std::vector<nse::StorageCapability> caps_dense;
+    for (const auto& ds : layers) caps_dense.push_back(store_dense.create_bytes(ds.bytes, ds.rows, ds.cols, 1));
+
+    t0 = Clock::now();
+    for (uint32_t s = 0; s < steps; ++s) {
+        for (uint32_t l = 0; l < n_layers; ++l) {
+            auto j = store_dense.submit_gemm(caps_dense[l], 1, xs[s], k_cols, dense_opt);
+            (void)run_job(j);
+        }
+    }
+    const double dense_total_ms = ms_since(t0);
+
+    return {
+        n_layers, steps, total_calls, lru_hits, single_hits,
+        lru_cache_bytes, single_slot_budget, lru_cache_entries,
+        lru_total_ms, single_total_ms, dense_total_ms,
+        lru_total_ms > 0.0 ? single_total_ms / lru_total_ms : 0.0,
+        lru_total_ms > 0.0 ? dense_total_ms / lru_total_ms : 0.0
+    };
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -215,7 +309,6 @@ int main(int argc, char** argv) {
         else if (arg == "--iters" && i + 1 < argc) hot_iters = uint32_t(std::stoul(argv[++i]));
     }
 
-    // Held-out evaluation seeds (distinct from unit tests)
     const std::vector<Dataset> datasets = {
         make_bf16_dense_mantissa(256, 256, 7000),
         make_bf16(256, 256, 7001),
@@ -228,6 +321,17 @@ int main(int argc, char** argv) {
     std::vector<BenchRow> rows;
     rows.reserve(datasets.size());
     for (const auto& ds : datasets) rows.push_back(bench_dataset(ds, k_cols, hot_iters));
+
+    // 4-layer interleaved inference benchmark (distinct structured layers: BytePlane, ExactLowRank, SparseCSR, SparseCSR)
+    const std::vector<Dataset> interleaved_layers = {
+        datasets[0], // bf16_dense_mantissa_heldout
+        datasets[1], // bf16_structured_heldout
+        datasets[2], // int32_structured_heldout
+        datasets[4], // nn_pruned_98_heldout
+    };
+    const uint64_t max_single_charge = std::max({rows[0].cache_bytes, rows[1].cache_bytes,
+                                                 rows[2].cache_bytes, rows[4].cache_bytes});
+    const auto lru_res = bench_interleaved_lru(interleaved_layers, k_cols, hot_iters, max_single_charge + 1024);
 
     if (json) {
         std::cout << "{\n  \"measurement_type\": \"CPU_MEASURED_SERVICE_END_TO_END\",\n"
@@ -250,7 +354,23 @@ int main(int argc, char** argv) {
                       << ", \"hot_calls\": " << r.total_hot_calls << "}"
                       << (i + 1 < rows.size() ? "," : "") << "\n";
         }
-        std::cout << "  ]\n}\n";
+        std::cout << "  ],\n"
+                  << "  \"interleaved_lru\": {\n"
+                  << "    \"layers\": " << lru_res.layers << ",\n"
+                  << "    \"steps\": " << lru_res.steps << ",\n"
+                  << "    \"total_calls\": " << lru_res.total_calls << ",\n"
+                  << "    \"lru_hits\": " << lru_res.lru_hits << ",\n"
+                  << "    \"single_slot_hits\": " << lru_res.single_slot_hits << ",\n"
+                  << "    \"lru_cache_bytes\": " << lru_res.lru_cache_bytes << ",\n"
+                  << "    \"single_slot_budget_bytes\": " << lru_res.single_slot_budget_bytes << ",\n"
+                  << "    \"lru_cache_entries\": " << lru_res.lru_cache_entries << ",\n"
+                  << std::fixed << std::setprecision(4)
+                  << "    \"lru_total_ms\": " << lru_res.lru_total_ms << ",\n"
+                  << "    \"single_slot_total_ms\": " << lru_res.single_slot_total_ms << ",\n"
+                  << "    \"dense_total_ms\": " << lru_res.dense_total_ms << ",\n"
+                  << "    \"speedup_vs_single_slot\": " << lru_res.speedup_vs_single_slot << ",\n"
+                  << "    \"speedup_vs_dense\": " << lru_res.speedup_vs_dense << "\n"
+                  << "  }\n}\n";
     } else {
         std::cout << "CPU MEASURED StorageService::submit_gemm Amortization (K=" << k_cols
                   << ", hot_iters=" << hot_iters << ")\n";
@@ -277,6 +397,20 @@ int main(int argc, char** argv) {
                       << std::setw(11) << r.breakeven_calls
                       << std::setw(6) << r.hit_count << "/" << r.total_hot_calls << "\n";
         }
+        std::cout << "\nCPU MEASURED 4-Layer Interleaved Inference ("
+                  << lru_res.layers << " layers x " << lru_res.steps << " steps = "
+                  << lru_res.total_calls << " calls, K=" << k_cols << ")\n"
+                  << std::fixed << std::setprecision(3)
+                  << "  Multi-entry LRU (" << lru_res.lru_cache_entries << " entries, "
+                  << lru_res.lru_cache_bytes << " B): " << lru_res.lru_total_ms
+                  << " ms (hits " << lru_res.lru_hits << "/" << (lru_res.total_calls - lru_res.layers) << ")\n"
+                  << "  Single-slot budget (" << lru_res.single_slot_budget_bytes << " B): "
+                  << lru_res.single_slot_total_ms << " ms (hits " << lru_res.single_slot_hits
+                  << "/" << (lru_res.total_calls - lru_res.layers) << ")\n"
+                  << "  Dense-only baseline (4 cached Dense plans): " << lru_res.dense_total_ms << " ms\n"
+                  << std::setprecision(2)
+                  << "  LRU speedup vs single-slot thrashing: " << lru_res.speedup_vs_single_slot << "x\n"
+                  << "  LRU speedup vs Dense baseline (incl. cold): " << lru_res.speedup_vs_dense << "x\n";
     }
     return 0;
 }
