@@ -821,6 +821,281 @@ void test_select_fused_lowrank_m_tiles_per_cta() {
     std::cout << "[PASS] test_select_fused_lowrank_m_tiles_per_cta (bounds + Orin/A100/H100 configs verified)\n";
 }
 
+// ============================================================================
+// H10b Fused 1-Kernel BytePlane CTA Simulator Tests
+// ============================================================================
+
+nse::BytePlaneMatrix build_all_dense_byteplane(
+    const std::vector<uint8_t>& dense_a,
+    uint32_t rows,
+    uint32_t cols,
+    uint8_t stride) {
+    NSE_REQUIRE((cols % stride) == 0);
+    const uint32_t pcols = cols / stride;
+    std::vector<std::vector<uint8_t>> planes(stride, std::vector<uint8_t>(size_t(rows) * pcols));
+    for (uint32_t r = 0; r < rows; ++r) {
+        for (uint32_t j = 0; j < pcols; ++j) {
+            for (uint8_t s = 0; s < stride; ++s) {
+                planes[s][size_t(r) * pcols + j] = dense_a[size_t(r) * cols + size_t(j) * stride + s];
+            }
+        }
+    }
+    nse::BytePlaneDescriptor d{};
+    d.stride = stride;
+    std::vector<uint8_t> payload;
+    payload.push_back(d.stride);
+    for (int i = 0; i < 4; ++i) {
+        payload.push_back(i < stride ? uint8_t(nse::BytePlaneCodec::Dense) : uint8_t(0));
+    }
+    for (int i = 0; i < 4; ++i) payload.push_back(0);
+    for (int i = 0; i < 7; ++i) payload.push_back(0);
+    for (int i = 0; i < 4; ++i) {
+        nse::abi_detail::put_u32(payload, i < stride ? uint32_t(planes[size_t(i)].size()) : 0u);
+    }
+    for (uint8_t s = 0; s < stride; ++s) {
+        payload.insert(payload.end(), planes[s].begin(), planes[s].end());
+    }
+    StructuredBlobHeader h{};
+    h.kind = uint8_t(StructuredKind::BytePlane);
+    h.flags = 0;
+    h.rows = rows;
+    h.cols = cols;
+    h.rank = stride;
+    h.nnz = 0;
+    h.denominator = 1;
+    h.payload_bytes = payload.size();
+    h.payload_crc32 = nse::crc32(payload.data(), payload.size());
+    std::vector<uint8_t> blob = nse::abi_detail::encode_header(h);
+    blob.insert(blob.end(), payload.begin(), payload.end());
+    return nse::BytePlaneMatrix::deserialize(blob.data(), blob.size());
+}
+
+void verify_byteplane_cta_parity(
+    const nse::BytePlaneMatrix& bp,
+    const std::vector<uint8_t>& dense_a,
+    const std::vector<int32_t>& k_vals,
+    const std::vector<int32_t>& m_tiles_list,
+    uint64_t seed_base,
+    int32_t tile_m = 64,
+    int32_t tile_k = 64,
+    int32_t tile_n = 64) {
+    const uint32_t rows = bp.rows();
+    const uint32_t cols = bp.cols();
+    for (int32_t k : k_vals) {
+        const auto x_u8 = make_random_x(cols, uint32_t(k), seed_base + uint64_t(k) * 97ull, /*extremes=*/true);
+        const auto x_i8 = to_signed_x(x_u8);
+        const auto y_dense = naive_dense_gemm(dense_a.data(), rows, cols, x_u8.data(), uint32_t(k));
+        const auto y_bp = bp.gemm(x_u8.data(), uint32_t(k));
+
+        uint32_t prev_ctas = UINT32_MAX;
+        uint64_t prev_read = UINT64_MAX;
+        for (int32_t mt : m_tiles_list) {
+            std::vector<int64_t> y_sim(size_t(rows) * size_t(k), 0x5a5a5a5a5a5a5a5all);
+            nse::FusedBytePlaneCtaConfig cfg{};
+            cfg.tile_m = tile_m;
+            cfg.tile_k = tile_k;
+            cfg.tile_n = tile_n;
+            cfg.m_tiles_per_cta = mt;
+            nse::FusedBytePlaneCtaStats stats{};
+            nse::fused_byteplane_cta_gemm_cpu_sim(bp, x_i8.data(), k, y_sim.data(), cfg, &stats);
+
+            NSE_REQUIRE(stats.zero_global_decompression_bytes);
+            NSE_REQUIRE(stats.global_bytes_written == uint64_t(rows) * uint64_t(k) * sizeof(int64_t));
+            NSE_REQUIRE(stats.skipped_constant_planes + stats.active_planes == bp.stride());
+            NSE_REQUIRE(stats.smem_bytes_per_cta >= uint64_t(tile_n) * uint64_t(tile_k));
+            NSE_REQUIRE(stats.cta_count <= prev_ctas);
+            NSE_REQUIRE(stats.global_bytes_read <= prev_read);
+            prev_ctas = stats.cta_count;
+            prev_read = stats.global_bytes_read;
+
+            NSE_REQUIRE(y_sim.size() == y_dense.size());
+            NSE_REQUIRE(y_sim.size() == y_bp.size());
+            for (size_t idx = 0; idx < y_sim.size(); ++idx) {
+                if (y_sim[idx] != y_dense[idx] || y_sim[idx] != y_bp[idx]) {
+                    std::cerr << "BYTEPLANE CTA MISMATCH at idx=" << idx
+                              << " rows=" << rows << " cols=" << cols << " k=" << k
+                              << " mt=" << mt << " sim=" << y_sim[idx]
+                              << " dense=" << y_dense[idx] << " bp=" << y_bp[idx] << "\n";
+                    std::abort();
+                }
+            }
+        }
+    }
+}
+
+void test_fused_byteplane_mixed_constant_dense_and_stats() {
+    // BF16-like / INT16-like matrix: stride=2, plane 0 = Dense mantissa, plane 1 = Constant exponent (0x3f = 63)
+    const uint32_t rows = 128;
+    const uint32_t cols = 128;
+    Rng rng(101010);
+    std::vector<uint8_t> dense_a(size_t(rows) * cols, 0);
+    for (uint32_t r = 0; r < rows; ++r) {
+        for (uint32_t j = 0; j < cols / 2; ++j) {
+            dense_a[size_t(r) * cols + size_t(j) * 2 + 0] = nse::struct_detail::from_i8(rng.range_i8(-128, 127));
+            dense_a[size_t(r) * cols + size_t(j) * 2 + 1] = 0x3fu; // constant non-zero exponent byte
+        }
+    }
+    nse::BytePlaneMatrix bp;
+    NSE_REQUIRE(nse::BytePlaneMatrix::try_encode(dense_a.data(), rows, cols, bp, 4, 16));
+    NSE_REQUIRE(bp.stride() == 2);
+    NSE_REQUIRE(bp.plane_codec(0) == nse::BytePlaneCodec::Dense);
+    NSE_REQUIRE(bp.plane_codec(1) == nse::BytePlaneCodec::Constant);
+
+    verify_byteplane_cta_parity(bp, dense_a, {1, 7, 16, 64, 100}, {1, 2, 4}, 202610);
+
+    // Explicitly verify stats: skipped_constant_planes > 0, zero global decompression writes,
+    // and global_bytes_read strictly less than raw dense weight reads (M * N).
+    const int32_t k = 16;
+    const auto x_u8 = make_random_x(cols, uint32_t(k), 303030, true);
+    const auto x_i8 = to_signed_x(x_u8);
+    std::vector<int64_t> y(size_t(rows) * size_t(k), 0);
+    nse::FusedBytePlaneCtaConfig cfg{64, 64, 64, 2};
+    nse::FusedBytePlaneCtaStats stats{};
+    nse::fused_byteplane_cta_gemm_cpu_sim(bp, x_i8.data(), k, y.data(), cfg, &stats);
+
+    const uint64_t raw_dense_weight_bytes = uint64_t(rows) * uint64_t(cols);
+    NSE_REQUIRE(stats.skipped_constant_planes == 1);
+    NSE_REQUIRE(stats.active_planes == 1);
+    NSE_REQUIRE(stats.zero_global_decompression_bytes);
+    NSE_REQUIRE(stats.global_bytes_written == uint64_t(rows) * uint64_t(k) * sizeof(int64_t));
+    NSE_REQUIRE(stats.global_bytes_read < raw_dense_weight_bytes);
+
+    std::cout << "[PASS] test_fused_byteplane_mixed_constant_dense_and_stats (skipped_const=1, read="
+              << stats.global_bytes_read << " < dense=" << raw_dense_weight_bytes << ")\n";
+}
+
+void test_fused_byteplane_all_constant_all_dense_sparse_and_lowrank() {
+    // 1) All-constant matrix (non-zero constant planes)
+    {
+        const uint32_t rows = 73;
+        const uint32_t cols = 114; // stride=2, pcols=57 (non-divisible by 64)
+        std::vector<uint8_t> dense_a(size_t(rows) * cols, 0);
+        for (uint32_t r = 0; r < rows; ++r) {
+            for (uint32_t j = 0; j < cols / 2; ++j) {
+                dense_a[size_t(r) * cols + size_t(j) * 2 + 0] = nse::struct_detail::from_i8(-128);
+                dense_a[size_t(r) * cols + size_t(j) * 2 + 1] = nse::struct_detail::from_i8(127);
+            }
+        }
+        nse::BytePlaneMatrix bp;
+        NSE_REQUIRE(nse::BytePlaneMatrix::try_encode(dense_a.data(), rows, cols, bp, 4, 19));
+        verify_byteplane_cta_parity(bp, dense_a, {1, 19, 65}, {1, 2, 4}, 404040);
+
+        const auto x_i8 = to_signed_x(make_random_x(cols, 19, 404041));
+        std::vector<int64_t> y(size_t(rows) * 19, 0);
+        nse::FusedBytePlaneCtaStats stats{};
+        nse::fused_byteplane_cta_gemm_cpu_sim(bp, x_i8.data(), 19, y.data(), {64, 64, 64, 2}, &stats);
+        NSE_REQUIRE(stats.skipped_constant_planes == bp.stride());
+        NSE_REQUIRE(stats.active_planes == 0);
+        NSE_REQUIRE(stats.global_bytes_read == uint64_t(cols) * 19u); // Only X read, 0 weight bytes!
+    }
+
+    // 2) All-dense BytePlaneMatrix (constructed via deserialize)
+    {
+        const uint32_t rows = 73;
+        const uint32_t cols = 114;
+        Rng rng(505050);
+        std::vector<uint8_t> dense_a(size_t(rows) * cols);
+        for (auto& b : dense_a) b = nse::struct_detail::from_i8(rng.range_i8(-128, 127));
+        const nse::BytePlaneMatrix bp = build_all_dense_byteplane(dense_a, rows, cols, 2);
+        verify_byteplane_cta_parity(bp, dense_a, {1, 19, 70}, {1, 2, 4}, 505051);
+        // Also verify non-divisible custom tile sizes (tile_m=31, tile_k=13, tile_n=37)
+        verify_byteplane_cta_parity(bp, dense_a, {19}, {1, 2, 4}, 505052, 31, 13, 37);
+    }
+
+    // 3) Mixed stride=4 with Constant + SparseCSR + ExactLowRank + Dense planes
+    {
+        const uint32_t rows = 73;
+        const uint32_t cols = 116; // stride=4, pcols=29 (non-divisible by 64)
+        const uint32_t pcols = cols / 4;
+        Rng rng(606060);
+        const auto lr_plane = make_lowrank_matrix(rows, pcols, 2, 606061, 0);
+        std::vector<uint8_t> dense_a(size_t(rows) * cols, 0);
+        for (uint32_t r = 0; r < rows; ++r) {
+            for (uint32_t j = 0; j < pcols; ++j) {
+                // Plane 0: Dense
+                dense_a[size_t(r) * cols + size_t(j) * 4 + 0] = nse::struct_detail::from_i8(rng.range_i8(-128, 127));
+                // Plane 1: SparseCSR (~5% nnz)
+                const bool nz = ((r * 13 + j * 29) % 19 == 0);
+                dense_a[size_t(r) * cols + size_t(j) * 4 + 1] = nz ? nse::struct_detail::from_i8(rng.range_i8(-120, 120)) : 0u;
+                // Plane 2: ExactLowRank (rank 2)
+                dense_a[size_t(r) * cols + size_t(j) * 4 + 2] = lr_plane[size_t(r) * pcols + j];
+                // Plane 3: Constant (0x41)
+                dense_a[size_t(r) * cols + size_t(j) * 4 + 3] = 0x41u;
+            }
+        }
+        nse::BytePlaneMatrix bp;
+        NSE_REQUIRE(nse::BytePlaneMatrix::try_encode(dense_a.data(), rows, cols, bp, 4, 19));
+        NSE_REQUIRE(bp.stride() == 4);
+        NSE_REQUIRE(bp.plane_codec(0) == nse::BytePlaneCodec::Dense);
+        NSE_REQUIRE(bp.plane_codec(1) == nse::BytePlaneCodec::SparseCSR);
+        NSE_REQUIRE(bp.plane_codec(2) == nse::BytePlaneCodec::ExactLowRank);
+        NSE_REQUIRE(bp.plane_codec(3) == nse::BytePlaneCodec::Constant);
+
+        verify_byteplane_cta_parity(bp, dense_a, {1, 19, 64, 70}, {1, 2, 4}, 606062);
+        // Non-divisible tile_n=37 to stress chunk boundary alignment across stride=4
+        verify_byteplane_cta_parity(bp, dense_a, {19}, {1, 2, 4}, 606063, 31, 13, 37);
+    }
+
+    std::cout << "[PASS] test_fused_byteplane_all_constant_all_dense_sparse_and_lowrank (M=73, N=114/116, K=19, all 4 codecs)\n";
+}
+
+void test_select_fused_byteplane_m_tiles_per_cta_and_errors() {
+    // Edge cases
+    NSE_REQUIRE(nse::select_fused_byteplane_m_tiles_per_cta(0, 64, 16) == 1);
+    NSE_REQUIRE(nse::select_fused_byteplane_m_tiles_per_cta(64, 0, 16) == 1);
+    NSE_REQUIRE(nse::select_fused_byteplane_m_tiles_per_cta(64, 64, 0) == 1);
+    NSE_REQUIRE(nse::select_fused_byteplane_m_tiles_per_cta(2048, 128, 16, 64, 64, 1) == 1);
+    NSE_REQUIRE(nse::select_fused_byteplane_m_tiles_per_cta(4096, 128, 16, 64, 64, 4) == 4);
+
+    // Key hardware profiles (SM-saturation-preserving X_tile reuse):
+    // Orin (16 SMs): 1024x128 -> 32 tiles -> m_tiles=2 (16 CTAs = 1 full wave)
+    NSE_REQUIRE(nse::select_fused_byteplane_m_tiles_per_cta(1024, 128, 16) == 2);
+    // Orin (16 SMs): 2048x128 -> 64 tiles -> m_tiles=4 (16 CTAs = 1 full wave)
+    NSE_REQUIRE(nse::select_fused_byteplane_m_tiles_per_cta(2048, 128, 16) == 4);
+    // A100 (108 SMs): 1024x128 -> 32 tiles < 108 SMs -> m_tiles=1 (no SM starvation)
+    NSE_REQUIRE(nse::select_fused_byteplane_m_tiles_per_cta(1024, 128, 108) == 1);
+
+    // Exhaustive bounds check
+    const std::vector<int32_t> m_vals = {1, 32, 64, 73, 256, 512, 1024, 2048};
+    const std::vector<int32_t> k_vals = {1, 16, 19, 64, 128, 256};
+    const std::vector<int32_t> sm_vals = {1, 16, 108, 132};
+    for (int32_t m : m_vals) {
+        const int32_t max_mt = std::min<int32_t>((m + 63) / 64, 8);
+        for (int32_t k : k_vals) {
+            for (int32_t sm : sm_vals) {
+                const int32_t mt = nse::select_fused_byteplane_m_tiles_per_cta(m, k, sm);
+                NSE_REQUIRE(mt >= 1 && mt <= max_mt);
+            }
+        }
+    }
+
+    // Negative / invalid input rejection
+    nse::BytePlaneMatrix empty_bp;
+    std::vector<int8_t> dummy_x(16, 1);
+    std::vector<int64_t> dummy_y(16, 0);
+    expect_throws([&]() {
+        nse::fused_byteplane_cta_gemm_cpu_sim(empty_bp, dummy_x.data(), 4, dummy_y.data());
+    }, "byteplane empty matrix");
+
+    std::vector<uint8_t> small_a(16 * 16, 0x22);
+    nse::BytePlaneMatrix valid_bp;
+    NSE_REQUIRE(nse::BytePlaneMatrix::try_encode(small_a.data(), 16, 16, valid_bp));
+    expect_throws([&]() {
+        nse::fused_byteplane_cta_gemm_cpu_sim(valid_bp, nullptr, 4, dummy_y.data());
+    }, "byteplane null x");
+    expect_throws([&]() {
+        nse::fused_byteplane_cta_gemm_cpu_sim(valid_bp, dummy_x.data(), 4, nullptr);
+    }, "byteplane null y");
+    expect_throws([&]() {
+        nse::fused_byteplane_cta_gemm_cpu_sim(valid_bp, dummy_x.data(), 0, dummy_y.data());
+    }, "byteplane k <= 0");
+    expect_throws([&]() {
+        nse::fused_byteplane_cta_gemm_cpu_sim(valid_bp, dummy_x.data(), 4, dummy_y.data(), {64, 64, 64, 0});
+    }, "byteplane m_tiles_per_cta <= 0");
+
+    std::cout << "[PASS] test_select_fused_byteplane_m_tiles_per_cta_and_errors\n";
+}
+
 } // namespace
 
 int main() {
@@ -832,6 +1107,9 @@ int main() {
     test_persistent_cta_rational_d3_and_signed_extremes();
     test_persistent_cta_strict_z_projection_decrease();
     test_select_fused_lowrank_m_tiles_per_cta();
-    std::cout << "ALL H8a/H9b FUSED STRUCTURED CTA TESTS PASSED!\n";
+    test_fused_byteplane_mixed_constant_dense_and_stats();
+    test_fused_byteplane_all_constant_all_dense_sparse_and_lowrank();
+    test_select_fused_byteplane_m_tiles_per_cta_and_errors();
+    std::cout << "ALL H8a/H9b/H10b FUSED STRUCTURED CTA TESTS PASSED!\n";
     return 0;
 }
