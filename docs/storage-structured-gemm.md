@@ -102,3 +102,41 @@ At 100 steps, multi-entry LRU already breaks even with Dense-only (**118.78 ms**
   - Subsampled / randomized row-column sketching for RPCA skeleton discovery could cut dense low-rank cold prepare from ~75 ms down to <10 ms.
   - Selective per-handle cache invalidation on `write()` / `erase()` would allow mutating one object without evicting cached plans for unrelated immutable objects.
   - Physical GPU execution and GPU-Native OS shared-memory ring integration remain unverified without hardware.
+
+## 6. Falsifiable Research Record — H7 (Subsampled RPCA + Per-Handle Selective Invalidation + GPU Roofline Sensitivity)
+
+### 6.1 Bottlenecks Targeted (from U6)
+1. **Dense low-rank cold prepare (~72–78 ms)** remained the dominant amortization barrier ($N^* = 268\text{–}328$) because `try_rpca_skeleton` ran full $M \times N$ orthogonal iteration and 3-pass masked ALS across ranks $1\dots 8$ and allocated an $M \times N$ floating-point `L_proj` matrix.
+2. **Whole-cache invalidation on `commit()`** cleared cached plans of all unrelated immutable objects whenever any single mutable object was written, created, granted, revoked, or erased.
+3. **Unquantified GPU crossover & sensitivity**: Needed an explicit multi-profile analytical GPU roofline model sweeping kernel launch latency, sparse bandwidth efficiency, and batch size $K$ to establish where compressed direct GEMM beats Dense INT8 Tensor Cores and where Dense Tensor Cores dominate.
+
+### 6.2 Hypotheses & Decisions (H7a / H7b / H7c)
+- **H7a (Deterministic Subsampled RPCA + Sparse-Pivot Exact Integer Skeleton — `include/nse/exact_lowrank.h`)**:
+  - *Method*: For `rows > 64 || cols > 64`, deterministically extract a strided $m_s \times n_s$ ($48 \times 48$) submatrix, run warm-started RPCA + 3-pass masked ALS strictly on $A_{\text{sub}}$, extend $U_f$ ($M \times r$) and $V_f$ ($N \times r$) against the sampled rows/columns with adaptive inlier refit, build the exact `__int128` Bareiss integer skeleton directly from the $r$ clean pivot rows and $r$ clean pivot columns (never allocating full $M \times N$ `L_proj`), and verify Theorem 1/2 in native overflow-safe `int64_t` arithmetic. Small matrices ($\le 64 \times 64$) retain the exact full-matrix path.
+  - *Decision (D7a)*: **PASS** — `nn_lora_r4_out3_heldout` cold prepare dropped from `77.71 ms` (H6) / `139.96 ms` (H5) to **`7.52 ms`** (**10.33×** vs H6, **18.61×** vs H5; $N^*$: `575 -> 328 -> 26`), `bf16_structured_heldout` dropped to **`15.49 ms`** (`8.12 ms` unthrottled; $N^*$: `710 -> 268 -> 22`, **12.2×** vs H6), `bf16_dense_mantissa_heldout` dropped from `23.44 ms` to **`6.93 ms`** ($N^*$: `188 -> 33`), and `random_incompressible_neg` fallback dropped from `21.95 ms` to **`4.67 ms`** (**4.70×** faster), with **0** route/size/parity regressions across all 26 CTest suites.
+- **H7b (Per-Handle Selective LRU Cache Invalidation — `src/storage.cpp`)**:
+  - *Method*: Tag each `CacheEntry` with `uint64_t handle`. `create()` passes `invalidate_handle = 0` (preserving all existing cached plans); `write()`, `optimize()`, `grant()`, `revoke()`, and `erase()` invalidate **only** entries matching `cap.handle` via `Control::invalidate_handle_cache(handle)`.
+  - *Decision (D7b)*: **PASS** — verified by `test_selective_handle_invalidation()` in `nse_storage_structured_tests` (Release & Debug+ASan/UBSan): mutating, granting, revoking, or erasing mutable handle `M` evicts only `M` while immutable handles `A` and `B` retain 100% cache hits (`reused_preparation() == true`) with exact dense-oracle parity.
+- **H7c (Multi-Profile Hypothetical GPU Roofline & Sensitivity Sweep — `tools/gpu_roofline_sensitivity.py`)**:
+  - *Method*: Analytical GPU roofline model (**explicitly labeled `HYPOTHETICAL_GPU_SIMULATION`**, not physical GPU measurements) sweeping 324 cells across `edge_orin_class`, `datacenter_a100_class`, and `datacenter_h100_class`, `launch_us` $\times\{0.5, 1.0, 2.0\}$, `sparse_bw_eff` $\in\{0.25, 0.50, 0.75\}$, and $K \in \{1, 16, 64, 128\}$ on $256^2$–$1024^2$ matrices.
+  - *Decision (D7c)*: **PASS (honest crossover characterization)** — reveals that on $\le 1024 \times 1024$ matrices (which fit in L2 on A100/H100), 2-kernel routes (`ExactLowRank`, `Dictionary`) are launch-bound (`0/324` wins vs Dense Tensor Cores) unless fused into 1 kernel or scaled to larger matrices; `Direct` scalar CUDA decode wins only `18/324` (`5.6%`, Orin $K=1$ bandwidth-bound); `SparseCSR` wins `255/324` (`78.7%`, up to `1.40×` on Orin $K=1$ and `1.26×` on A100 $K=64$); single-kernel `BytePlane` (keeping dense mantissa on Tensor Cores) maintains `324/324` (`1.01×–1.35×`).
+
+### 6.3 Measured CPU Progression: H5 → H6 → H7 (`docs/storage-structured-eval.json`, Release, $K=16$, 100 hot calls)
+
+> **Measurement Boundary**: All timings below are **CPU-measured x86_64** end-to-end `StorageService::submit_gemm` + 3-phase `ComputeJob::step()` wall times. They are **not** physical GPU measurements.
+
+| Held-Out Dataset ($256 \times 256$) | Route | H5 Cold (ms) | H6 Cold (ms) | H7 Cold (ms) | H5→H7 Cold Speedup | H5 $N^*$ | H6 $N^*$ | H7 $N^*$ | H7 Hot Spd vs Dense |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `bf16_dense_mantissa_heldout` | `BytePlane` | 22.334 | 23.437 | **6.927** | **3.22×** | 161 | 188 | **33** | 1.86× |
+| `bf16_structured_heldout` | `ExactLowRank` | 181.475 | 72.127 | **15.494** | **11.71×** | 710 | 268 | **22** | 15.47× |
+| `int32_structured_heldout` | `SparseCSR` | 144.917 | 4.763 | **4.639** | **31.24×** | 596 | 9 | **9** | 18.86× |
+| `nn_lora_r4_out3_heldout` | `ExactLowRank` | 139.955 | 77.713 | **7.520** | **18.61×** | 575 | 328 | **26** | 12.06× |
+| `nn_pruned_98_heldout` | `SparseCSR` | 217.146 | 4.713 | **4.423** | **49.10×** | 857 | 9 | **8** | 32.62× |
+| `random_incompressible_neg` | `Dense` | 21.297 | 21.950 | **4.675** | **4.56×** | N/A | N/A | N/A | 1.00× |
+
+- **4-Layer Interleaved Inference (4 layers × 100 steps = 400 calls, $K=16$, including all 4 cold prepares)**:
+  - Multi-entry LRU dropped from **118.78 ms** (H6, `1.01×` vs Dense) to **`47.26 ms`** (H7, **`2.45×` faster than Dense-only `115.86 ms`**, **`48.24×` faster than single-slot thrashing `2,279.99 ms`**, **396/396** hot hits, 219,067 B cache footprint).
+
+### 6.4 Remaining Counter-Hypotheses & Uncertainties (C7 / U7)
+- **C7**: Subsampled $48 \times 48$ RPCA assumes sparse outliers are distributed broadly enough that the strided $48 \times 48$ submatrix retains full rank $r$ and clean inlier majority; adversarially concentrating outliers exclusively on the strided rows/columns can cause subsampled RPCA to miss the low-rank subspace and safely fall back to `SparseCSR`/`Dense` (preserving exactness, losing compression).
+- **U7**: The H7c GPU roofline model confirms that achieving physical GPU speedups for `ExactLowRank` on $\le 1024^2$ matrices requires **1-kernel fused CUDA execution** (keeping $Z = V^T X$ in shared memory/registers) rather than 2 separate kernel launches; physical GPU validation remains tracked under Issue #1.

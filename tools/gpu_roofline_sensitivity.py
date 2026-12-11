@@ -1,0 +1,622 @@
+#!/usr/bin/env python3
+"""
+H7c: Multi-Profile Hypothetical GPU Roofline & Sensitivity Evaluator.
+
+IMPORTANT: ALL NUMBERS PRODUCED BY THIS SCRIPT ARE HYPOTHETICAL_GPU_SIMULATION
+ANALYTICAL ESTIMATES. They are NOT physical GPU hardware measurements.
+
+Models hypothetical GPU INT8 GEMM performance for all 6 Neural Storage Engine
+structured routes (SparseCSR, ExactLowRank, BytePlane, Direct, Dictionary,
+Dense) across 3 hardware profiles, 3 matrix sizes, 5 batch widths, and a
+3-dimensional sensitivity sweep (launch overhead, sparse bandwidth efficiency,
+and batch width K) to identify honest Pareto frontiers and crossover points
+between compressed direct GEMM and dense INT8 Tensor Core GEMM.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any, Dict, List, Tuple
+
+SIMULATION_LABEL = "HYPOTHETICAL_GPU_SIMULATION"
+
+ROUTES = [
+    "SparseCSR",
+    "ExactLowRank",
+    "BytePlane",
+    "Direct",
+    "Dictionary",
+    "Dense",
+]
+
+MATRIX_SIZES = [(256, 256), (512, 512), (1024, 1024)]
+DEFAULT_K_VALUES = [1, 8, 16, 64, 128]
+SWEEP_LAUNCH_MULTIPLIERS = [0.5, 1.0, 2.0]
+SWEEP_SPARSE_BW_EFFS = [0.25, 0.50, 0.75]
+SWEEP_K_VALUES = [1, 16, 64, 128]
+
+
+@dataclass(frozen=True)
+class HardwareProfile:
+    name: str
+    hbm_bw_gbps: float          # Peak HBM / LPDDR bandwidth (GB/s)
+    l2_bw_gbps: float           # Peak L2 cache bandwidth (GB/s)
+    l2_size_mb: float           # L2 cache capacity (MiB)
+    tensor_int8_tops: float     # Peak INT8 Tensor Core throughput (TOPS)
+    cuda_int8_tops: float       # Peak scalar/DP4A CUDA Core INT8 throughput (TOPS)
+    launch_us: float            # Baseline single kernel launch overhead (us)
+    sync_us: float              # Inter-kernel / stream sync overhead (us)
+    sm_count: int               # Number of Streaming Multiprocessors
+
+
+HARDWARE_PROFILES: Dict[str, HardwareProfile] = {
+    "edge_orin_class": HardwareProfile(
+        name="edge_orin_class",
+        hbm_bw_gbps=204.0,
+        l2_bw_gbps=750.0,
+        l2_size_mb=4.0,
+        tensor_int8_tops=100.0,
+        cuda_int8_tops=6.4,
+        launch_us=12.0,
+        sync_us=4.0,
+        sm_count=16,
+    ),
+    "datacenter_a100_class": HardwareProfile(
+        name="datacenter_a100_class",
+        hbm_bw_gbps=2039.0,
+        l2_bw_gbps=4800.0,
+        l2_size_mb=40.0,
+        tensor_int8_tops=624.0,
+        cuda_int8_tops=39.0,
+        launch_us=5.0,
+        sync_us=2.0,
+        sm_count=108,
+    ),
+    "datacenter_h100_class": HardwareProfile(
+        name="datacenter_h100_class",
+        hbm_bw_gbps=3350.0,
+        l2_bw_gbps=8500.0,
+        l2_size_mb=50.0,
+        tensor_int8_tops=1979.0,
+        cuda_int8_tops=134.0,
+        launch_us=3.5,
+        sync_us=1.5,
+        sm_count=132,
+    ),
+}
+
+
+@dataclass(frozen=True)
+class RouteWorkloadAssumptions:
+    """Canonical structural compression assumptions for each route."""
+    sparse_density: float = 0.05          # 95% zeros -> 5% NNZ for SparseCSR
+    lowrank_rank: int = 8                 # Exact rank-8 factorization
+    lowrank_residual_density: float = 0.005  # 0.5% sparse residual
+    byteplane_dense_frac: float = 0.50    # 50% low-byte mantissa, 50% constant/sparse exp
+    direct_payload_ratio: float = 0.25    # 4x compressed coordinate-model payload
+    dict_unique_row_ratio: float = 0.125  # 1/8 unique rows (8x row deduplication)
+
+
+def _tensor_core_k_efficiency(k: int) -> float:
+    """
+    INT8 Tensor Core MMA tiles (e.g. m16n8k32) lose efficiency when batch
+    width K is smaller than the native N-tile width, and ramp up smoothly
+    with K due to better register tiling and pipeline fill.
+    """
+    if k <= 1:
+        return 0.08
+    if k <= 4:
+        return 0.22
+    if k <= 8:
+        return 0.42
+    if k <= 16:
+        return 0.65
+    if k <= 32:
+        return 0.78
+    if k <= 64:
+        return 0.86
+    return 0.92
+
+
+def _sm_wave_occupancy(rows: int, k: int, sm_count: int, tile_m: int, tile_n: int,
+                       reg_smem_pressure_factor: float) -> float:
+    """
+    Estimate effective warp/SM occupancy from grid tile parallelism vs SM count,
+    derated by register and shared-memory pressure.
+    """
+    tiles_m = max(1, math.ceil(rows / tile_m))
+    tiles_n = max(1, math.ceil(k / tile_n))
+    total_blocks = tiles_m * tiles_n
+    # Parallelism utilization across SMs (accounts for tail wave quantization)
+    waves = total_blocks / float(sm_count)
+    if waves < 1.0:
+        grid_occ = max(0.10, waves)
+    else:
+        grid_occ = waves / math.ceil(waves)
+        grid_occ = 0.55 + 0.45 * grid_occ
+    return max(0.08, min(1.0, grid_occ * reg_smem_pressure_factor))
+
+
+def _estimate_l2_hit_rate(working_set_bytes: float, l2_size_mb: float,
+                          locality_factor: float) -> float:
+    """
+    Estimate L2 cache hit rate from working set size relative to L2 capacity
+    and route-specific spatial/temporal locality.
+    """
+    l2_bytes = l2_size_mb * 1024.0 * 1024.0
+    if working_set_bytes <= 0.25 * l2_bytes:
+        capacity_factor = 0.90
+    elif working_set_bytes <= 0.75 * l2_bytes:
+        capacity_factor = 0.72
+    elif working_set_bytes <= 1.5 * l2_bytes:
+        capacity_factor = 0.45
+    else:
+        capacity_factor = 0.20
+    return max(0.05, min(0.92, capacity_factor * locality_factor))
+
+
+def simulate_route(
+    profile: HardwareProfile,
+    route: str,
+    rows: int,
+    cols: int,
+    k: int,
+    launch_mult: float = 1.0,
+    sparse_bw_efficiency: float = 0.50,
+    assumptions: RouteWorkloadAssumptions = RouteWorkloadAssumptions(),
+) -> Dict[str, Any]:
+    """
+    Simulate one (profile, route, R, C, K) point under the hypothetical GPU
+    roofline model.
+    """
+    dense_macs = float(rows * cols * k)
+    x_bytes = float(cols * k)          # INT8 input X
+    y_bytes = float(rows * k * 4)      # INT32 output Y
+    dense_a_bytes = float(rows * cols) # INT8 matrix A
+
+    launch_us = profile.launch_us * launch_mult
+    sync_us = profile.sync_us * launch_mult
+
+    if route == "Dense":
+        a_bytes = dense_a_bytes
+        total_bytes = a_bytes + x_bytes + y_bytes
+        total_ops = 2.0 * dense_macs
+        num_kernels = 1
+        num_syncs = 0
+        bw_eff = 0.85
+        locality = 0.85
+        reg_smem_factor = 0.92
+        occ = _sm_wave_occupancy(rows, k, profile.sm_count, 64, 64, reg_smem_factor)
+        peak_tops = profile.tensor_int8_tops * _tensor_core_k_efficiency(k)
+        uses_tensor_cores = True
+        working_set = a_bytes + x_bytes
+
+    elif route == "SparseCSR":
+        nnz = max(1.0, rows * cols * assumptions.sparse_density)
+        # 1 B value + 2 B uint16 col index + 4 B row_ptr per row
+        a_bytes = nnz * 3.0 + (rows + 1) * 4.0
+        # Indirect irregular access into X multiplies effective X traffic
+        eff_x_bytes = min(nnz * k, x_bytes * 2.5)
+        total_bytes = a_bytes + eff_x_bytes + y_bytes
+        total_ops = 2.0 * nnz * k
+        num_kernels = 1
+        num_syncs = 0
+        bw_eff = sparse_bw_efficiency
+        locality = 0.55
+        reg_smem_factor = 0.78
+        occ = _sm_wave_occupancy(rows, k, profile.sm_count, 32, 16, reg_smem_factor)
+        peak_tops = profile.cuda_int8_tops * 0.75
+        uses_tensor_cores = False
+        working_set = a_bytes + x_bytes
+
+    elif route == "ExactLowRank":
+        r = min(assumptions.lowrank_rank, rows, cols)
+        nnz_res = max(0.0, rows * cols * assumptions.lowrank_residual_density)
+        u_bytes = float(rows * r)
+        v_bytes = float(r * cols)
+        z_bytes = float(r * k * 4)  # intermediate Z = V*X (INT32)
+        res_bytes = nnz_res * 3.0 + (rows + 1) * 4.0
+        a_bytes = u_bytes + v_bytes + res_bytes
+        # Stage 1 reads V, X, writes Z; Stage 2 reads U, Z, residual, X (cached), writes Y
+        total_bytes = v_bytes + x_bytes + 2.0 * z_bytes + u_bytes + res_bytes + y_bytes
+        lowrank_ops = 2.0 * (r * cols * k + rows * r * k)
+        res_ops = 2.0 * nnz_res * k
+        total_ops = lowrank_ops + res_ops
+        num_kernels = 2
+        num_syncs = 1
+        # Mostly dense U/V traffic with tiny sparse residual tail
+        bw_eff = 0.72 * 0.85 + 0.15 * sparse_bw_efficiency
+        locality = 0.88
+        reg_smem_factor = 0.85
+        occ = _sm_wave_occupancy(rows, k, profile.sm_count, 32, 32, reg_smem_factor)
+        # Low-rank factors use Tensor Cores when K >= 8; residual uses CUDA cores
+        lr_tops = (profile.tensor_int8_tops * _tensor_core_k_efficiency(k) * 0.65
+                   if k >= 8 else profile.cuda_int8_tops * 0.85)
+        res_tops = profile.cuda_int8_tops * 0.70
+        # Weighted harmonic peak TOPS across low-rank and residual ops
+        peak_tops = total_ops / (lowrank_ops / lr_tops + max(res_ops, 1.0) / res_tops)
+        uses_tensor_cores = k >= 8
+        working_set = a_bytes + x_bytes + z_bytes
+
+    elif route == "BytePlane":
+        # Low-byte dense plane (50% of columns) + constant/sparse high-byte plane
+        low_bytes = dense_a_bytes * assumptions.byteplane_dense_frac
+        high_bytes = dense_a_bytes * 0.04  # compact high-byte metadata/residuals
+        a_bytes = low_bytes + high_bytes
+        total_bytes = a_bytes + x_bytes + y_bytes
+        low_ops = 2.0 * dense_macs * assumptions.byteplane_dense_frac
+        high_ops = 2.0 * (cols * k * 0.5 + rows * k)  # shared high-byte reduction
+        total_ops = low_ops + high_ops
+        num_kernels = 1
+        num_syncs = 0
+        bw_eff = 0.78  # slight strided-pack overhead vs flat dense
+        locality = 0.82
+        reg_smem_factor = 0.80  # extra registers for byte-plane unpacking/combining
+        occ = _sm_wave_occupancy(rows, k, profile.sm_count, 64, 32, reg_smem_factor)
+        low_tops = profile.tensor_int8_tops * _tensor_core_k_efficiency(k) * 0.82
+        high_tops = profile.cuda_int8_tops * 0.85
+        peak_tops = total_ops / (low_ops / low_tops + high_ops / high_tops)
+        uses_tensor_cores = True
+        working_set = a_bytes + x_bytes
+
+    elif route == "Direct":
+        # Coordinate-model neural pages: compressed payload + on-the-fly decode in registers
+        a_bytes = dense_a_bytes * assumptions.direct_payload_ratio
+        total_bytes = a_bytes + x_bytes + y_bytes
+        # MACs + ~2.5 scalar decode ops per element of A
+        decode_ops = 2.5 * float(rows * cols)
+        mac_ops = 2.0 * dense_macs
+        total_ops = decode_ops + mac_ops
+        num_kernels = 1
+        num_syncs = 0
+        bw_eff = 0.68
+        locality = 0.70
+        reg_smem_factor = 0.62  # high register + SMEM pressure for inline model eval
+        occ = _sm_wave_occupancy(rows, k, profile.sm_count, 32, 16, reg_smem_factor)
+        peak_tops = profile.cuda_int8_tops * 0.72
+        uses_tensor_cores = False
+        working_set = a_bytes + x_bytes
+
+    elif route == "Dictionary":
+        unique_rows = max(1, int(round(rows * assumptions.dict_unique_row_ratio)))
+        a_uniq_bytes = float(unique_rows * cols)
+        row_map_bytes = float(rows * 4)
+        y_uniq_bytes = float(unique_rows * k * 4)
+        a_bytes = a_uniq_bytes + row_map_bytes
+        # Stage 1: unique-row GEMM (reads A_uniq, X; writes Y_uniq)
+        # Stage 2: gather Y_uniq -> Y (reads row_map + Y_uniq; writes Y)
+        total_bytes = a_uniq_bytes + x_bytes + 2.0 * y_uniq_bytes + row_map_bytes + y_bytes
+        total_ops = 2.0 * float(unique_rows * cols * k)
+        num_kernels = 2
+        num_syncs = 1
+        bw_eff = 0.80
+        locality = 0.86
+        reg_smem_factor = 0.88
+        occ = _sm_wave_occupancy(unique_rows, k, profile.sm_count, 32, 32, reg_smem_factor)
+        peak_tops = profile.tensor_int8_tops * _tensor_core_k_efficiency(k) * 0.88
+        uses_tensor_cores = True
+        working_set = a_bytes + x_bytes + y_uniq_bytes
+
+    else:
+        raise ValueError(f"Unknown route: {route}")
+
+    l2_hit_rate = _estimate_l2_hit_rate(working_set, profile.l2_size_mb, locality)
+    hbm_bytes = total_bytes * (1.0 - l2_hit_rate)
+    l2_bytes = total_bytes * l2_hit_rate
+
+    eff_hbm_bw_gbps = max(1e-6, profile.hbm_bw_gbps * bw_eff)
+    eff_l2_bw_gbps = max(1e-6, profile.l2_bw_gbps * bw_eff)
+    # Time in microseconds: bytes / (GB/s) * 1e-3 = us (since 1 GB/s = 1e9 B/s = 1e3 B/us)
+    mem_time_us = (hbm_bytes / (eff_hbm_bw_gbps * 1e3)) + (l2_bytes / (eff_l2_bw_gbps * 1e3))
+
+    eff_peak_tops = max(1e-6, peak_tops * occ)
+    # 1 TOPS = 1e12 ops/s = 1e6 ops/us
+    compute_time_us = total_ops / (eff_peak_tops * 1e6)
+
+    overhead_us = num_kernels * launch_us + num_syncs * sync_us
+    kernel_body_us = max(mem_time_us, compute_time_us)
+    total_time_us = overhead_us + kernel_body_us
+
+    if overhead_us >= kernel_body_us:
+        bottleneck = "launch_sync_bound"
+    elif mem_time_us >= compute_time_us:
+        bottleneck = "memory_bound"
+    else:
+        bottleneck = "compute_bound"
+
+    return {
+        "simulation_label": SIMULATION_LABEL,
+        "profile": profile.name,
+        "route": route,
+        "rows": rows,
+        "cols": cols,
+        "k": k,
+        "launch_mult": launch_mult,
+        "sparse_bw_efficiency": sparse_bw_efficiency,
+        "uses_tensor_cores": uses_tensor_cores,
+        "num_kernels": num_kernels,
+        "num_syncs": num_syncs,
+        "a_stored_bytes": int(round(a_bytes)),
+        "total_bytes": int(round(total_bytes)),
+        "total_ops": int(round(total_ops)),
+        "l2_hit_rate": round(l2_hit_rate, 4),
+        "occupancy": round(occ, 4),
+        "reg_smem_pressure_factor": round(reg_smem_factor, 4),
+        "overhead_us": round(overhead_us, 4),
+        "mem_time_us": round(mem_time_us, 4),
+        "compute_time_us": round(compute_time_us, 4),
+        "total_time_us": round(total_time_us, 4),
+        "bottleneck": bottleneck,
+        "effective_tops": round((total_ops / (total_time_us * 1e6)), 4),
+        "effective_bw_gbps": round((total_bytes / (total_time_us * 1e3)), 2),
+        "arithmetic_intensity": round(total_ops / max(total_bytes, 1.0), 3),
+    }
+
+
+def run_baseline_grid() -> List[Dict[str, Any]]:
+    """Run all 3 profiles x 3 sizes x 5 K values x 6 routes at nominal settings."""
+    results: List[Dict[str, Any]] = []
+    for profile in HARDWARE_PROFILES.values():
+        for rows, cols in MATRIX_SIZES:
+            for k in DEFAULT_K_VALUES:
+                dense_rec = simulate_route(profile, "Dense", rows, cols, k)
+                dense_us = dense_rec["total_time_us"]
+                for route in ROUTES:
+                    rec = (dense_rec if route == "Dense"
+                           else simulate_route(profile, route, rows, cols, k))
+                    rec["speedup_vs_dense"] = round(dense_us / rec["total_time_us"], 3)
+                    results.append(rec)
+    return results
+
+
+def run_sensitivity_sweep() -> Dict[str, Any]:
+    """
+    Sweep launch_us (x0.5, x1.0, x2.0), sparse_bw_efficiency (0.25, 0.50, 0.75),
+    and batch_K (1, 16, 64, 128) across all profiles and matrix sizes.
+    Compute honest Pareto & crossover analysis showing where compressed direct
+    GEMM beats dense Tensor Cores and where dense Tensor Cores win.
+    """
+    sweep_rows: List[Dict[str, Any]] = []
+    compressed_routes = [r for r in ROUTES if r != "Dense"]
+
+    # Track per-route win counts vs Dense across all sweep cells
+    wins_vs_dense: Dict[str, int] = {r: 0 for r in compressed_routes}
+    total_cells = 0
+
+    # Track crossover summary by (profile, matrix_size, k) at nominal launch & sparse_bw
+    crossover_points: List[Dict[str, Any]] = []
+
+    for profile in HARDWARE_PROFILES.values():
+        for rows, cols in MATRIX_SIZES:
+            for k in SWEEP_K_VALUES:
+                for launch_mult in SWEEP_LAUNCH_MULTIPLIERS:
+                    for sparse_bw_eff in SWEEP_SPARSE_BW_EFFS:
+                        total_cells += 1
+                        dense_rec = simulate_route(
+                            profile, "Dense", rows, cols, k,
+                            launch_mult=launch_mult,
+                            sparse_bw_efficiency=sparse_bw_eff,
+                        )
+                        dense_us = dense_rec["total_time_us"]
+                        route_speedups: Dict[str, float] = {}
+                        best_route = "Dense"
+                        best_us = dense_us
+                        for route in compressed_routes:
+                            rec = simulate_route(
+                                profile, route, rows, cols, k,
+                                launch_mult=launch_mult,
+                                sparse_bw_efficiency=sparse_bw_eff,
+                            )
+                            sp = round(dense_us / rec["total_time_us"], 3)
+                            route_speedups[route] = sp
+                            if rec["total_time_us"] < dense_us:
+                                wins_vs_dense[route] += 1
+                            if rec["total_time_us"] < best_us:
+                                best_us = rec["total_time_us"]
+                                best_route = route
+
+                        cell = {
+                            "simulation_label": SIMULATION_LABEL,
+                            "profile": profile.name,
+                            "shape": f"{rows}x{cols}",
+                            "k": k,
+                            "launch_mult": launch_mult,
+                            "sparse_bw_efficiency": sparse_bw_eff,
+                            "dense_us": dense_us,
+                            "dense_bottleneck": dense_rec["bottleneck"],
+                            "best_route": best_route,
+                            "best_us": round(best_us, 4),
+                            "best_speedup_vs_dense": round(dense_us / best_us, 3),
+                            "speedups_vs_dense": route_speedups,
+                        }
+                        sweep_rows.append(cell)
+
+                        if launch_mult == 1.0 and sparse_bw_eff == 0.50:
+                            beating_dense = [r for r, sp in route_speedups.items() if sp > 1.0]
+                            losing_to_dense = [r for r, sp in route_speedups.items() if sp <= 1.0]
+                            crossover_points.append({
+                                "profile": profile.name,
+                                "shape": f"{rows}x{cols}",
+                                "k": k,
+                                "dense_us": dense_us,
+                                "best_route": best_route,
+                                "best_speedup_vs_dense": round(dense_us / best_us, 3),
+                                "routes_beating_dense": beating_dense,
+                                "routes_losing_to_dense": losing_to_dense,
+                            })
+
+    # Pareto frontier summary: for each (profile, route), find the max K where
+    # it still beats Dense at 1024x1024 under nominal settings, and its min/max speedup.
+    pareto_summary: List[Dict[str, Any]] = []
+    for profile in HARDWARE_PROFILES.values():
+        for route in compressed_routes:
+            matching = [
+                row for row in sweep_rows
+                if row["profile"] == profile.name and row["shape"] == "1024x1024"
+            ]
+            sps = [row["speedups_vs_dense"][route] for row in matching]
+            win_ks = sorted({
+                row["k"] for row in matching
+                if row["launch_mult"] == 1.0 and row["sparse_bw_efficiency"] == 0.50
+                and row["speedups_vs_dense"][route] > 1.0
+            })
+            lose_ks = sorted({
+                row["k"] for row in matching
+                if row["launch_mult"] == 1.0 and row["sparse_bw_efficiency"] == 0.50
+                and row["speedups_vs_dense"][route] <= 1.0
+            })
+            pareto_summary.append({
+                "profile": profile.name,
+                "route": route,
+                "shape": "1024x1024",
+                "min_speedup_vs_dense": min(sps),
+                "max_speedup_vs_dense": max(sps),
+                "nominal_winning_K": win_ks,
+                "nominal_losing_K": lose_ks,
+            })
+
+    return {
+        "simulation_label": SIMULATION_LABEL,
+        "total_sweep_cells": total_cells,
+        "win_counts_vs_dense": wins_vs_dense,
+        "win_rates_vs_dense": {
+            r: round(cnt / float(total_cells), 4) for r, cnt in wins_vs_dense.items()
+        },
+        "nominal_crossover_points": crossover_points,
+        "pareto_1024_summary": pareto_summary,
+        "cells": sweep_rows,
+    }
+
+
+def format_markdown_summary(
+    baseline: List[Dict[str, Any]],
+    sensitivity: Dict[str, Any],
+) -> str:
+    lines: List[str] = []
+    lines.append(f"# [{SIMULATION_LABEL}] GPU Roofline & Sensitivity Evaluator (H7c)")
+    lines.append("")
+    lines.append(
+        "> **Disclaimer (`HYPOTHETICAL_GPU_SIMULATION`)**: All latencies, "
+        "speedups, and crossover points below are analytical roofline model "
+        "estimates, NOT physical GPU hardware measurements."
+    )
+    lines.append("")
+    lines.append("## 1. Baseline Speedup vs Dense INT8 Tensor Core GEMM (1024x1024, nominal launch=1.0x, sparse_bw=0.50)")
+    lines.append("")
+    lines.append("| Profile | K | Dense (us) | SparseCSR | ExactLowRank | BytePlane | Direct | Dictionary | Winner |")
+    lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---|")
+
+    # Index baseline by (profile, rows, cols, k, route)
+    idx: Dict[Tuple[str, int, int, int, str], Dict[str, Any]] = {
+        (r["profile"], r["rows"], r["cols"], r["k"], r["route"]): r
+        for r in baseline
+    }
+    for pname in HARDWARE_PROFILES:
+        for k in DEFAULT_K_VALUES:
+            d = idx[(pname, 1024, 1024, k, "Dense")]
+            vals = {}
+            best_r, best_sp = "Dense", 1.0
+            for rt in ["SparseCSR", "ExactLowRank", "BytePlane", "Direct", "Dictionary"]:
+                sp = idx[(pname, 1024, 1024, k, rt)]["speedup_vs_dense"]
+                vals[rt] = sp
+                if sp > best_sp:
+                    best_sp = sp
+                    best_r = rt
+            lines.append(
+                f"| {pname} | {k} | {d['total_time_us']:.2f} | "
+                f"{vals['SparseCSR']:.2f}x | {vals['ExactLowRank']:.2f}x | "
+                f"{vals['BytePlane']:.2f}x | {vals['Direct']:.2f}x | "
+                f"{vals['Dictionary']:.2f}x | {best_r} ({best_sp:.2f}x) |"
+            )
+
+    lines.append("")
+    lines.append("## 2. Sensitivity Sweep Win Rates vs Dense Tensor Cores (324 total cells)")
+    lines.append("")
+    lines.append("| Route | Cells Beating Dense | Win Rate | 1024x1024 Orin Win K | 1024x1024 A100 Win K | 1024x1024 H100 Win K |")
+    lines.append("|---|---:|---:|---|---|---|")
+
+    pareto_idx = {
+        (p["profile"], p["route"]): p for p in sensitivity["pareto_1024_summary"]
+    }
+    total_cells = sensitivity["total_sweep_cells"]
+    for rt in ["SparseCSR", "ExactLowRank", "BytePlane", "Direct", "Dictionary"]:
+        wins = sensitivity["win_counts_vs_dense"][rt]
+        rate = sensitivity["win_rates_vs_dense"][rt] * 100.0
+        orin_k = pareto_idx[("edge_orin_class", rt)]["nominal_winning_K"]
+        a100_k = pareto_idx[("datacenter_a100_class", rt)]["nominal_winning_K"]
+        h100_k = pareto_idx[("datacenter_h100_class", rt)]["nominal_winning_K"]
+        lines.append(
+            f"| {rt} | {wins}/{total_cells} | {rate:.1f}% | "
+            f"{orin_k or 'none'} | {a100_k or 'none'} | {h100_k or 'none'} |"
+        )
+
+    lines.append("")
+    lines.append("## 3. Launch & Sparse-BW Sensitivity Snapshot (1024x1024, K=1 vs K=128)")
+    lines.append("")
+    lines.append("| Profile | K | launch_mult | sparse_bw_eff | Dense (us) | SparseCSR | Direct | BytePlane | Best Route |")
+    lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---|")
+    for cell in sensitivity["cells"]:
+        if cell["shape"] == "1024x1024" and cell["k"] in (1, 128) and (
+            (cell["launch_mult"] == 0.5 and cell["sparse_bw_efficiency"] == 0.75)
+            or (cell["launch_mult"] == 2.0 and cell["sparse_bw_efficiency"] == 0.25)
+        ):
+            sps = cell["speedups_vs_dense"]
+            lines.append(
+                f"| {cell['profile']} | {cell['k']} | {cell['launch_mult']:.1f}x | "
+                f"{cell['sparse_bw_efficiency']:.2f} | {cell['dense_us']:.2f} | "
+                f"{sps['SparseCSR']:.2f}x | {sps['Direct']:.2f}x | "
+                f"{sps['BytePlane']:.2f}x | {cell['best_route']} ({cell['best_speedup_vs_dense']:.2f}x) |"
+            )
+
+    return "\n".join(lines)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description=f"[{SIMULATION_LABEL}] Multi-Profile Hypothetical GPU Roofline & Sensitivity Evaluator"
+    )
+    parser.add_argument(
+        "--json",
+        type=str,
+        default="",
+        help="Optional output path to write full JSON simulation report",
+    )
+    args = parser.parse_args()
+
+    baseline = run_baseline_grid()
+    sensitivity = run_sensitivity_sweep()
+
+    report = {
+        "simulation_label": SIMULATION_LABEL,
+        "disclaimer": (
+            "HYPOTHETICAL_GPU_SIMULATION: analytical roofline and sensitivity "
+            "model estimates only; not physical GPU hardware measurements."
+        ),
+        "hardware_profiles": {k: asdict(v) for k, v in HARDWARE_PROFILES.items()},
+        "workload_assumptions": asdict(RouteWorkloadAssumptions()),
+        "matrix_sizes": [f"{r}x{c}" for r, c in MATRIX_SIZES],
+        "baseline_k_values": DEFAULT_K_VALUES,
+        "sweep_parameters": {
+            "launch_multipliers": SWEEP_LAUNCH_MULTIPLIERS,
+            "sparse_bw_efficiencies": SWEEP_SPARSE_BW_EFFS,
+            "batch_k": SWEEP_K_VALUES,
+        },
+        "baseline_grid": baseline,
+        "sensitivity_sweep": sensitivity,
+    }
+
+    if args.json:
+        out_path = Path(args.json)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+
+    print(format_markdown_summary(baseline, sensitivity))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
