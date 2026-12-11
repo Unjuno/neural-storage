@@ -43,12 +43,30 @@ NSE_HD inline uint32_t p_one(const Model& model, const uint8_t* data, uint32_t i
     return score < 1 ? 1u : score > 4095 ? 4095u : uint32_t(score);
 }
 NSE_HD inline uint32_t crc32(const uint8_t* data, uint32_t n) {
+#ifdef __CUDA_ARCH__
     uint32_t c = 0xffffffffu;
     for (uint32_t i=0;i<n;++i) {
         c ^= data[i];
         for (int j=0;j<8;++j) c = (c >> 1) ^ (0xedb88320u & (0u - (c & 1u)));
     }
     return ~c;
+#else
+    static const struct Crc32Table {
+        uint32_t t[256];
+        constexpr Crc32Table() : t{} {
+            for (uint32_t i = 0; i < 256; ++i) {
+                uint32_t c = i;
+                for (int j = 0; j < 8; ++j) c = (c >> 1) ^ (0xedb88320u & (0u - (c & 1u)));
+                t[i] = c;
+            }
+        }
+    } kTable;
+    uint32_t c = 0xffffffffu;
+    for (uint32_t i = 0; i < n; ++i) {
+        c = (c >> 8) ^ kTable.t[(c ^ data[i]) & 0xffu];
+    }
+    return ~c;
+#endif
 }
 NSE_HD inline void raw_copy(const uint8_t* in, uint8_t* out, uint32_t n, PageMeta& meta) {
     for (uint32_t i=0;i<n;++i) out[i]=in[i];

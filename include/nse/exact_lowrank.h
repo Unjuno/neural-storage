@@ -854,6 +854,219 @@ public:
         return LowRankDescriptor{base, base + u_sz, rp_off, ci_off, ci_off + ci_sz, rank_, uint32_t(res_values_.size())};
     }
 
+    // Incrementally patch the exact sparse residual R in-place while preserving
+    // exact integer factors (U, V, D): R[r, c] += to_i8(new_val) - to_i8(old_val).
+    // Returns false without mutating *this if the patched residual would exceed
+    // max_residual_nnz (or int16 residual range), allowing callers to fall back
+    // cleanly to cold re-prepare.
+    bool try_patch_entries(const std::vector<PatchEntry>& diffs, size_t max_residual_nnz) {
+        if (!rows_ || !cols_ || !rank_) return false;
+        const uint64_t hard_cap = std::min<uint64_t>(max_residual_nnz, (uint64_t(rows_) * cols_) / 2);
+        if (diffs.empty()) return res_values_.size() <= hard_cap;
+
+        struct Delta {
+            uint32_t row;
+            uint32_t col;
+            int32_t diff;
+        };
+        std::vector<Delta> sorted;
+        sorted.reserve(diffs.size());
+        for (const auto& d : diffs) {
+            if (d.row >= rows_ || d.col >= cols_) return false;
+            const int32_t delta = int32_t(struct_detail::to_i8(d.new_val)) - int32_t(struct_detail::to_i8(d.old_val));
+            if (delta != 0) sorted.push_back({d.row, d.col, delta});
+        }
+        if (sorted.empty()) return res_values_.size() <= hard_cap;
+
+        std::sort(sorted.begin(), sorted.end(), [](const Delta& a, const Delta& b) {
+            return std::tie(a.row, a.col) < std::tie(b.row, b.col);
+        });
+        std::vector<Delta> merged;
+        merged.reserve(sorted.size());
+        for (const auto& d : sorted) {
+            if (!merged.empty() && merged.back().row == d.row && merged.back().col == d.col) {
+                merged.back().diff += d.diff;
+            } else {
+                merged.push_back(d);
+            }
+        }
+        merged.erase(std::remove_if(merged.begin(), merged.end(),
+                                    [](const Delta& d) { return d.diff == 0; }),
+                     merged.end());
+        if (merged.empty()) return res_values_.size() <= hard_cap;
+
+        const bool has_res = !res_values_.empty();
+        struct PatchedRow {
+            uint32_t row = 0;
+            std::vector<uint32_t> cols;
+            std::vector<int16_t> vals;
+        };
+        std::vector<PatchedRow> touched;
+        int64_t nnz_delta = 0;
+        bool structural_change = !has_res;
+
+        size_t idx = 0;
+        while (idx < merged.size()) {
+            const uint32_t r = merged[idx].row;
+            size_t end_idx = idx;
+            while (end_idx < merged.size() && merged[end_idx].row == r) ++end_idx;
+
+            const uint32_t r_begin = has_res ? res_row_ptr_[r] : 0u;
+            const uint32_t r_end = has_res ? res_row_ptr_[size_t(r) + 1] : 0u;
+            const uint32_t old_len = r_end - r_begin;
+
+            PatchedRow pr;
+            pr.row = r;
+            pr.cols.reserve(old_len + (end_idx - idx));
+            pr.vals.reserve(old_len + (end_idx - idx));
+
+            uint32_t p = r_begin;
+            size_t d = idx;
+            while (p < r_end && d < end_idx) {
+                const uint32_t c_old = res_col_idx_[p];
+                const uint32_t c_new = merged[d].col;
+                if (c_old < c_new) {
+                    pr.cols.push_back(c_old);
+                    pr.vals.push_back(res_values_[p]);
+                    ++p;
+                } else if (c_new < c_old) {
+                    const int32_t nv = merged[d].diff;
+                    if (nv < -32767 || nv > 32767) return false;
+                    if (nv != 0) {
+                        pr.cols.push_back(c_new);
+                        pr.vals.push_back(int16_t(nv));
+                        structural_change = true;
+                    }
+                    ++d;
+                } else {
+                    const int32_t nv = int32_t(res_values_[p]) + merged[d].diff;
+                    if (nv < -32767 || nv > 32767) return false;
+                    if (nv != 0) {
+                        pr.cols.push_back(c_old);
+                        pr.vals.push_back(int16_t(nv));
+                    } else {
+                        structural_change = true;
+                    }
+                    ++p;
+                    ++d;
+                }
+            }
+            while (p < r_end) {
+                pr.cols.push_back(res_col_idx_[p]);
+                pr.vals.push_back(res_values_[p]);
+                ++p;
+            }
+            while (d < end_idx) {
+                const int32_t nv = merged[d].diff;
+                if (nv < -32767 || nv > 32767) return false;
+                if (nv != 0) {
+                    pr.cols.push_back(merged[d].col);
+                    pr.vals.push_back(int16_t(nv));
+                    structural_change = true;
+                }
+                ++d;
+            }
+
+            if (pr.cols.size() != old_len) structural_change = true;
+            nnz_delta += int64_t(pr.cols.size()) - int64_t(old_len);
+            touched.push_back(std::move(pr));
+            idx = end_idx;
+        }
+
+        const int64_t new_nnz_signed = int64_t(res_values_.size()) + nnz_delta;
+        if (new_nnz_signed < 0 || uint64_t(new_nnz_signed) > hard_cap || uint64_t(new_nnz_signed) > UINT32_MAX) {
+            return false;
+        }
+
+        if (new_nnz_signed == 0) {
+            res_row_ptr_.clear();
+            res_col_idx_.clear();
+            res_values_.clear();
+            return true;
+        }
+
+        if (!structural_change && has_res) {
+            for (const auto& pr : touched) {
+                const uint32_t r_begin = res_row_ptr_[pr.row];
+                std::copy(pr.vals.begin(), pr.vals.end(), res_values_.begin() + r_begin);
+            }
+            return true;
+        }
+
+        const size_t new_nnz = size_t(new_nnz_signed);
+        std::vector<uint32_t> new_rp(size_t(rows_) + 1, 0);
+        std::vector<uint32_t> new_ci;
+        std::vector<int16_t> new_rv;
+        new_ci.reserve(new_nnz);
+        new_rv.reserve(new_nnz);
+
+        uint32_t cur_row = 0;
+        for (const auto& pr : touched) {
+            if (cur_row < pr.row) {
+                if (has_res) {
+                    const uint32_t seg_begin = res_row_ptr_[cur_row];
+                    const uint32_t seg_end = res_row_ptr_[pr.row];
+                    const int64_t shift = int64_t(new_ci.size()) - int64_t(seg_begin);
+                    for (uint32_t r = cur_row; r < pr.row; ++r) {
+                        new_rp[size_t(r) + 1] = uint32_t(int64_t(res_row_ptr_[size_t(r) + 1]) + shift);
+                    }
+                    new_ci.insert(new_ci.end(), res_col_idx_.begin() + seg_begin, res_col_idx_.begin() + seg_end);
+                    new_rv.insert(new_rv.end(), res_values_.begin() + seg_begin, res_values_.begin() + seg_end);
+                } else {
+                    const uint32_t cur_nnz = uint32_t(new_ci.size());
+                    for (uint32_t r = cur_row; r < pr.row; ++r) new_rp[size_t(r) + 1] = cur_nnz;
+                }
+            }
+            new_ci.insert(new_ci.end(), pr.cols.begin(), pr.cols.end());
+            new_rv.insert(new_rv.end(), pr.vals.begin(), pr.vals.end());
+            new_rp[size_t(pr.row) + 1] = uint32_t(new_ci.size());
+            cur_row = pr.row + 1;
+        }
+        if (cur_row < rows_) {
+            if (has_res) {
+                const uint32_t seg_begin = res_row_ptr_[cur_row];
+                const uint32_t seg_end = res_row_ptr_[rows_];
+                const int64_t shift = int64_t(new_ci.size()) - int64_t(seg_begin);
+                for (uint32_t r = cur_row; r < rows_; ++r) {
+                    new_rp[size_t(r) + 1] = uint32_t(int64_t(res_row_ptr_[size_t(r) + 1]) + shift);
+                }
+                new_ci.insert(new_ci.end(), res_col_idx_.begin() + seg_begin, res_col_idx_.begin() + seg_end);
+                new_rv.insert(new_rv.end(), res_values_.begin() + seg_begin, res_values_.begin() + seg_end);
+            } else {
+                const uint32_t cur_nnz = uint32_t(new_ci.size());
+                for (uint32_t r = cur_row; r < rows_; ++r) new_rp[size_t(r) + 1] = cur_nnz;
+            }
+        }
+
+        res_row_ptr_ = std::move(new_rp);
+        res_col_idx_ = std::move(new_ci);
+        res_values_ = std::move(new_rv);
+        return true;
+    }
+
+    // Build an exact rank-1 constant matrix plus sparse residual (used when a
+    // Constant byte-plane receives a small localized mutation).
+    static bool make_constant_plus_sparse(uint32_t rows, uint32_t cols, int8_t const_val,
+                                          const std::vector<PatchEntry>& diffs,
+                                          size_t max_residual_nnz, ExactLowRankMatrix& out) {
+        if (!rows || !cols) return false;
+        const uint64_t av = uint64_t(const_val < 0 ? -int32_t(const_val) : int32_t(const_val));
+        if (!struct_detail::check_lowrank_overflow_safe(1, cols, 1, std::max<uint64_t>(1, av))) {
+            return false;
+        }
+        ExactLowRankMatrix cand;
+        cand.rows_ = rows;
+        cand.cols_ = cols;
+        cand.rank_ = 1;
+        cand.denominator_ = 1;
+        cand.u_.assign(rows, 1);
+        cand.v_.assign(cols, int16_t(const_val));
+        cand.update_element_widths();
+        if (!cand.try_patch_entries(diffs, max_residual_nnz)) return false;
+        out = std::move(cand);
+        return true;
+    }
+
     std::vector<uint8_t> reconstruct() const {
         if (!rows_ || !cols_ || !rank_) throw std::invalid_argument("ExactLowRankMatrix: empty");
         const uint64_t total = struct_detail::checked_mul64(rows_, cols_);
@@ -1148,14 +1361,16 @@ public:
             }
         }
         // Verify Theorem 1 divisibility if denominator > 1
+        // Overflow-free in int64_t because check_lowrank_overflow_safe passed above.
         if (out.denominator_ > 1) {
+            const int64_t denom = out.denominator_;
             for (uint32_t i = 0; i < out.rows_; ++i) {
                 const int32_t* ui = out.u_.data() + size_t(i) * out.rank_;
                 for (uint32_t j = 0; j < out.cols_; ++j) {
                     const int16_t* vj = out.v_.data() + size_t(j) * out.rank_;
-                    i128 prod = 0;
-                    for (uint32_t t = 0; t < out.rank_; ++t) prod += i128(ui[t]) * i128(vj[t]);
-                    if ((prod % out.denominator_) != 0) {
+                    int64_t prod = 0;
+                    for (uint32_t t = 0; t < out.rank_; ++t) prod += int64_t(ui[t]) * int64_t(vj[t]);
+                    if ((prod % denom) != 0) {
                         throw std::invalid_argument("ExactLowRankMatrix::deserialize divisibility invariant violated");
                     }
                 }

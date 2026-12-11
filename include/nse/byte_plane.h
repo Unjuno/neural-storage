@@ -268,6 +268,124 @@ public:
         return d;
     }
 
+    BytePlaneMatrix clone() const {
+        BytePlaneMatrix out;
+        out.rows_ = rows_;
+        out.cols_ = cols_;
+        out.stride_ = stride_;
+        out.planes_.resize(planes_.size());
+        for (size_t s = 0; s < planes_.size(); ++s) {
+            const auto& src_pl = planes_[s];
+            Plane dst_pl;
+            dst_pl.codec = src_pl.codec;
+            dst_pl.const_val = src_pl.const_val;
+            if (src_pl.sparse) dst_pl.sparse = std::make_unique<SparseCsrMatrix>(*src_pl.sparse);
+            if (src_pl.lowrank) dst_pl.lowrank = std::make_unique<ExactLowRankMatrix>(*src_pl.lowrank);
+            dst_pl.dense = src_pl.dense;
+            out.planes_[s] = std::move(dst_pl);
+        }
+        return out;
+    }
+
+    // Incrementally patch BytePlane entries in-place within max_work_units.
+    // Constant planes receiving localized mutations promote cleanly to SparseCSR
+    // (if const_val == 0) or rank-1 ExactLowRank + sparse residual. Atomic: if
+    // any plane fails or new work_units(k_hint) > max_work_units, *this is unchanged.
+    bool try_patch_entries(const std::vector<PatchEntry>& diffs, uint64_t k_hint, uint64_t max_work_units) {
+        if (!rows_ || !cols_ || !stride_ || planes_.size() != stride_) return false;
+        if (diffs.empty()) return work_units(k_hint) <= max_work_units;
+
+        const uint32_t pcols = cols_ / stride_;
+        const uint64_t plane_elems = struct_detail::checked_mul64(rows_, pcols);
+        std::vector<std::vector<PatchEntry>> plane_diffs(stride_);
+        for (const auto& d : diffs) {
+            if (d.row >= rows_ || d.col >= cols_) return false;
+            const uint8_t s = uint8_t(d.col % stride_);
+            plane_diffs[s].push_back({d.row, d.col / stride_, d.old_val, d.new_val});
+        }
+
+        // Stage non-Dense plane updates so *this stays untouched on failure.
+        std::vector<bool> has_staged(stride_, false);
+        std::vector<Plane> staged(stride_);
+        uint64_t new_work = struct_detail::checked_mul64(cols_, k_hint);
+
+        for (uint8_t s = 0; s < stride_; ++s) {
+            const auto& pl = planes_[s];
+            const auto& pds = plane_diffs[s];
+            if (pds.empty() || pl.codec == BytePlaneCodec::Dense) {
+                new_work = struct_detail::checked_add64(new_work, plane_work_units(pl, rows_, pcols, k_hint));
+                continue;
+            }
+            if (pl.codec == BytePlaneCodec::Constant) {
+                bool any_change = false;
+                for (const auto& d : pds) {
+                    if (struct_detail::to_i8(d.new_val) != pl.const_val) { any_change = true; break; }
+                }
+                if (!any_change) {
+                    new_work = struct_detail::checked_add64(new_work, plane_work_units(pl, rows_, pcols, k_hint));
+                    continue;
+                }
+                Plane promoted;
+                if (pl.const_val == 0) {
+                    auto sp = std::make_unique<SparseCsrMatrix>(SparseCsrMatrix::make_empty(rows_, pcols));
+                    if (!sp->try_patch_entries(pds, size_t(plane_elems / 2))) return false;
+                    promoted.codec = BytePlaneCodec::SparseCSR;
+                    promoted.sparse = std::move(sp);
+                } else {
+                    // Build diffs relative to const_val for exact rank-1 + sparse residual
+                    std::vector<PatchEntry> cdiffs;
+                    cdiffs.reserve(pds.size());
+                    const uint8_t cb = struct_detail::from_i8(pl.const_val);
+                    for (const auto& d : pds) {
+                        cdiffs.push_back({d.row, d.col, cb, d.new_val});
+                    }
+                    ExactLowRankMatrix lr;
+                    if (!ExactLowRankMatrix::make_constant_plus_sparse(rows_, pcols, pl.const_val, cdiffs,
+                                                                       size_t(plane_elems / 4), lr)) {
+                        return false;
+                    }
+                    promoted.codec = BytePlaneCodec::ExactLowRank;
+                    promoted.lowrank = std::make_unique<ExactLowRankMatrix>(std::move(lr));
+                }
+                new_work = struct_detail::checked_add64(new_work, plane_work_units(promoted, rows_, pcols, k_hint));
+                staged[s] = std::move(promoted);
+                has_staged[s] = true;
+            } else if (pl.codec == BytePlaneCodec::SparseCSR) {
+                auto sp = std::make_unique<SparseCsrMatrix>(*pl.sparse);
+                if (!sp->try_patch_entries(pds, size_t(plane_elems / 2))) return false;
+                Plane cand;
+                cand.codec = BytePlaneCodec::SparseCSR;
+                cand.sparse = std::move(sp);
+                new_work = struct_detail::checked_add64(new_work, plane_work_units(cand, rows_, pcols, k_hint));
+                staged[s] = std::move(cand);
+                has_staged[s] = true;
+            } else if (pl.codec == BytePlaneCodec::ExactLowRank) {
+                auto lr = std::make_unique<ExactLowRankMatrix>(*pl.lowrank);
+                if (!lr->try_patch_entries(pds, size_t(plane_elems / 4))) return false;
+                Plane cand;
+                cand.codec = BytePlaneCodec::ExactLowRank;
+                cand.lowrank = std::move(lr);
+                new_work = struct_detail::checked_add64(new_work, plane_work_units(cand, rows_, pcols, k_hint));
+                staged[s] = std::move(cand);
+                has_staged[s] = true;
+            }
+        }
+
+        if (new_work > max_work_units) return false;
+
+        // Commit all staged planes and apply Dense plane byte updates.
+        for (uint8_t s = 0; s < stride_; ++s) {
+            if (has_staged[s]) {
+                planes_[s] = std::move(staged[s]);
+            } else if (planes_[s].codec == BytePlaneCodec::Dense && !plane_diffs[s].empty()) {
+                for (const auto& d : plane_diffs[s]) {
+                    planes_[s].dense[size_t(d.row) * pcols + d.col] = d.new_val;
+                }
+            }
+        }
+        return true;
+    }
+
     std::vector<uint8_t> reconstruct() const {
         if (!rows_ || !cols_ || !stride_ || planes_.size() != stride_) {
             throw std::invalid_argument("BytePlaneMatrix::reconstruct empty");
