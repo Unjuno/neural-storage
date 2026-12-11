@@ -80,7 +80,7 @@ NSE_COMPUTE_HD inline bool decode_tile(const TileAccess& a,uint8_t* out){
         return crc32(out,a.length)==a.meta.crc;
     }
     if(a.type==kCoordinateModel)return decode_coordinate(*a.model,a.address,a.payload,a.meta,out,a.length);
-    if(a.type==kBlockLzModel)return decode_block_lz(a.payload,a.meta,out,a.length);
+    if(a.type==kBlockLzModel)return decode_block_lz(a.payload,a.meta,out,a.length,static_cast<BlockLzDecodeScratch*>(nullptr),a.model);
     return decode_page(*a.model,a.payload,a.meta,out,a.length);
 }
 // CPU oracle for the fused operation. No whole-matrix plaintext allocation.
