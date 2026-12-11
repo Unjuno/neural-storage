@@ -212,3 +212,65 @@ python3 tools/phase_d_hybrid_eval.py ./build/nse_gno_hybrid_bench .
 ```
 
 See [Cross-ASID Page Dedup & PreparedGemmInput Reuse report](docs/gno-dedup-input-reuse.md) and [reproducible results](docs/gno-hybrid-results.json).
+
+## Exact sparse, integer low-rank & byte-plane direct compute (Phase B.2 / B.3 / C / D.7)
+
+`include/nse/structured_abi.h` and `include/nse/structured_compute.h` add flat, pointer-free POD descriptors (`StructuredBlobHeader` 64 B, `SparseCsrDescriptor` 32 B, `LowRankDescriptor` 48 B, `BytePlaneDescriptor` 32 B) with dual CRC-32 checks, lossless `SparseCsrMatrix`, `ExactLowRankMatrix` ($A = \frac{1}{D} U V^T + R$ via `__int128` Bareiss skeleton + deterministic RPCA/masked-ALS), and `BytePlaneMatrix` (stride-2/4 byte-plane de-interleaving for BF16/FP16/INT16/INT32 tensors), a unified 6-route batch-aware `StructuredDispatch` (`direct`, `dictionary`, `sparse_csr`, `exact_lowrank`, `byte_plane`, `dense`) with resident-array and runtime-batch budget enforcement, and a hypothetical GPU GEMM/Tensor-Core analytical simulator.
+
+```sh
+./build/nse_structured_compute_tests
+./build/nse_structured_bench .
+python3 tools/structured_eval.py build . docs/structured-eval-results.json
+```
+
+On held-out $256\times 256$ test matrices, `ExactLowRank` achieves **5.5×–60.2×** lossless compression (**3.7×–12.6×** smaller than `zstd -3`) and **7.0×–13.1×** faster hot CPU GEMM ($K=16$) with exact `int64_t` parity; `BytePlane` achieves **11.8×–20.2×** lossless compression (**1.34×–1.60×** smaller than `zstd -3`) and **14.4×–18.2×** faster hot CPU GEMM on structured BF16 and INT32 tensors; `SparseCSR` achieves **9.4×–43.2×** faster hot CPU GEMM on 90%–98% pruned weights and OS metadata. Dense Gaussian weights, random data, and source/docs fall back cleanly to `dense` with zero regression. CPU timings are measured on x86_64; GPU numbers are explicitly labeled hypothetical simulations. See [structured direct compute specification and H/T/D/C/U validation](docs/structured-direct-compute.md) and `docs/structured-eval-results.json`.
+
+## Service-level batched structured GEMM, fast cold-prepare pruning & multi-entry LRU cache (Phase C.2 / D.3 / D.5)
+
+`StorageService::submit_gemm` integrates the 6-route `StructuredDispatch` into the 3-phase `ComputeJob` / `StorageScheduler` lifecycle with a bounded multi-entry LRU plan cache (`max_prepared_cache_bytes`, `prepared_cache_entries()`), $K$-amortized batched cost modeling (`SparseCSR` / `ExactLowRank` index reuse across $K$, `Direct` per-column gather/scatter accounting), and branch-and-bound / sparsity cold-prepare pruning (`ExactLowRankMatrix`, `BytePlaneMatrix`).
+
+```sh
+./build/nse_storage_structured_tests
+./build/nse_storage_structured_bench --k 16 --iters 100
+```
+
+On held-out $256\times 256$ objects at $K=16$ (100 hot calls, 100/100 cache hits, exact `int64_t` parity), end-to-end CPU `StorageService::submit_gemm` achieves **1.78×** (`BytePlane` on full-rank-mantissa BF16), **11.62×–19.64×** (`ExactLowRank` on LoRA + outliers and structured BF16), and **18.74×–30.34×** (`SparseCSR` on structured INT32 and 98%-pruned weights) hot speedup over Dense-forced `submit_gemm`, while incompressible random data falls back cleanly to `Dense` (1.00×). Structural pruning cuts sparse cold-prepare time **30.4×–46.1×** (to ~4.7 ms, break-even **9 calls**) and dense low-rank cold-prepare time **1.8×–2.5×** (to ~72–78 ms, break-even 268–328 calls). On 4-layer × 100-step interleaved inference (400 calls), the multi-entry LRU cache achieves **396/396** hot hits and **85.35×** faster total wall time than a single-slot-sized budget (118.78 ms vs 10,137.73 ms). See [service-level structured GEMM & H5/H6 validation](docs/storage-structured-gemm.md) and `docs/storage-structured-eval.json`.
+
+## Fast subsampled skeleton cold-prepare & selective per-handle LRU invalidation (H7a / H7b)
+
+`ExactLowRankMatrix` (`include/nse/exact_lowrank.h`) replaces full-matrix $O(mnr)$ elimination and full-matrix RPCA power iterations with deterministic Adaptive Cross Approximation (ACA) and a deterministic-seed compact ($s_r, s_c \le 64$) sketch RPCA with Winsorized initialization and L1-IRLS factor extension, while still computing the exact `__int128` Bareiss skeleton and lossless sparse residual over the full matrix. `BytePlaneMatrix` adds exact `work_bound` branch-and-bound pruning. `StorageService` (`include/nse/storage.h`, `src/storage.cpp`) adds a per-handle secondary index (`cache_by_handle`) so `write()`/`replace()`, `erase()`, `grant()`, and `revoke()` evict only the affected handle's cached plans while leaving untouched handles hot (`StorageOptions::selective_cache_invalidation = true`, `prepared_cache_bytes()`).
+
+```sh
+./build/nse_fast_skeleton_selective_lru_tests
+./build/nse_storage_structured_bench --k 16 --iters 100
+```
+
+On the same held-out $256\times 256$ datasets at $K=16$ (Release `-O3`, x86_64 host CPU, exact `int64_t` parity, identical admitted routes and stored bytes), dense low-rank cold-prepare drops from **68.92 ms → 6.81 ms** (**10.11×**, $N^*$: 280 → **16**) on `bf16_structured_heldout` and **74.19 ms → 12.24 ms** (**6.06×**, $N^*$: 319 → **45**) on `nn_lora_r4_out3_heldout`, while `BytePlane` cold-prepare drops **23.06 ms → 5.21 ms** (**4.42×**) and random rejection drops **22.15 ms → 3.40 ms** (**6.51×**). On 4-layer × 100-step interleaved inference with periodic single-layer mutation (400 calls, 1 layer mutated every 20 steps), selective per-handle invalidation raises cache hits from **380/400 → 392/400** (reducing cold prepares from 20 → 8 and post-mutation re-prepare time from 105.21 ms → 26.09 ms), achieving **1.89×** faster total wall time than full-cache flush (86.73 ms vs 164.13 ms) and **1.59×** faster than Dense-only (138.32 ms). Host CPU measurements only; no GPU execution claims. See [H7a/H7b technical report](docs/fast-skeleton-selective-lru.md) and `docs/storage-structured-eval.json`.
+
+## Incremental delta-residual plan patching & persistent plan sidecar (H8a / H8b)
+
+`ExactLowRankMatrix`, `SparseCsrMatrix`, `BytePlaneMatrix`, and `StructuredDispatch` add atomic `try_patch_entries()` for zero-reprepare localized updates (updating the exact sparse residual $R$ in $O(\Delta \log \Delta + 	ext{nnz}_{	ext{touched}})$ while preserving exact integer factors $(U, V, D)$ and falling back cleanly to H7b selective invalidation when Pareto or working-set bounds are exceeded). `StorageService` integrates automatic delta patching on `write()` and `patch_region()` with CoW clone safety, accurate `prepared_cache_bytes()` accounting, and `incremental_plan_patches()` telemetry, plus explicit little-endian plan-sidecar persistence (`save_plan_cache()` / `load_plan_cache()`) bound to `(handle, content_version, raw_crc32)` with header + payload + per-entry CRC-32 fail-closed verification.
+
+```sh
+./build/nse_incremental_delta_sidecar_tests
+./build/nse_storage_structured_bench --k 16 --iters 100
+```
+
+On the 4-layer × 100-step periodic-mutation benchmark (400 GEMM calls, $K=16$, 1 layer mutated every 20 steps, Release `-O3` host CPU, exact `int64_t` parity), incremental delta patching (H8a) increases cache hits to **396/400** (**0.00 ms** post-mutation re-prepare, **4** incremental patches, **4** initial cold prepares), achieving **1.36×** faster total wall time than H7b selective invalidation (52.27 ms vs 71.11 ms), **2.59×** faster than full-cache flush (135.58 ms), and **2.31×** faster than Dense-only (120.56 ms). On 4-layer warm restart from the 51,693 B plan sidecar (H8b), `load_plan_cache()` restores all 4 plans in **0.65 ms**, achieving **400/400 (100%)** hot hits and cutting Step-0 startup from **23.12 ms → 0.85 ms** (**27.17×** startup speedup, **2.20×** total wall-time speedup). Host CPU measurements only; no GPU execution claims. See [H8a/H8b technical report](docs/incremental-delta-sidecar.md) and `docs/storage-structured-eval.json`.
+
+## Unified GPU-Native OS Neural Storage Stack (Phases A–D)
+
+Branch `rd/phase-abcd-unified-gpu-os-stack` unifies the CVAS multi-tenant track (`GnoCvasAdapter`, cross-ASID `PageDedupIndex`, `PreparedGemmInput` reuse, `BytePlaneDirect` / `BytePlaneDirect4` / fused `BlockLz`, POSIX `FileDeltaJournal`) and the structured compute track (`StorageService::submit_gemm`, `ExactLowRank`, `SparseCSR`, `BytePlane`, H7a fast skeleton, H7b selective LRU, H8a zero-reprepare incremental delta patching, H8b persistent plan sidecar) into one conflict-free stack with an end-to-end 4-tenant lifecycle verification suite and CLI benchmark.
+
+```sh
+./build-release/nse_unified_gpu_os_runtime_tests
+./build-release/nse_unified_gpu_os_bench --json docs/unified-gpu-os-eval.json
+```
+
+Across the unified 4-tenant lifecycle (Release `-O3`, x86_64 host CPU, 100% bit-exact `int64_t` parity):
+- **Physical Memory Reduction (4 tenants + 2 CoW delta pages/tenant)**: **3.15×–3.19×** post-CoW physical dedup and **30.87×–33.19×** effective reduction vs. 4× raw on FP32/BF16 weight tensors and 32-bit OS page tables.
+- **Persistent Write Amplification (POSIX `FileDeltaJournal`)**: **4.38×** WA reduction vs. full compressed snapshots across 16 CoW deltas (**62,942 B** vs. **275,930 B**), compacting atomically to **55,512 B** (**1.13×** shrink) with torn-tail recovery verified across all 4 ASIDs.
+- **Mutation-Time Compute & Warm Sidecar Restart**: H8a incremental patching achieves **396/400** hits (**0.00 ms** post-mutation re-prepare, **1.44×** faster than H7b, **2.72×** faster than H7a full-flush, **3.05×** faster than Dense-forced); H8b warm sidecar loads in **0.65 ms** for **400/400 (100%)** hot hits and **26.80×** Step-0 startup speedup (**23.14 ms → 0.86 ms**).
+- **Direct Compute Speedup (Host CPU)**: **11.94×** (`BytePlaneDirect4`), **8.41×** (`BytePlaneDirect`), **2.82×** (`Fused BlockLz`), **11.78×** (`ExactLowRank`), and **33.16×** (`SparseCSR`).
+
+Host CPU measurements and deterministic counters only; no physical GPU execution is claimed. See [Unified Phase A–D Evaluation](docs/unified-gpu-os-eval.md) and `docs/unified-gpu-os-eval.json`.
