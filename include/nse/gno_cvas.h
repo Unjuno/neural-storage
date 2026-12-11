@@ -56,6 +56,8 @@ struct GnoTelemetry {
     uint64_t dedup_saved_bytes = 0;
     uint64_t shared_extents = 0;
     uint64_t prepared_gemm_jobs = 0;
+    uint64_t lowrank_vx_hits = 0;
+    uint64_t lowrank_vx_misses = 0;
 };
 
 using GnoCvasStats = GnoTelemetry;
@@ -121,20 +123,236 @@ private:
     std::unordered_map<PageDedupKey, Bucket, PageDedupKeyHash> map_;
 };
 
-// Reusable precomputed input matrix & column prefix sums (full, stride-2, stride-4)
+// Reusable input matrix with lazy on-demand column prefix-sum materialization
+// (full, stride-2, stride-4) and shared-basis ExactLowRank V*X projection cache
 // for cross-object / multi-ASID / multi-head direct GEMM reuse (Phase C.2).
 struct PreparedGemmInput {
+    static constexpr uint8_t kPlaneFullMask    = 1u << 0;
+    static constexpr uint8_t kPlaneStride2Mask = 1u << 1;
+    static constexpr uint8_t kPlaneStride4Mask = 1u << 2;
+
+    struct LowRankBasisKey {
+        uint32_t rank = 0;
+        uint32_t cols = 0;
+        int64_t denom = 1;
+        int64_t raw_denom = 1;
+        uint32_t v_crc32 = 0;
+
+        bool operator==(const LowRankBasisKey& o) const noexcept {
+            return rank == o.rank && cols == o.cols && denom == o.denom &&
+                   raw_denom == o.raw_denom && v_crc32 == o.v_crc32;
+        }
+    };
+
+    struct LowRankBasisKeyHash {
+        size_t operator()(const LowRankBasisKey& k) const noexcept {
+            uint64_t h = uint64_t(k.rank) * UINT64_C(0x9E3779B97F4A7C15);
+            h ^= uint64_t(k.cols) + UINT64_C(0x9E3779B97F4A7C15) + (h << 6) + (h >> 2);
+            h ^= uint64_t(k.denom) + UINT64_C(0x9E3779B97F4A7C15) + (h << 6) + (h >> 2);
+            h ^= uint64_t(k.raw_denom) + UINT64_C(0x9E3779B97F4A7C15) + (h << 6) + (h >> 2);
+            h ^= uint64_t(k.v_crc32) + UINT64_C(0x9E3779B97F4A7C15) + (h << 6) + (h >> 2);
+            return size_t(h);
+        }
+    };
+
+    struct LowRankVxEntry {
+        std::vector<int8_t> basis_V; // exact V bytes for zero-collision check
+        std::vector<int64_t> vx;     // rank x batch_cols (row-major)
+    };
+
     uint32_t cols = 0;
     uint32_t batch_cols = 0;
-    std::vector<uint8_t> x_bytes;                    // row-major (cols x K)
-    std::vector<int64_t> prefix_full;                // K x (cols + 1)
-    std::vector<int64_t> prefix_even;                // K x (cols + 1)
-    std::vector<int64_t> prefix_odd;                 // K x (cols + 1)
-    std::array<std::vector<int64_t>, 4> prefix_mod4; // 4 x (K x (cols + 1))
+    std::vector<uint8_t> x_bytes;                            // row-major (cols x K)
+    mutable uint8_t ready_mask = 0u;                         // bitmask of materialized prefix planes
+    mutable std::vector<int64_t> prefix_full;                // K x (cols + 1)
+    mutable std::vector<int64_t> prefix_even;                // K x (cols + 1)
+    mutable std::vector<int64_t> prefix_odd;                 // K x (cols + 1)
+    mutable std::array<std::vector<int64_t>, 4> prefix_mod4; // 4 x (K x (cols + 1))
+    mutable std::unordered_map<LowRankBasisKey, std::vector<std::shared_ptr<const LowRankVxEntry>>,
+                               LowRankBasisKeyHash>
+        lowrank_vx_cache;
+    mutable uint64_t lowrank_vx_hits = 0;
+    mutable uint64_t lowrank_vx_misses = 0;
 
     bool valid() const noexcept {
         return cols > 0u && batch_cols > 0u &&
                x_bytes.size() == size_t(cols) * size_t(batch_cols);
+    }
+
+    bool has_full_prefix() const noexcept { return (ready_mask & kPlaneFullMask) != 0u; }
+    bool has_stride2_prefix() const noexcept { return (ready_mask & kPlaneStride2Mask) != 0u; }
+    bool has_stride4_prefix() const noexcept { return (ready_mask & kPlaneStride4Mask) != 0u; }
+
+    uint32_t materialized_plane_count() const noexcept {
+        return (has_full_prefix() ? 1u : 0u) +
+               (has_stride2_prefix() ? 2u : 0u) +
+               (has_stride4_prefix() ? 4u : 0u);
+    }
+
+    size_t lowrank_vx_cache_entries() const noexcept {
+        size_t n = 0;
+        for (const auto& kv : lowrank_vx_cache) n += kv.second.size();
+        return n;
+    }
+
+    const int64_t* ensure_full_prefix() const {
+        if ((ready_mask & kPlaneFullMask) != 0u) return prefix_full.data();
+        const size_t stride = size_t(cols) + 1u;
+        prefix_full.assign(size_t(batch_cols) * stride, 0);
+        const auto* Xs = reinterpret_cast<const int8_t*>(x_bytes.data());
+        for (uint32_t k = 0; k < batch_cols; ++k) {
+            int64_t* pf = prefix_full.data() + size_t(k) * stride;
+            int64_t sf = 0;
+            uint32_t c = 0;
+            for (; c + 4u <= cols; c += 4u) {
+                sf += int64_t(Xs[size_t(c + 0u) * batch_cols + k]); pf[c + 1u] = sf;
+                sf += int64_t(Xs[size_t(c + 1u) * batch_cols + k]); pf[c + 2u] = sf;
+                sf += int64_t(Xs[size_t(c + 2u) * batch_cols + k]); pf[c + 3u] = sf;
+                sf += int64_t(Xs[size_t(c + 3u) * batch_cols + k]); pf[c + 4u] = sf;
+            }
+            for (; c < cols; ++c) {
+                sf += int64_t(Xs[size_t(c) * batch_cols + k]);
+                pf[c + 1u] = sf;
+            }
+        }
+        ready_mask |= kPlaneFullMask;
+        return prefix_full.data();
+    }
+
+    void ensure_stride2_prefix() const {
+        if ((ready_mask & kPlaneStride2Mask) != 0u) return;
+        const size_t stride = size_t(cols) + 1u;
+        const size_t psize = size_t(batch_cols) * stride;
+        prefix_even.assign(psize, 0);
+        prefix_odd.assign(psize, 0);
+        const auto* Xs = reinterpret_cast<const int8_t*>(x_bytes.data());
+        for (uint32_t k = 0; k < batch_cols; ++k) {
+            const size_t base = size_t(k) * stride;
+            int64_t* pe = prefix_even.data() + base;
+            int64_t* po = prefix_odd.data() + base;
+            int64_t se = 0, so = 0;
+            uint32_t c = 0;
+            for (; c + 4u <= cols; c += 4u) {
+                se += int64_t(Xs[size_t(c + 0u) * batch_cols + k]);
+                pe[c + 1u] = se; po[c + 1u] = so;
+                so += int64_t(Xs[size_t(c + 1u) * batch_cols + k]);
+                pe[c + 2u] = se; po[c + 2u] = so;
+                se += int64_t(Xs[size_t(c + 2u) * batch_cols + k]);
+                pe[c + 3u] = se; po[c + 3u] = so;
+                so += int64_t(Xs[size_t(c + 3u) * batch_cols + k]);
+                pe[c + 4u] = se; po[c + 4u] = so;
+            }
+            for (; c < cols; ++c) {
+                const int64_t xv = int64_t(Xs[size_t(c) * batch_cols + k]);
+                if ((c & 1u) == 0u) se += xv; else so += xv;
+                pe[c + 1u] = se;
+                po[c + 1u] = so;
+            }
+        }
+        ready_mask |= kPlaneStride2Mask;
+    }
+
+    void ensure_stride4_prefix() const {
+        if ((ready_mask & kPlaneStride4Mask) != 0u) return;
+        const size_t stride = size_t(cols) + 1u;
+        const size_t psize = size_t(batch_cols) * stride;
+        for (uint32_t lane = 0; lane < 4u; ++lane) {
+            prefix_mod4[lane].assign(psize, 0);
+        }
+        const auto* Xs = reinterpret_cast<const int8_t*>(x_bytes.data());
+        for (uint32_t k = 0; k < batch_cols; ++k) {
+            const size_t base = size_t(k) * stride;
+            int64_t* p0 = prefix_mod4[0].data() + base;
+            int64_t* p1 = prefix_mod4[1].data() + base;
+            int64_t* p2 = prefix_mod4[2].data() + base;
+            int64_t* p3 = prefix_mod4[3].data() + base;
+            int64_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+            uint32_t c = 0;
+            for (; c + 4u <= cols; c += 4u) {
+                s0 += int64_t(Xs[size_t(c + 0u) * batch_cols + k]);
+                p0[c + 1u] = s0; p1[c + 1u] = s1; p2[c + 1u] = s2; p3[c + 1u] = s3;
+                s1 += int64_t(Xs[size_t(c + 1u) * batch_cols + k]);
+                p0[c + 2u] = s0; p1[c + 2u] = s1; p2[c + 2u] = s2; p3[c + 2u] = s3;
+                s2 += int64_t(Xs[size_t(c + 2u) * batch_cols + k]);
+                p0[c + 3u] = s0; p1[c + 3u] = s1; p2[c + 3u] = s2; p3[c + 3u] = s3;
+                s3 += int64_t(Xs[size_t(c + 3u) * batch_cols + k]);
+                p0[c + 4u] = s0; p1[c + 4u] = s1; p2[c + 4u] = s2; p3[c + 4u] = s3;
+            }
+            for (; c < cols; ++c) {
+                const int64_t xv = int64_t(Xs[size_t(c) * batch_cols + k]);
+                const uint32_t clane = c & 3u;
+                if (clane == 0u) s0 += xv;
+                else if (clane == 1u) s1 += xv;
+                else if (clane == 2u) s2 += xv;
+                else s3 += xv;
+                p0[c + 1u] = s0; p1[c + 1u] = s1; p2[c + 1u] = s2; p3[c + 1u] = s3;
+            }
+        }
+        ready_mask |= kPlaneStride4Mask;
+    }
+
+    std::shared_ptr<const LowRankVxEntry> get_or_compute_lowrank_vx(
+        const gno_hybrid::GnoLowRankBasis& basis, bool* out_hit = nullptr) const {
+        const uint32_t vcrc =
+            basis.V.empty()
+                ? 0u
+                : crc32(reinterpret_cast<const uint8_t*>(basis.V.data()), uint32_t(basis.V.size()));
+        return get_or_compute_lowrank_vx_with_crc(basis, vcrc, out_hit);
+    }
+
+    std::shared_ptr<const LowRankVxEntry> get_or_compute_lowrank_vx_with_crc(
+        const gno_hybrid::GnoLowRankBasis& basis, uint32_t vcrc, bool* out_hit = nullptr) const {
+        if (!basis.valid || basis.cols != cols || basis.V.size() != size_t(basis.rank) * cols) {
+            if (out_hit) *out_hit = false;
+            return nullptr;
+        }
+        const LowRankBasisKey key{basis.rank, basis.cols, basis.denom, basis.raw_denom, vcrc};
+        auto& bucket = lowrank_vx_cache[key];
+        for (const auto& cand : bucket) {
+            if (cand->basis_V.size() == basis.V.size() &&
+                (basis.V.empty() || std::memcmp(cand->basis_V.data(), basis.V.data(), basis.V.size()) == 0)) {
+                ++lowrank_vx_hits;
+                if (out_hit) *out_hit = true;
+                return cand;
+            }
+        }
+
+        auto entry = std::make_shared<LowRankVxEntry>();
+        entry->basis_V = basis.V;
+        entry->vx.assign(size_t(basis.rank) * batch_cols, 0);
+        const auto* Xs = reinterpret_cast<const int8_t*>(x_bytes.data());
+        for (uint32_t t = 0; t < basis.rank; ++t) {
+            const int8_t* vt = basis.V.data() + size_t(t) * cols;
+            int64_t* pt = entry->vx.data() + size_t(t) * batch_cols;
+            for (uint32_t c = 0; c < cols; ++c) {
+                const int64_t vc = int64_t(vt[c]);
+                if (vc == 0) continue;
+                const int8_t* xrow = Xs + size_t(c) * batch_cols;
+                if (batch_cols == 1u) {
+                    pt[0] += vc * int64_t(xrow[0]);
+                } else {
+                    const int32_t vc32 = int32_t(vc);
+                    uint32_t k = 0;
+                    for (; k + 8u <= batch_cols; k += 8u) {
+                        pt[k + 0u] += int64_t(vc32 * int32_t(xrow[k + 0u]));
+                        pt[k + 1u] += int64_t(vc32 * int32_t(xrow[k + 1u]));
+                        pt[k + 2u] += int64_t(vc32 * int32_t(xrow[k + 2u]));
+                        pt[k + 3u] += int64_t(vc32 * int32_t(xrow[k + 3u]));
+                        pt[k + 4u] += int64_t(vc32 * int32_t(xrow[k + 4u]));
+                        pt[k + 5u] += int64_t(vc32 * int32_t(xrow[k + 5u]));
+                        pt[k + 6u] += int64_t(vc32 * int32_t(xrow[k + 6u]));
+                        pt[k + 7u] += int64_t(vc32 * int32_t(xrow[k + 7u]));
+                    }
+                    for (; k < batch_cols; ++k) {
+                        pt[k] += int64_t(vc32 * int32_t(xrow[k]));
+                    }
+                }
+            }
+        }
+        bucket.push_back(entry);
+        ++lowrank_vx_misses;
+        if (out_hit) *out_hit = false;
+        return entry;
     }
 };
 
@@ -666,6 +884,11 @@ public:
         ver->models = models;
         ver->types = types;
         ver->lowrank_basis = std::move(final_basis);
+        ver->lowrank_v_crc32 =
+            (ver->lowrank_basis.valid && !ver->lowrank_basis.V.empty())
+                ? crc32(reinterpret_cast<const uint8_t*>(ver->lowrank_basis.V.data()),
+                        uint32_t(ver->lowrank_basis.V.size()))
+                : 0u;
         ver->page_extent_ids = std::move(allocated_ids);
         ver->pin_count = 0u;
 
@@ -907,6 +1130,7 @@ public:
         new_ver->models = old_ver->models;
         new_ver->types = old_ver->types;
         new_ver->lowrank_basis = old_ver->lowrank_basis;
+        new_ver->lowrank_v_crc32 = old_ver->lowrank_v_crc32;
         new_ver->page_extent_ids = old_ver->page_extent_ids;
         new_ver->page_extent_ids[page_idx] = new_eid;
         new_ver->pin_count = 0u;
@@ -1156,9 +1380,10 @@ public:
     }
 
     // ========================================================================
-    // Phase C.2: Cross-Object / Multi-ASID Input Prefix-Sum Reuse
-    // Precomputes full, stride-2 (even/odd), and stride-4 (mod-4) column prefix
-    // sums of X once and reuses them across multiple objects/ASIDs with zero copy.
+    // Phase C.2: Cross-Object / Multi-ASID Lazy Input Prefix-Sum & LowRank Reuse
+    // Captures X upfront with zero prefix-sum work; full, stride-2, stride-4
+    // prefix planes and shared-basis ExactLowRank V*X projections are materialized
+    // lazily on first tile touch and reused across all subsequent objects/ASIDs.
     // ========================================================================
     static PreparedGemmInput prepare_gemm_input(const int8_t* X, uint32_t cols, uint32_t K) {
         if (!X || cols == 0u || K == 0u) {
@@ -1167,65 +1392,10 @@ public:
         PreparedGemmInput prep{};
         prep.cols = cols;
         prep.batch_cols = K;
+        prep.ready_mask = 0u;
         const size_t total = size_t(cols) * size_t(K);
         prep.x_bytes.resize(total);
         std::memcpy(prep.x_bytes.data(), X, total);
-
-        const size_t stride = size_t(cols) + 1u;
-        const size_t psize = size_t(K) * stride;
-        prep.prefix_full.assign(psize, 0);
-        prep.prefix_even.assign(psize, 0);
-        prep.prefix_odd.assign(psize, 0);
-        for (uint32_t lane = 0; lane < 4u; ++lane) {
-            prep.prefix_mod4[lane].assign(psize, 0);
-        }
-
-        // Sequential k-outer, 4-unrolled c-inner pass for branchless, cache-friendly prefix builds.
-        for (uint32_t k = 0; k < K; ++k) {
-            const size_t base = size_t(k) * stride;
-            int64_t* pf = prep.prefix_full.data() + base;
-            int64_t* pe = prep.prefix_even.data() + base;
-            int64_t* po = prep.prefix_odd.data() + base;
-            int64_t* p0 = prep.prefix_mod4[0].data() + base;
-            int64_t* p1 = prep.prefix_mod4[1].data() + base;
-            int64_t* p2 = prep.prefix_mod4[2].data() + base;
-            int64_t* p3 = prep.prefix_mod4[3].data() + base;
-            int64_t sf = 0, se = 0, so = 0, s0 = 0, s1 = 0, s2 = 0, s3 = 0;
-            uint32_t c = 0;
-            for (; c + 4u <= cols; c += 4u) {
-                const int64_t v0 = int64_t(X[size_t(c + 0u) * K + k]);
-                s0 += v0; se += v0; sf += v0;
-                p0[c + 1u] = s0; p1[c + 1u] = s1; p2[c + 1u] = s2; p3[c + 1u] = s3;
-                pe[c + 1u] = se; po[c + 1u] = so; pf[c + 1u] = sf;
-
-                const int64_t v1 = int64_t(X[size_t(c + 1u) * K + k]);
-                s1 += v1; so += v1; sf += v1;
-                p0[c + 2u] = s0; p1[c + 2u] = s1; p2[c + 2u] = s2; p3[c + 2u] = s3;
-                pe[c + 2u] = se; po[c + 2u] = so; pf[c + 2u] = sf;
-
-                const int64_t v2 = int64_t(X[size_t(c + 2u) * K + k]);
-                s2 += v2; se += v2; sf += v2;
-                p0[c + 3u] = s0; p1[c + 3u] = s1; p2[c + 3u] = s2; p3[c + 3u] = s3;
-                pe[c + 3u] = se; po[c + 3u] = so; pf[c + 3u] = sf;
-
-                const int64_t v3 = int64_t(X[size_t(c + 3u) * K + k]);
-                s3 += v3; so += v3; sf += v3;
-                p0[c + 4u] = s0; p1[c + 4u] = s1; p2[c + 4u] = s2; p3[c + 4u] = s3;
-                pe[c + 4u] = se; po[c + 4u] = so; pf[c + 4u] = sf;
-            }
-            for (; c < cols; ++c) {
-                const int64_t xv = int64_t(X[size_t(c) * K + k]);
-                const uint32_t clane = c & 3u;
-                sf += xv;
-                if ((c & 1u) == 0u) se += xv; else so += xv;
-                if (clane == 0u) s0 += xv;
-                else if (clane == 1u) s1 += xv;
-                else if (clane == 2u) s2 += xv;
-                else s3 += xv;
-                p0[c + 1u] = s0; p1[c + 1u] = s1; p2[c + 1u] = s2; p3[c + 1u] = s3;
-                pe[c + 1u] = se; po[c + 1u] = so; pf[c + 1u] = sf;
-            }
-        }
         return prep;
     }
 
@@ -1636,6 +1806,11 @@ public:
         ver->models = snap.models;
         ver->types = snap.types;
         ver->lowrank_basis = snap.lowrank_basis;
+        ver->lowrank_v_crc32 =
+            (ver->lowrank_basis.valid && !ver->lowrank_basis.V.empty())
+                ? crc32(reinterpret_cast<const uint8_t*>(ver->lowrank_basis.V.data()),
+                        uint32_t(ver->lowrank_basis.V.size()))
+                : 0u;
         ver->page_extent_ids = std::move(allocated_ids);
         ver->pin_count = 0u;
 
@@ -1677,6 +1852,7 @@ private:
         std::vector<Model> models;
         std::vector<uint8_t> types;
         gno_hybrid::GnoLowRankBasis lowrank_basis;
+        uint32_t lowrank_v_crc32 = 0;
         std::vector<uint64_t> page_extent_ids;
         uint32_t pin_count = 0;
     };
@@ -1711,26 +1887,40 @@ private:
         std::vector<int64_t> prefix_x_odd;
         std::array<std::vector<int64_t>, 4> prefix_x_mod4;
         std::vector<int64_t> lowrank_proj;
+        std::shared_ptr<const PreparedGemmInput::LowRankVxEntry> lowrank_proj_cached;
         std::vector<int64_t> partial_y;
 
         const uint8_t* x_data() const noexcept {
             return prepared_raw ? prepared_raw->x_bytes.data() : x.data();
         }
-        const int64_t* prefix_x_data() const noexcept {
-            return prepared_raw ? prepared_raw->prefix_full.data()
+        const int64_t* lowrank_proj_data() const noexcept {
+            if (lowrank_proj_cached) return lowrank_proj_cached->vx.data();
+            return lowrank_proj.empty() ? nullptr : lowrank_proj.data();
+        }
+        const int64_t* prefix_x_data() const {
+            return prepared_raw ? prepared_raw->ensure_full_prefix()
                                 : (prefix_x.empty() ? nullptr : prefix_x.data());
         }
-        const int64_t* prefix_even_data() const noexcept {
-            return prepared_raw ? prepared_raw->prefix_even.data()
-                                : (prefix_x_even.empty() ? nullptr : prefix_x_even.data());
+        const int64_t* prefix_even_data() const {
+            if (prepared_raw) {
+                prepared_raw->ensure_stride2_prefix();
+                return prepared_raw->prefix_even.data();
+            }
+            return prefix_x_even.empty() ? nullptr : prefix_x_even.data();
         }
-        const int64_t* prefix_odd_data() const noexcept {
-            return prepared_raw ? prepared_raw->prefix_odd.data()
-                                : (prefix_x_odd.empty() ? nullptr : prefix_x_odd.data());
+        const int64_t* prefix_odd_data() const {
+            if (prepared_raw) {
+                prepared_raw->ensure_stride2_prefix();
+                return prepared_raw->prefix_odd.data();
+            }
+            return prefix_x_odd.empty() ? nullptr : prefix_x_odd.data();
         }
-        const int64_t* prefix_mod4_data(uint32_t lane) const noexcept {
-            return prepared_raw ? prepared_raw->prefix_mod4[lane].data()
-                                : (prefix_x_mod4[lane].empty() ? nullptr : prefix_x_mod4[lane].data());
+        const int64_t* prefix_mod4_data(uint32_t lane) const {
+            if (prepared_raw) {
+                prepared_raw->ensure_stride4_prefix();
+                return prepared_raw->prefix_mod4[lane].data();
+            }
+            return prefix_x_mod4[lane].empty() ? nullptr : prefix_x_mod4[lane].data();
         }
     };
 
@@ -1890,7 +2080,7 @@ private:
         job.prepared_shared = std::move(prepared_shared);
         job.prepared_raw = prepared_raw;
 
-        // Only compute object-specific V * X projection if LowRank pages are present.
+        // Reuse or lazily compute shared-basis ExactLowRank V * X projection inside PreparedGemmInput.
         if (ver->lowrank_basis.valid) {
             bool need_lr_proj = false;
             for (uint64_t eid : ver->page_extent_ids) {
@@ -1900,21 +2090,13 @@ private:
                 }
             }
             if (need_lr_proj) {
-                const uint32_t r = ver->lowrank_basis.rank;
-                const uint32_t cols = ver->cols;
-                const uint8_t* xptr = prepared_raw->x_bytes.data();
-                job.lowrank_proj.assign(size_t(r) * batch_cols, 0);
-                for (uint32_t t = 0; t < r; ++t) {
-                    const int8_t* vt = ver->lowrank_basis.V.data() + size_t(t) * cols;
-                    int64_t* pt = job.lowrank_proj.data() + size_t(t) * batch_cols;
-                    for (uint32_t c = 0; c < cols; ++c) {
-                        const int64_t vc = int64_t(vt[c]);
-                        if (vc == 0) continue;
-                        const uint8_t* xrow = xptr + size_t(c) * batch_cols;
-                        for (uint32_t k = 0; k < batch_cols; ++k) {
-                            pt[k] += vc * int64_t(signed_byte(xrow[k]));
-                        }
-                    }
+                bool cache_hit = false;
+                job.lowrank_proj_cached = prepared_raw->get_or_compute_lowrank_vx_with_crc(
+                    ver->lowrank_basis, ver->lowrank_v_crc32, &cache_hit);
+                if (cache_hit) {
+                    ++telemetry_.lowrank_vx_hits;
+                } else {
+                    ++telemetry_.lowrank_vx_misses;
                 }
             }
         }
@@ -2128,6 +2310,7 @@ private:
             }
             if (!is_zero_prog) {
                 const size_t pstride = size_t(ver.cols) + 1u;
+                const int64_t* px = job.prefix_x_data();
                 for (uint32_t r = first_row; r <= last_row; ++r) {
                     const uint64_t r_start = uint64_t(r) * ver.cols;
                     const uint64_t seg_lo = std::max(p_start, r_start);
@@ -2136,7 +2319,6 @@ private:
                     const uint32_t p1 = uint32_t(seg_hi - p_start);
                     const uint32_t c0 = uint32_t(seg_lo - r_start);
                     int64_t* yrow = job.partial_y.data() + size_t(r) * K;
-                    const int64_t* px = job.prefix_x_data();
                     for (uint32_t k = 0; k < K; ++k) {
                         yrow[k] += eval_bit_program_segment(rec.program,
                                                             px + size_t(k) * pstride,
@@ -2197,12 +2379,12 @@ private:
             return true;
         }
 
-        // Route 3: Direct ExactLowRankPage GEMM reusing job-level P = V * X (zero 4 KiB decode)
+        // Route 3: Direct ExactLowRankPage GEMM reusing job/prepared-level P = V * X (zero 4 KiB decode)
         if (rec.desc.codec_mode == kGnoCodecLowRankPage && rec.has_arena_extent &&
-            ver.lowrank_basis.valid && !job.lowrank_proj.empty()) {
+            ver.lowrank_basis.valid && job.lowrank_proj_data() != nullptr) {
             const bool ok = gno_hybrid::direct_gemm_lowrank_page(
                 ver.lowrank_basis, arena_.data(rec.arena_extent), rec.desc.compressed_bytes,
-                first_row, job.lowrank_proj.data(), job.x_data(), K, job.partial_y.data());
+                first_row, job.lowrank_proj_data(), job.x_data(), K, job.partial_y.data());
             if (!ok) {
                 ++telemetry_.crc_rejections;
                 return false;
