@@ -5,7 +5,7 @@
 namespace nse {
 
 // EXPERIMENTAL: CUDA compilation and GPU execution of this header/kernel are
-// unverified in environments without a CUDA toolkit and physical GPU.
+// unverified in environments without a CUDA toolkit and physical GPU (Issue #1).
 //
 // Asynchronous device-resident 1-kernel fused ExactLowRank GEMM API.
 // The host value `v` contains device pointers; caller owns all device buffers,
@@ -24,7 +24,7 @@ cudaError_t gemm_exact_lowrank_fused1k_cuda(
     int64_t* y,
     cudaStream_t stream = nullptr);
 
-// EXPERIMENTAL PROTOTYPE (not yet compiled or verified on physical GPU hardware):
+// EXPERIMENTAL PROTOTYPE (Issue #1: not yet compiled or verified on physical GPU hardware):
 // H9b Persistent-CTA Z-Reuse 1-kernel fused ExactLowRank GEMM API.
 // Each CTA computes Z_smem[8][64] (4,096 B) ONCE, synchronizes ONCE, and loops
 // across `m_tiles_per_cta` row tiles (64 rows each), reusing Z_smem to cut
@@ -35,6 +35,22 @@ cudaError_t launch_fused_exact_lowrank_persistent_gemm_cuda(
     const uint8_t* x,
     uint32_t k_cols,
     int64_t* y,
+    uint32_t m_tiles_per_cta,
+    cudaStream_t stream = nullptr);
+
+// EXPERIMENTAL PROTOTYPE (Issue #1: not yet compiled or verified on physical GPU hardware):
+// H10b 1-Kernel Fused BytePlane Shared-Memory Unpack-GEMM API.
+// Each CTA owns `m_tiles_per_cta` row tiles (64 rows each) and one 64-col K-tile,
+// streaming X in 64-row N-chunks into CTA shared memory (`x_smem[64][64]`).
+// Constant planes skip global weight reads entirely via SMEM column-sum reductions;
+// Dense planes unpack directly into registers with 0 global decompression buffer.
+// Cleanly returns cudaErrorNotSupported if any plane uses a non-flat codec
+// (e.g. SparseCSR / ExactLowRank / RLE), so callers can fall back.
+cudaError_t launch_fused_byteplane_gemm_cuda(
+    BytePlaneDeviceView bp,
+    const int8_t* x_nk,
+    uint32_t k_cols,
+    int64_t* y_mk,
     uint32_t m_tiles_per_cta,
     cudaStream_t stream = nullptr);
 

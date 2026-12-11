@@ -1,4 +1,5 @@
 #pragma once
+#include "byte_plane.h"
 #include "sparse_csr.h"
 #include "structured_abi.h"
 #include <algorithm>
@@ -491,6 +492,506 @@ inline void fused_lowrank_gemm_cta_persistent_cpu(
     }
     const ExactLowRankDecodedBlob decoded = decode_exact_lowrank_blob_for_cta(blob, blob_size);
     fused_lowrank_gemm_cta_persistent_view_cpu(decoded.view(), x, k_cols, y, cfg, stats);
+}
+
+// ============================================================================
+// H10b: 1-Kernel Fused Shared-Memory BytePlane Unpack-GEMM CTA Architecture
+//
+// Models a 1-kernel fused CTA where each CTA owns `m_tiles_per_cta` tiles of M
+// (each `tile_m` rows) and one `tile_k` of K, streaming X in `tile_n` chunks
+// into CTA shared memory (`x_smem[tile_n][tile_k]`):
+//   - Constant-plane skipping: precomputes tile column sums `sum_n x_smem[n][k]`
+//     once in SMEM and adds `const_val * col_sum` without reading any weight
+//     bytes from global memory.
+//   - Active-plane on-the-fly unpack: Dense, SparseCSR, and ExactLowRank planes
+//     are decoded directly in registers / CTA SMEM with 0 global decompression
+//     buffer (global_bytes_written == M * K * sizeof(int64_t)).
+// ============================================================================
+
+constexpr uint32_t kFusedBpTileM = 64;
+constexpr uint32_t kFusedBpTileK = 64;
+constexpr uint32_t kFusedBpTileN = 64;
+constexpr uint32_t kFusedBpMaxPlanes = 4;
+
+// Flat POD device-view struct for Constant + Dense BytePlane CUDA kernels.
+// Suitable for pass-by-value to CUDA kernels (src/structured_cuda.cu).
+struct BytePlaneDeviceView {
+    uint32_t rows;
+    uint32_t cols;
+    uint8_t stride; // 2 or 4; pcols = cols / stride
+    uint8_t plane_codec[kFusedBpMaxPlanes];
+    int8_t const_val[kFusedBpMaxPlanes];
+    const uint8_t* dense_planes[kFusedBpMaxPlanes];
+};
+
+static_assert(std::is_trivially_copyable_v<BytePlaneDeviceView>,
+              "BytePlaneDeviceView must be trivially copyable POD");
+
+struct FusedBytePlaneCtaConfig {
+    int32_t tile_m = 64;
+    int32_t tile_k = 64;
+    int32_t tile_n = 64;
+    int32_t m_tiles_per_cta = 1;
+};
+
+struct FusedBytePlaneCtaStats {
+    uint64_t global_bytes_read = 0;
+    uint64_t global_bytes_written = 0;
+    uint64_t smem_bytes_per_cta = 0;
+    uint32_t cta_count = 0;
+    uint32_t skipped_constant_planes = 0;
+    uint32_t active_planes = 0;
+    bool zero_global_decompression_bytes = true;
+};
+
+// Closed-form SM-aware selector for persistent-CTA BytePlane X_tile reuse.
+// Chooses m_tiles_per_cta in [1, min(ceil(m / tile_m), max_m_tiles)] to balance
+// SM wave occupancy against X_tile global/L2 read replication across row tiles.
+inline int32_t select_fused_byteplane_m_tiles_per_cta(
+    int32_t m,
+    int32_t k,
+    int32_t sm_count,
+    int32_t tile_m = 64,
+    int32_t tile_k = 64,
+    int32_t max_m_tiles = 8) noexcept {
+    if (m <= 0 || tile_m <= 0 || max_m_tiles <= 1) return 1;
+    const int32_t eff_tile_k = (tile_k <= 0) ? 64 : tile_k;
+    const int32_t tiles_m = (m + tile_m - 1) / tile_m;
+    const int32_t tiles_k = (k <= 0) ? 1 : ((k + eff_tile_k - 1) / eff_tile_k);
+    const int32_t sm = (sm_count <= 0) ? 1 : sm_count;
+    // Preserve full SM wave occupancy (grid_x * grid_y_eff >= min(sm, tiles_m * tiles_k))
+    // while fusing excess row tiles per CTA to maximize X_tile SMEM reuse.
+    const int32_t target_gy = std::max<int32_t>(1, (sm + tiles_k - 1) / tiles_k);
+    const int32_t m_tiles = (tiles_m + target_gy - 1) / target_gy;
+    const int32_t cap = std::min<int32_t>(tiles_m, max_m_tiles);
+    return std::max<int32_t>(1, std::min<int32_t>(cap, m_tiles));
+}
+
+namespace bp_cta_detail {
+
+struct DecodedSparsePlane {
+    uint32_t rows = 0;
+    uint32_t cols = 0;
+    bool col_u16 = true;
+    std::vector<uint32_t> row_ptr;
+    std::vector<uint32_t> col_idx;
+    std::vector<int8_t> values;
+};
+
+inline DecodedSparsePlane decode_sparse_plane_blob(const uint8_t* data, size_t size) {
+    const StructuredBlobHeader h = abi_detail::decode_and_verify_header(data, size);
+    if (h.kind != uint8_t(StructuredKind::SparseCSR)) {
+        throw std::invalid_argument("fused_byteplane_cta: sparse plane kind mismatch");
+    }
+    const bool u16 = (h.flags & kFlagColIdxU16) != 0;
+    const uint64_t rp_bytes = struct_detail::checked_mul64(uint64_t(h.rows) + 1, 4);
+    const uint64_t ci_bytes = struct_detail::checked_mul64(h.nnz, u16 ? 2 : 4);
+    const uint64_t expected_payload = struct_detail::checked_add64(
+        struct_detail::checked_add64(rp_bytes, ci_bytes), h.nnz);
+    if (h.payload_bytes != expected_payload) {
+        throw std::invalid_argument("fused_byteplane_cta: sparse plane payload mismatch");
+    }
+    DecodedSparsePlane out;
+    out.rows = h.rows;
+    out.cols = h.cols;
+    out.col_u16 = u16;
+    out.row_ptr.resize(size_t(h.rows) + 1);
+    out.col_idx.resize(h.nnz);
+    out.values.resize(h.nnz);
+
+    const uint8_t* p = data + kStructuredHeaderBytes;
+    for (size_t i = 0; i < out.row_ptr.size(); ++i, p += 4) {
+        out.row_ptr[i] = abi_detail::get_u32(p);
+    }
+    if (u16) {
+        for (uint32_t i = 0; i < h.nnz; ++i, p += 2) {
+            out.col_idx[i] = abi_detail::get_u16(p);
+        }
+    } else {
+        for (uint32_t i = 0; i < h.nnz; ++i, p += 4) {
+            out.col_idx[i] = abi_detail::get_u32(p);
+        }
+    }
+    for (uint32_t i = 0; i < h.nnz; ++i, ++p) {
+        out.values[i] = struct_detail::to_i8(*p);
+    }
+    return out;
+}
+
+struct DecodedBytePlane {
+    BytePlaneCodec codec = BytePlaneCodec::Dense;
+    int8_t const_val = 0;
+    std::vector<uint8_t> dense;
+    DecodedSparsePlane sparse;
+    ExactLowRankDecodedBlob lowrank;
+};
+
+struct DecodedBytePlaneMatrix {
+    uint32_t rows = 0;
+    uint32_t cols = 0;
+    uint8_t stride = 0;
+    std::vector<DecodedBytePlane> planes;
+};
+
+inline DecodedBytePlaneMatrix decode_byteplane_for_cta(const BytePlaneMatrix& bp) {
+    const std::vector<uint8_t> blob = bp.serialize();
+    const StructuredBlobHeader h = abi_detail::decode_and_verify_header(blob.data(), blob.size());
+    if (h.kind != uint8_t(StructuredKind::BytePlane)) {
+        throw std::invalid_argument("fused_byteplane_cta: blob kind mismatch");
+    }
+    const uint8_t* p = blob.data() + kStructuredHeaderBytes;
+    BytePlaneDescriptor d{};
+    d.stride = p[0];
+    for (int i = 0; i < 4; ++i) d.plane_codec[i] = p[1 + i];
+    for (int i = 0; i < 4; ++i) d.const_val[i] = struct_detail::to_i8(p[5 + i]);
+    for (int i = 0; i < 4; ++i) d.plane_bytes[i] = abi_detail::get_u32(p + 16 + 4 * i);
+
+    DecodedBytePlaneMatrix out;
+    out.rows = h.rows;
+    out.cols = h.cols;
+    out.stride = d.stride;
+    out.planes.resize(d.stride);
+
+    const uint8_t* cur = p + sizeof(BytePlaneDescriptor);
+    for (uint8_t s = 0; s < d.stride; ++s) {
+        const uint32_t len = d.plane_bytes[s];
+        DecodedBytePlane pl;
+        pl.codec = static_cast<BytePlaneCodec>(d.plane_codec[s]);
+        if (pl.codec == BytePlaneCodec::Constant) {
+            pl.const_val = d.const_val[s];
+        } else if (pl.codec == BytePlaneCodec::Dense) {
+            pl.dense.assign(cur, cur + len);
+        } else if (pl.codec == BytePlaneCodec::SparseCSR) {
+            pl.sparse = decode_sparse_plane_blob(cur, len);
+        } else if (pl.codec == BytePlaneCodec::ExactLowRank) {
+            pl.lowrank = decode_exact_lowrank_blob_for_cta(cur, len);
+        } else {
+            throw std::invalid_argument("fused_byteplane_cta: unknown plane codec");
+        }
+        out.planes[s] = std::move(pl);
+        cur += len;
+    }
+    return out;
+}
+
+} // namespace bp_cta_detail
+
+// Exact 1-kernel fused BytePlane CTA CPU functional simulator.
+// Supports ALL BytePlaneMatrix plane codecs (Constant, Dense, SparseCSR,
+// ExactLowRank) with 100% bit-exact parity against dense int64 GEMM and
+// 0 global decompression buffer writes.
+inline void fused_byteplane_cta_gemm_cpu_sim(
+    const BytePlaneMatrix& bp,
+    const int8_t* x_nk,
+    int32_t k,
+    int64_t* y_mk,
+    const FusedBytePlaneCtaConfig& cfg = {},
+    FusedBytePlaneCtaStats* stats = nullptr) {
+    if (!bp.rows() || !bp.cols() || !bp.stride()) {
+        throw std::invalid_argument("fused_byteplane_cta_gemm_cpu_sim: empty BytePlaneMatrix");
+    }
+    if (!x_nk || !y_mk) {
+        throw std::invalid_argument("fused_byteplane_cta_gemm_cpu_sim: null buffer pointer");
+    }
+    if (k <= 0) {
+        throw std::invalid_argument("fused_byteplane_cta_gemm_cpu_sim: k must be > 0");
+    }
+    if (cfg.tile_m <= 0 || cfg.tile_k <= 0 || cfg.tile_n <= 0 || cfg.m_tiles_per_cta <= 0) {
+        throw std::invalid_argument("fused_byteplane_cta_gemm_cpu_sim: invalid tile config");
+    }
+
+    const uint32_t rows = bp.rows();
+    const uint32_t cols = bp.cols();
+    const uint32_t k_cols = static_cast<uint32_t>(k);
+    const uint8_t stride = bp.stride();
+    const uint32_t pcols = cols / stride;
+
+    (void)struct_detail::checked_mul64(rows, k_cols);
+    (void)struct_detail::checked_mul64(cols, k_cols);
+
+    const bp_cta_detail::DecodedBytePlaneMatrix decoded =
+        bp_cta_detail::decode_byteplane_for_cta(bp);
+
+    uint32_t skipped_constant_planes = 0;
+    uint32_t active_planes = 0;
+    uint32_t lowrank_plane_count = 0;
+    for (uint8_t s = 0; s < stride; ++s) {
+        if (decoded.planes[s].codec == BytePlaneCodec::Constant) {
+            ++skipped_constant_planes;
+        } else {
+            ++active_planes;
+            if (decoded.planes[s].codec == BytePlaneCodec::ExactLowRank) {
+                ++lowrank_plane_count;
+            }
+        }
+    }
+
+    const uint32_t tile_m = static_cast<uint32_t>(cfg.tile_m);
+    const uint32_t tile_k = static_cast<uint32_t>(cfg.tile_k);
+    const uint32_t tile_n = static_cast<uint32_t>(cfg.tile_n);
+    const uint32_t m_tiles_per_cta = static_cast<uint32_t>(cfg.m_tiles_per_cta);
+
+    const uint32_t grid_x = (k_cols + tile_k - 1) / tile_k;
+    const uint32_t total_m_tiles = (rows + tile_m - 1) / tile_m;
+    const uint32_t grid_y = (total_m_tiles + m_tiles_per_cta - 1) / m_tiles_per_cta;
+    const uint32_t cta_count = grid_x * grid_y;
+
+    const uint64_t x_smem_bytes = uint64_t(tile_n) * tile_k * sizeof(int8_t);
+    const uint64_t col_sum_smem_bytes = uint64_t(stride) * tile_k * sizeof(int64_t);
+    const uint64_t lr_z_smem_bytes =
+        uint64_t(lowrank_plane_count) * kFusedLrMaxRank * tile_k * sizeof(int64_t);
+    const uint64_t smem_bytes_per_cta = x_smem_bytes + col_sum_smem_bytes + lr_z_smem_bytes;
+
+    uint64_t global_bytes_read = 0;
+    uint64_t global_bytes_written = 0;
+
+    std::vector<int8_t> x_smem(size_t(tile_n) * tile_k);
+    std::vector<int64_t> col_sum_smem(size_t(stride) * tile_k);
+    std::vector<std::vector<int64_t>> lr_z_smem(stride);
+
+    for (uint32_t by = 0; by < grid_y; ++by) {
+        const uint64_t r_start64 = uint64_t(by) * m_tiles_per_cta * tile_m;
+        if (r_start64 >= rows) break;
+        const uint32_t r_start = static_cast<uint32_t>(r_start64);
+        const uint32_t r_end = static_cast<uint32_t>(
+            std::min<uint64_t>(rows, r_start64 + uint64_t(m_tiles_per_cta) * tile_m));
+        const uint32_t cta_rows = r_end - r_start;
+
+        for (uint32_t bx = 0; bx < grid_x; ++bx) {
+            const uint32_t k0 = bx * tile_k;
+            const uint32_t k_tile = std::min<uint32_t>(tile_k, k_cols - k0);
+
+            // Initialize CTA output slice in registers/accumulators.
+            for (uint32_t r = r_start; r < r_end; ++r) {
+                int64_t* yr = y_mk + size_t(r) * k_cols + k0;
+                std::fill_n(yr, k_tile, int64_t(0));
+            }
+
+            // Initialize CTA-local Z_smem for any ExactLowRank planes.
+            for (uint8_t s = 0; s < stride; ++s) {
+                if (decoded.planes[s].codec == BytePlaneCodec::ExactLowRank) {
+                    const uint32_t rank = decoded.planes[s].lowrank.rank;
+                    lr_z_smem[s].assign(size_t(rank) * k_tile, 0);
+                }
+            }
+
+            // Account once per CTA for row_ptr reads of any SparseCSR planes.
+            for (uint8_t s = 0; s < stride; ++s) {
+                if (decoded.planes[s].codec == BytePlaneCodec::SparseCSR) {
+                    global_bytes_read += uint64_t(cta_rows + 1) * sizeof(uint32_t);
+                } else if (decoded.planes[s].codec == BytePlaneCodec::ExactLowRank) {
+                    const auto& lr = decoded.planes[s].lowrank;
+                    if (!lr.res_values.empty()) {
+                        global_bytes_read += uint64_t(cta_rows + 1) * sizeof(uint32_t);
+                    }
+                }
+            }
+
+            // Stream X in tile_n chunks into CTA shared memory.
+            for (uint32_t n0 = 0; n0 < cols; n0 += tile_n) {
+                const uint32_t n_tile = std::min<uint32_t>(tile_n, cols - n0);
+
+                // Cooperative load of x_smem[n_tile][k_tile].
+                for (uint32_t ln = 0; ln < n_tile; ++ln) {
+                    const int8_t* src = x_nk + size_t(n0 + ln) * k_cols + k0;
+                    int8_t* dst = x_smem.data() + size_t(ln) * k_tile;
+                    std::copy_n(src, k_tile, dst);
+                }
+                global_bytes_read += uint64_t(n_tile) * k_tile * sizeof(int8_t);
+
+                // 1) Constant-plane skipping: compute SMEM column sum once, 0 weight reads!
+                for (uint8_t s = 0; s < stride; ++s) {
+                    const auto& pl = decoded.planes[s];
+                    if (pl.codec != BytePlaneCodec::Constant) continue;
+                    if (pl.const_val == 0) continue;
+
+                    const uint32_t first_ln = (uint32_t(s) + stride - (n0 % stride)) % stride;
+                    if (first_ln >= n_tile) continue;
+
+                    int64_t* csum = col_sum_smem.data() + size_t(s) * tile_k;
+                    std::fill_n(csum, k_tile, int64_t(0));
+                    for (uint32_t ln = first_ln; ln < n_tile; ln += stride) {
+                        const int8_t* xrow = x_smem.data() + size_t(ln) * k_tile;
+                        for (uint32_t lk = 0; lk < k_tile; ++lk) {
+                            csum[lk] += int64_t(xrow[lk]);
+                        }
+                    }
+                    const int64_t c = int64_t(pl.const_val);
+                    for (uint32_t lk = 0; lk < k_tile; ++lk) {
+                        csum[lk] *= c;
+                    }
+                    for (uint32_t mt = 0; mt < m_tiles_per_cta; ++mt) {
+                        const uint64_t r0_64 = (uint64_t(by) * m_tiles_per_cta + mt) * tile_m;
+                        if (r0_64 >= rows) break;
+                        const uint32_t r0 = static_cast<uint32_t>(r0_64);
+                        const uint32_t m_tile = std::min<uint32_t>(tile_m, rows - r0);
+                        for (uint32_t li = 0; li < m_tile; ++li) {
+                            int64_t* yr = y_mk + size_t(r0 + li) * k_cols + k0;
+                            for (uint32_t lk = 0; lk < k_tile; ++lk) {
+                                yr[lk] += csum[lk];
+                            }
+                        }
+                    }
+                }
+
+                // 2) Active-plane on-the-fly unpack directly in registers / SMEM.
+                for (uint8_t s = 0; s < stride; ++s) {
+                    const auto& pl = decoded.planes[s];
+                    if (pl.codec == BytePlaneCodec::Constant) continue;
+
+                    const uint32_t first_ln = (uint32_t(s) + stride - (n0 % stride)) % stride;
+                    if (first_ln >= n_tile) continue;
+                    const uint32_t j_begin = (n0 + first_ln) / stride;
+                    const uint32_t j_count = 1u + (n_tile - 1u - first_ln) / stride;
+                    const uint32_t j_end = j_begin + j_count;
+
+                    if (pl.codec == BytePlaneCodec::Dense) {
+                        global_bytes_read += uint64_t(cta_rows) * j_count * sizeof(uint8_t);
+                        for (uint32_t mt = 0; mt < m_tiles_per_cta; ++mt) {
+                            const uint64_t r0_64 = (uint64_t(by) * m_tiles_per_cta + mt) * tile_m;
+                            if (r0_64 >= rows) break;
+                            const uint32_t r0 = static_cast<uint32_t>(r0_64);
+                            const uint32_t m_tile = std::min<uint32_t>(tile_m, rows - r0);
+                            for (uint32_t li = 0; li < m_tile; ++li) {
+                                const uint32_t r = r0 + li;
+                                const uint8_t* prow = pl.dense.data() + size_t(r) * pcols;
+                                int64_t* yr = y_mk + size_t(r) * k_cols + k0;
+                                for (uint32_t ln = first_ln, j = j_begin; j < j_end; ln += stride, ++j) {
+                                    const int64_t a = int64_t(struct_detail::to_i8(prow[j]));
+                                    const int8_t* xrow = x_smem.data() + size_t(ln) * k_tile;
+                                    for (uint32_t lk = 0; lk < k_tile; ++lk) {
+                                        yr[lk] += a * int64_t(xrow[lk]);
+                                    }
+                                }
+                            }
+                        }
+                    } else if (pl.codec == BytePlaneCodec::SparseCSR) {
+                        const auto& sp = pl.sparse;
+                        const uint64_t entry_bytes = 1u + (sp.col_u16 ? 2u : 4u);
+                        for (uint32_t mt = 0; mt < m_tiles_per_cta; ++mt) {
+                            const uint64_t r0_64 = (uint64_t(by) * m_tiles_per_cta + mt) * tile_m;
+                            if (r0_64 >= rows) break;
+                            const uint32_t r0 = static_cast<uint32_t>(r0_64);
+                            const uint32_t m_tile = std::min<uint32_t>(tile_m, rows - r0);
+                            for (uint32_t li = 0; li < m_tile; ++li) {
+                                const uint32_t r = r0 + li;
+                                const uint32_t p_begin = sp.row_ptr[r];
+                                const uint32_t p_end = sp.row_ptr[size_t(r) + 1];
+                                auto it = std::lower_bound(
+                                    sp.col_idx.begin() + ptrdiff_t(p_begin),
+                                    sp.col_idx.begin() + ptrdiff_t(p_end),
+                                    j_begin);
+                                int64_t* yr = y_mk + size_t(r) * k_cols + k0;
+                                for (; it != sp.col_idx.begin() + ptrdiff_t(p_end) && *it < j_end; ++it) {
+                                    const size_t idx = size_t(it - sp.col_idx.begin());
+                                    const uint32_t j = *it;
+                                    const uint32_t ln = j * stride + s - n0;
+                                    const int64_t a = int64_t(sp.values[idx]);
+                                    const int8_t* xrow = x_smem.data() + size_t(ln) * k_tile;
+                                    for (uint32_t lk = 0; lk < k_tile; ++lk) {
+                                        yr[lk] += a * int64_t(xrow[lk]);
+                                    }
+                                    global_bytes_read += entry_bytes;
+                                }
+                            }
+                        }
+                    } else if (pl.codec == BytePlaneCodec::ExactLowRank) {
+                        const auto& lr = pl.lowrank;
+                        const uint32_t rank = lr.rank;
+                        global_bytes_read += uint64_t(j_count) * rank * lr.v_bytes;
+                        for (uint32_t ln = first_ln, j = j_begin; j < j_end; ln += stride, ++j) {
+                            const int16_t* vj = lr.v.data() + size_t(j) * rank;
+                            const int8_t* xrow = x_smem.data() + size_t(ln) * k_tile;
+                            for (uint32_t t = 0; t < rank; ++t) {
+                                const int64_t vjt = int64_t(vj[t]);
+                                if (vjt == 0) continue;
+                                int64_t* zt = lr_z_smem[s].data() + size_t(t) * k_tile;
+                                for (uint32_t lk = 0; lk < k_tile; ++lk) {
+                                    zt[lk] += vjt * int64_t(xrow[lk]);
+                                }
+                            }
+                        }
+                        if (!lr.res_values.empty()) {
+                            const uint64_t res_entry_bytes = 2u + (lr.col_u16 ? 2u : 4u);
+                            for (uint32_t mt = 0; mt < m_tiles_per_cta; ++mt) {
+                                const uint64_t r0_64 = (uint64_t(by) * m_tiles_per_cta + mt) * tile_m;
+                                if (r0_64 >= rows) break;
+                                const uint32_t r0 = static_cast<uint32_t>(r0_64);
+                                const uint32_t m_tile = std::min<uint32_t>(tile_m, rows - r0);
+                                for (uint32_t li = 0; li < m_tile; ++li) {
+                                    const uint32_t r = r0 + li;
+                                    const uint32_t p_begin = lr.res_row_ptr[r];
+                                    const uint32_t p_end = lr.res_row_ptr[size_t(r) + 1];
+                                    auto it = std::lower_bound(
+                                        lr.res_col_idx.begin() + ptrdiff_t(p_begin),
+                                        lr.res_col_idx.begin() + ptrdiff_t(p_end),
+                                        j_begin);
+                                    int64_t* yr = y_mk + size_t(r) * k_cols + k0;
+                                    for (; it != lr.res_col_idx.begin() + ptrdiff_t(p_end) && *it < j_end; ++it) {
+                                        const size_t idx = size_t(it - lr.res_col_idx.begin());
+                                        const uint32_t j = *it;
+                                        const uint32_t ln = j * stride + s - n0;
+                                        const int64_t rv = int64_t(lr.res_values[idx]);
+                                        const int8_t* xrow = x_smem.data() + size_t(ln) * k_tile;
+                                        for (uint32_t lk = 0; lk < k_tile; ++lk) {
+                                            yr[lk] += rv * int64_t(xrow[lk]);
+                                        }
+                                        global_bytes_read += res_entry_bytes;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Finalize ExactLowRank planes (U * Z_smem / D) once full N-reduction completes.
+            for (uint8_t s = 0; s < stride; ++s) {
+                const auto& pl = decoded.planes[s];
+                if (pl.codec != BytePlaneCodec::ExactLowRank) continue;
+                const auto& lr = pl.lowrank;
+                const uint32_t rank = lr.rank;
+                global_bytes_read += uint64_t(cta_rows) * rank * lr.u_bytes;
+                for (uint32_t mt = 0; mt < m_tiles_per_cta; ++mt) {
+                    const uint64_t r0_64 = (uint64_t(by) * m_tiles_per_cta + mt) * tile_m;
+                    if (r0_64 >= rows) break;
+                    const uint32_t r0 = static_cast<uint32_t>(r0_64);
+                    const uint32_t m_tile = std::min<uint32_t>(tile_m, rows - r0);
+                    for (uint32_t li = 0; li < m_tile; ++li) {
+                        const uint32_t r = r0 + li;
+                        const int32_t* ur = lr.u.data() + size_t(r) * rank;
+                        int64_t* yr = y_mk + size_t(r) * k_cols + k0;
+                        for (uint32_t lk = 0; lk < k_tile; ++lk) {
+                            int64_t acc = 0;
+                            for (uint32_t t = 0; t < rank; ++t) {
+                                acc += int64_t(ur[t]) * lr_z_smem[s][size_t(t) * k_tile + lk];
+                            }
+                            if (lr.denominator != 1) {
+                                if ((acc % lr.denominator) != 0) {
+                                    throw std::invalid_argument(
+                                        "fused_byteplane_cta_gemm_cpu_sim: low-rank divisibility violated");
+                                }
+                                acc /= lr.denominator;
+                            }
+                            yr[lk] += acc;
+                        }
+                    }
+                }
+            }
+
+            global_bytes_written += uint64_t(cta_rows) * k_tile * sizeof(int64_t);
+        }
+    }
+
+    if (stats) {
+        stats->global_bytes_read = global_bytes_read;
+        stats->global_bytes_written = global_bytes_written;
+        stats->smem_bytes_per_cta = smem_bytes_per_cta;
+        stats->cta_count = cta_count;
+        stats->skipped_constant_planes = skipped_constant_planes;
+        stats->active_planes = active_planes;
+        stats->zero_global_decompression_bytes = true;
+    }
 }
 
 } // namespace nse

@@ -173,6 +173,107 @@ __global__ void gemm_exact_lowrank_fused1k_persistent_kernel(
     }
 }
 
+// EXPERIMENTAL PROTOTYPE (Issue #1: not yet compiled or verified on physical GPU hardware):
+// H10b 1-Kernel Fused BytePlane Shared-Memory Unpack-GEMM kernel:
+//   Grid:  dim3(ceil(k_cols / 64), ceil(ceil(rows / 64) / m_tiles_per_cta), 1)
+//   Block: dim3(256, 1, 1)
+//   SMEM:  x_smem[64][64] (4,096 B) + col_sum_smem[4][64] (2,048 B) = 6,144 B/CTA
+// Streams X in 64-row N-chunks into CTA shared memory and reuses x_smem across
+// `m_tiles_per_cta` row tiles. Constant planes skip global weight reads entirely
+// via SMEM column-sum reductions; Dense planes unpack directly into registers
+// with 0 global decompression buffer.
+__global__ void fused_byteplane_gemm_kernel(
+    BytePlaneDeviceView bp,
+    const int8_t* __restrict__ x_nk,
+    uint32_t k_cols,
+    int64_t* __restrict__ y_mk,
+    uint32_t m_tiles_per_cta) {
+    __shared__ int8_t x_smem[kFusedBpTileN][kFusedBpTileK];
+    __shared__ int64_t col_sum_smem[kFusedBpMaxPlanes][kFusedBpTileK];
+
+    const uint32_t k0 = blockIdx.x * kFusedBpTileK;
+    const uint64_t r0_first64 =
+        static_cast<uint64_t>(blockIdx.y) * m_tiles_per_cta * kFusedBpTileM;
+    if (k0 >= k_cols || r0_first64 >= bp.rows) return;
+
+    const uint32_t k_rem = k_cols - k0;
+    const uint32_t k_tile = (k_rem < kFusedBpTileK) ? k_rem : kFusedBpTileK;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t stride = static_cast<uint32_t>(bp.stride);
+    const uint32_t pcols = bp.cols / stride;
+
+    for (uint32_t n0 = 0; n0 < bp.cols; n0 += kFusedBpTileN) {
+        const uint32_t n_rem = bp.cols - n0;
+        const uint32_t n_tile = (n_rem < kFusedBpTileN) ? n_rem : kFusedBpTileN;
+
+        // 1) Cooperative load of x_smem[n_tile][k_tile].
+        const uint32_t x_elems = n_tile * k_tile;
+        for (uint32_t idx = tid; idx < x_elems; idx += blockDim.x) {
+            const uint32_t ln = idx / k_tile;
+            const uint32_t lk = idx % k_tile;
+            x_smem[ln][lk] = x_nk[static_cast<size_t>(n0 + ln) * k_cols + (k0 + lk)];
+        }
+        __syncthreads();
+
+        // 2) Constant-plane skipping: compute SMEM column sums once per N-chunk (0 weight reads).
+        for (uint32_t s = 0; s < stride; ++s) {
+            if (bp.plane_codec[s] != static_cast<uint8_t>(BytePlaneCodec::Constant) ||
+                bp.const_val[s] == 0) {
+                continue;
+            }
+            const uint32_t first_ln = (s + stride - (n0 % stride)) % stride;
+            for (uint32_t lk = tid; lk < k_tile; lk += blockDim.x) {
+                int64_t csum = 0;
+                for (uint32_t ln = first_ln; ln < n_tile; ln += stride) {
+                    csum += static_cast<int64_t>(x_smem[ln][lk]);
+                }
+                col_sum_smem[s][lk] = csum * static_cast<int64_t>(bp.const_val[s]);
+            }
+        }
+        __syncthreads();
+
+        // 3) Persistent row-tile loop reusing x_smem and col_sum_smem across m_tiles_per_cta tiles.
+        for (uint32_t mt = 0; mt < m_tiles_per_cta; ++mt) {
+            const uint64_t r0_64 =
+                (static_cast<uint64_t>(blockIdx.y) * m_tiles_per_cta + mt) * kFusedBpTileM;
+            if (r0_64 >= bp.rows) break;
+            const uint32_t r0 = static_cast<uint32_t>(r0_64);
+            const uint32_t m_rem = bp.rows - r0;
+            const uint32_t m_tile = (m_rem < kFusedBpTileM) ? m_rem : kFusedBpTileM;
+
+            const uint32_t out_elems = m_tile * k_tile;
+            for (uint32_t idx = tid; idx < out_elems; idx += blockDim.x) {
+                const uint32_t li = idx / k_tile;
+                const uint32_t lk = idx % k_tile;
+                const uint32_t i = r0 + li;
+                const uint32_t k_col = k0 + lk;
+                const size_t y_idx = static_cast<size_t>(i) * k_cols + k_col;
+
+                int64_t acc = (n0 == 0) ? 0 : y_mk[y_idx];
+
+                for (uint32_t s = 0; s < stride; ++s) {
+                    const uint8_t codec = bp.plane_codec[s];
+                    if (codec == static_cast<uint8_t>(BytePlaneCodec::Constant)) {
+                        if (bp.const_val[s] != 0) {
+                            acc += col_sum_smem[s][lk];
+                        }
+                    } else if (codec == static_cast<uint8_t>(BytePlaneCodec::Dense)) {
+                        const uint32_t first_ln = (s + stride - (n0 % stride)) % stride;
+                        const uint8_t* prow = bp.dense_planes[s] + static_cast<size_t>(i) * pcols;
+                        for (uint32_t ln = first_ln; ln < n_tile; ln += stride) {
+                            const uint32_t j = (n0 + ln) / stride;
+                            const int64_t w = static_cast<int64_t>(signed_byte_i8(prow[j]));
+                            acc += w * static_cast<int64_t>(x_smem[ln][lk]);
+                        }
+                    }
+                }
+                y_mk[y_idx] = acc;
+            }
+        }
+        __syncthreads();
+    }
+}
+
 } // namespace
 
 cudaError_t gemm_exact_lowrank_fused1k_cuda(
@@ -243,6 +344,51 @@ cudaError_t launch_fused_exact_lowrank_persistent_gemm_cuda(
 
     gemm_exact_lowrank_fused1k_persistent_kernel<<<grid, block, 0, stream>>>(
         v, x, k_cols, y, m_tiles_per_cta);
+    return cudaGetLastError();
+}
+
+// EXPERIMENTAL PROTOTYPE (Issue #1: not yet compiled or verified on physical GPU hardware):
+cudaError_t launch_fused_byteplane_gemm_cuda(
+    BytePlaneDeviceView bp,
+    const int8_t* x_nk,
+    uint32_t k_cols,
+    int64_t* y_mk,
+    uint32_t m_tiles_per_cta,
+    cudaStream_t stream) {
+    if (m_tiles_per_cta == 0) {
+        return cudaErrorInvalidValue;
+    }
+    if (!bp.rows || !bp.cols || !k_cols || !x_nk || !y_mk) {
+        return cudaErrorInvalidValue;
+    }
+    if ((bp.stride != 2 && bp.stride != 4) || (bp.cols % bp.stride) != 0) {
+        return cudaErrorInvalidValue;
+    }
+    for (uint8_t s = 0; s < bp.stride; ++s) {
+        const uint8_t codec = bp.plane_codec[s];
+        if (codec == static_cast<uint8_t>(BytePlaneCodec::Constant)) {
+            continue;
+        }
+        if (codec == static_cast<uint8_t>(BytePlaneCodec::Dense)) {
+            if (!bp.dense_planes[s]) {
+                return cudaErrorInvalidValue;
+            }
+            continue;
+        }
+        // Cleanly signal unsupported/fallback for non-flat planes (SparseCSR / ExactLowRank / RLE).
+        return cudaErrorNotSupported;
+    }
+
+    const uint32_t total_m_tiles = (bp.rows + kFusedBpTileM - 1) / kFusedBpTileM;
+    const uint32_t grid_y = (total_m_tiles + m_tiles_per_cta - 1) / m_tiles_per_cta;
+    const dim3 grid(
+        (k_cols + kFusedBpTileK - 1) / kFusedBpTileK,
+        grid_y,
+        1);
+    const dim3 block(kFusedLrBlockThreads, 1, 1);
+
+    fused_byteplane_gemm_kernel<<<grid, block, 0, stream>>>(
+        bp, x_nk, k_cols, y_mk, m_tiles_per_cta);
     return cudaGetLastError();
 }
 
