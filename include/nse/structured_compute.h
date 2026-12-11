@@ -1,7 +1,25 @@
 #pragma once
 #include "byte_plane.h"
+#include "storage_image.h"
 
 namespace nse {
+
+inline uint64_t structured_content_hash64(const uint8_t* data, size_t nbytes) noexcept {
+    uint64_t h = UINT64_C(14695981039346656037);
+    if (data) {
+        for (size_t i = 0; i < nbytes; ++i) {
+            h ^= uint64_t(data[i]);
+            h *= UINT64_C(1099511628211);
+        }
+    }
+    h ^= uint64_t(nbytes);
+    h ^= h >> 33;
+    h *= UINT64_C(0xff51afd7ed558ccd);
+    h ^= h >> 33;
+    h *= UINT64_C(0xc4ceb9fe1a85ec53);
+    h ^= h >> 33;
+    return h;
+}
 
 struct StructuredDispatchOptions {
     uint64_t max_working_bytes = UINT64_MAX;
@@ -32,6 +50,7 @@ class StructuredDispatch {
     std::vector<StructuredRouteEstimate> estimates_;
 
     std::unique_ptr<PreparedMatvec> direct_;
+    std::unique_ptr<PackedMatrix> direct_source_;
     std::unique_ptr<SparseCsrMatrix> sparse_;
     std::unique_ptr<ExactLowRankMatrix> lowrank_;
     std::unique_ptr<BytePlaneMatrix> byteplane_;
@@ -49,6 +68,7 @@ class StructuredDispatch {
     static StructuredDispatch prepare_from_dense_and_optional_direct(
         std::vector<uint8_t> dense,
         std::unique_ptr<PreparedMatvec> direct_opt,
+        std::unique_ptr<PackedMatrix> direct_source_opt,
         uint32_t rows, uint32_t cols,
         StructuredDispatchOptions opt) {
         using struct_detail::checked_add64;
@@ -190,6 +210,7 @@ class StructuredDispatch {
         switch (out.route_) {
             case StructuredRoute::Direct:
                 out.direct_ = std::move(direct_opt);
+                out.direct_source_ = std::move(direct_source_opt);
                 break;
             case StructuredRoute::SparseCSR:
                 out.sparse_ = std::move(sparse);
@@ -225,25 +246,25 @@ public:
     static StructuredDispatch prepare_raw(const std::vector<uint8_t>& data,
                                           uint32_t rows, uint32_t cols,
                                           StructuredDispatchOptions opt = {}) {
-        return prepare_from_dense_and_optional_direct(data, nullptr, rows, cols, opt);
+        return prepare_from_dense_and_optional_direct(data, nullptr, nullptr, rows, cols, opt);
     }
 
     static StructuredDispatch prepare(const PackedMatrix& source,
                                       uint32_t rows, uint32_t cols,
                                       StructuredDispatchOptions opt = {}) {
         (void)plan_upload(source, rows, cols);
-        const PackedMatrix owned = source;
-        const auto alloc = plan_upload(owned, rows, cols);
-        auto direct = std::make_unique<PreparedMatvec>(PreparedMatvec::prepare(owned, rows, cols));
+        auto owned = std::make_unique<PackedMatrix>(source);
+        const auto alloc = plan_upload(*owned, rows, cols);
+        auto direct = std::make_unique<PreparedMatvec>(PreparedMatvec::prepare(*owned, rows, cols));
         std::vector<uint8_t> dense(size_t(alloc.logical_bytes));
-        const auto view = owned.view();
+        const auto view = owned->view();
         for (uint64_t page = 0; page < view.page_count; ++page) {
             TileAccess access{};
             if (!access_tile(view, page, access) || !decode_tile_fast_cpu(access, dense.data() + access.address)) {
                 throw std::invalid_argument("StructuredDispatch: page structure or CRC rejected");
             }
         }
-        return prepare_from_dense_and_optional_direct(std::move(dense), std::move(direct), rows, cols, opt);
+        return prepare_from_dense_and_optional_direct(std::move(dense), std::move(direct), std::move(owned), rows, cols, opt);
     }
 
     // Incrementally patch an existing ExactLowRank dispatch plan via algebraic factor append &
@@ -566,6 +587,185 @@ public:
     std::vector<int64_t> matvec(const std::vector<uint8_t>& x, StructuredGemmStats* stats = nullptr) const {
         if (x.size() != cols_) throw std::invalid_argument("StructuredDispatch::matvec input length mismatch");
         return gemm(x.data(), 1, stats);
+    }
+
+    uint64_t work_estimate() const noexcept {
+        for (const auto& est : estimates_) {
+            if (est.route == route_) return est.work_units;
+        }
+        return 0;
+    }
+
+    // Lossless binary plan serialization with NSEP header + active-route payload + IEEE 802.3 CRC-32.
+    std::vector<uint8_t> serialize_plan() const {
+        using struct_detail::checked_mul64;
+        if (!rows_ || !cols_) {
+            throw std::invalid_argument("StructuredDispatch::serialize_plan empty plan");
+        }
+        std::vector<uint8_t> payload;
+        switch (route_) {
+            case StructuredRoute::SparseCSR:
+                if (!sparse_) throw std::logic_error("StructuredDispatch::serialize_plan missing sparse payload");
+                payload = sparse_->serialize();
+                break;
+            case StructuredRoute::ExactLowRank:
+                if (!lowrank_) throw std::logic_error("StructuredDispatch::serialize_plan missing lowrank payload");
+                payload = lowrank_->serialize();
+                break;
+            case StructuredRoute::BytePlane:
+                if (!byteplane_) throw std::logic_error("StructuredDispatch::serialize_plan missing byteplane payload");
+                payload = byteplane_->serialize();
+                break;
+            case StructuredRoute::Dictionary: {
+                if (!unique_rows_ || unique_rows_ > rows_ || row_ids_.size() != rows_ ||
+                    values_.size() != checked_mul64(unique_rows_, cols_)) {
+                    throw std::logic_error("StructuredDispatch::serialize_plan invalid dictionary state");
+                }
+                payload.reserve(4 + size_t(rows_) * 4 + values_.size());
+                abi_detail::put_u32(payload, unique_rows_);
+                for (uint32_t id : row_ids_) abi_detail::put_u32(payload, id);
+                payload.insert(payload.end(), values_.begin(), values_.end());
+                break;
+            }
+            case StructuredRoute::Direct:
+                if (!direct_ || !direct_source_) {
+                    throw std::logic_error("StructuredDispatch::serialize_plan missing direct source");
+                }
+                payload = encode_packed_image(*direct_source_, rows_, cols_);
+                break;
+            case StructuredRoute::Dense:
+                if (values_.size() != checked_mul64(rows_, cols_)) {
+                    throw std::logic_error("StructuredDispatch::serialize_plan invalid dense payload");
+                }
+                payload = values_;
+                break;
+        }
+
+        constexpr uint32_t kPlanMagicVersion = 1;
+        std::vector<uint8_t> out;
+        out.reserve(68 + payload.size() + 4);
+        out.push_back(uint8_t('N'));
+        out.push_back(uint8_t('S'));
+        out.push_back(uint8_t('E'));
+        out.push_back(uint8_t('P'));
+        abi_detail::put_u32(out, kPlanMagicVersion);
+        abi_detail::put_u32(out, rows_);
+        abi_detail::put_u32(out, cols_);
+        abi_detail::put_u32(out, static_cast<uint32_t>(route_));
+        abi_detail::put_u64(out, working_bytes_);
+        abi_detail::put_u64(out, stored_bytes_);
+        abi_detail::put_u64(out, max_working_bytes_);
+        abi_detail::put_u64(out, records_bytes_);
+        abi_detail::put_u64(out, work_estimate());
+        abi_detail::put_u64(out, uint64_t(payload.size()));
+        out.insert(out.end(), payload.begin(), payload.end());
+        const uint32_t checksum = crc32(out.data(), out.size());
+        abi_detail::put_u32(out, checksum);
+        return out;
+    }
+
+    // Strict, exception-safe binary plan deserializer: validates magic, version, CRC-32,
+    // bounds, and route-specific invariants before assigning *out.
+    static bool deserialize_plan(const uint8_t* blob, size_t len, StructuredDispatch* out) {
+        using struct_detail::checked_add64;
+        using struct_detail::checked_mul64;
+        constexpr size_t kHeaderBytes = 68;
+        constexpr size_t kTrailerBytes = 4;
+        if (!blob || !out || len < kHeaderBytes + kTrailerBytes) return false;
+        if (blob[0] != 'N' || blob[1] != 'S' || blob[2] != 'E' || blob[3] != 'P') return false;
+        if (abi_detail::get_u32(blob + 4) != 1u) return false;
+
+        const uint32_t stored_crc = abi_detail::get_u32(blob + len - kTrailerBytes);
+        const uint32_t actual_crc = crc32(blob, len - kTrailerBytes);
+        if (stored_crc != actual_crc) return false;
+
+        const uint32_t rows = abi_detail::get_u32(blob + 8);
+        const uint32_t cols = abi_detail::get_u32(blob + 12);
+        const uint32_t route_raw = abi_detail::get_u32(blob + 16);
+        const uint64_t plan_bytes = abi_detail::get_u64(blob + 20);
+        const uint64_t stored_bytes = abi_detail::get_u64(blob + 28);
+        const uint64_t max_wb = abi_detail::get_u64(blob + 36);
+        const uint64_t rec_bytes = abi_detail::get_u64(blob + 44);
+        const uint64_t work_est = abi_detail::get_u64(blob + 52);
+        const uint64_t payload_len = abi_detail::get_u64(blob + 60);
+
+        if (!rows || !cols || route_raw > static_cast<uint32_t>(StructuredRoute::Dense)) return false;
+        if (payload_len != uint64_t(len - kHeaderBytes - kTrailerBytes)) return false;
+
+        const uint8_t* payload = blob + kHeaderBytes;
+        const auto route = static_cast<StructuredRoute>(route_raw);
+
+        try {
+            const uint64_t logical = checked_mul64(rows, cols);
+            StructuredDispatch next;
+            next.route_ = route;
+            next.rows_ = rows;
+            next.cols_ = cols;
+            next.working_bytes_ = plan_bytes;
+            next.stored_bytes_ = stored_bytes;
+            next.max_working_bytes_ = max_wb;
+            next.records_bytes_ = rec_bytes;
+            next.estimates_.push_back({route, plan_bytes, stored_bytes, work_est, plan_bytes <= max_wb});
+
+            switch (route) {
+                case StructuredRoute::SparseCSR: {
+                    auto sp = SparseCsrMatrix::deserialize(payload, size_t(payload_len));
+                    if (sp.rows() != rows || sp.cols() != cols) return false;
+                    next.sparse_ = std::make_unique<SparseCsrMatrix>(std::move(sp));
+                    break;
+                }
+                case StructuredRoute::ExactLowRank: {
+                    auto lr = ExactLowRankMatrix::deserialize(payload, size_t(payload_len));
+                    if (lr.rows() != rows || lr.cols() != cols || !lr.rank() || lr.denominator() == 0) {
+                        return false;
+                    }
+                    next.lowrank_ = std::make_unique<ExactLowRankMatrix>(std::move(lr));
+                    break;
+                }
+                case StructuredRoute::BytePlane: {
+                    auto bp = BytePlaneMatrix::deserialize(payload, size_t(payload_len));
+                    if (bp.rows() != rows || bp.cols() != cols) return false;
+                    next.byteplane_ = std::make_unique<BytePlaneMatrix>(std::move(bp));
+                    break;
+                }
+                case StructuredRoute::Dictionary: {
+                    if (payload_len < 4) return false;
+                    const uint32_t uniq = abi_detail::get_u32(payload);
+                    if (!uniq || uniq > rows) return false;
+                    const uint64_t ids_bytes = checked_mul64(rows, sizeof(uint32_t));
+                    const uint64_t vals_bytes = checked_mul64(uniq, cols);
+                    const uint64_t expected_len = checked_add64(4, checked_add64(ids_bytes, vals_bytes));
+                    if (payload_len != expected_len) return false;
+                    next.unique_rows_ = uniq;
+                    next.row_ids_.resize(rows);
+                    for (uint32_t r = 0; r < rows; ++r) {
+                        const uint32_t id = abi_detail::get_u32(payload + 4 + size_t(r) * 4);
+                        if (id >= uniq) return false;
+                        next.row_ids_[r] = id;
+                    }
+                    const uint8_t* vals_ptr = payload + 4 + size_t(ids_bytes);
+                    next.values_.assign(vals_ptr, vals_ptr + size_t(vals_bytes));
+                    break;
+                }
+                case StructuredRoute::Direct: {
+                    std::vector<uint8_t> img_bytes(payload, payload + size_t(payload_len));
+                    auto img = decode_packed_image(img_bytes, logical);
+                    if (img.rows != rows || img.cols != cols) return false;
+                    next.direct_ = std::make_unique<PreparedMatvec>(PreparedMatvec::prepare(img.packed, rows, cols));
+                    next.direct_source_ = std::make_unique<PackedMatrix>(std::move(img.packed));
+                    break;
+                }
+                case StructuredRoute::Dense: {
+                    if (payload_len != logical) return false;
+                    next.values_.assign(payload, payload + size_t(payload_len));
+                    break;
+                }
+            }
+            *out = std::move(next);
+            return true;
+        } catch (...) {
+            return false;
+        }
     }
 };
 
