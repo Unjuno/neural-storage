@@ -265,10 +265,11 @@ void test_cache_reuse_invalidation_and_cow(){
     complete_structured(j_rewarm,gemm_oracle(a,R,C,x_k16,16),16);
     check(j_rewarm->reused_preparation(),"structured slot should remain cached alongside legacy plan under 2 MiB budget");
 
-    // CoW: pin old version in queued job, write new version, verify old finishes without polluting cache
+    // CoW: pin old version in queued job, dense-overwrite new version (>6.25% mutated -> full invalidation),
+    // verify old finishes without polluting cache
     auto pinned=store.submit_gemm(cap,1,x_k16,16,presized);
     auto old_a=a;
-    std::vector<uint8_t> patch(16,42);
+    std::vector<uint8_t> patch(512,42);
     std::copy(patch.begin(),patch.end(),a.begin()+100);
     auto new_cap=store.write(cap,1,100,patch);
     check(!store.prepared_cache_charge()&&store.prepared_cache_entries()==0,"write did not invalidate structured cache");
@@ -484,8 +485,8 @@ void test_selective_handle_invalidation(){
     const uint64_t charge_all3=store.prepared_cache_charge();
     check(charge_all3>0,"expected positive cache charge for 3 handles");
 
-    // 2. write() to M -> evicts ONLY M; A and B still hit with exact oracle parity
-    std::vector<uint8_t> patch(16,37);
+    // 2. dense write() to M (>6.25% mutated) -> evicts ONLY M; A and B still hit with exact oracle parity
+    std::vector<uint8_t> patch(512,37);
     std::copy(patch.begin(),patch.end(),m.begin()+64);
     cap_m=store.write(cap_m,1,64,patch);
     check(store.prepared_cache_entries()==2,"write(M) must evict only M, keeping A and B");
@@ -573,6 +574,306 @@ void test_selective_handle_invalidation(){
     check(store.prepared_cache_entries()==2,"only A and B should remain cached after erase(M)");
     std::cout<<"storage structured: per-handle selective LRU invalidation PASS\n";
 }
+
+std::vector<uint8_t> make_lowrank_matrix(uint32_t rows,uint32_t cols,uint32_t seed){
+    std::vector<int8_t> u(size_t(rows)*2),v(size_t(cols)*2);
+    std::mt19937 rng(seed);
+    for(auto& e:u)e=int8_t(int(rng()%7)-3);
+    for(auto& e:v)e=int8_t(int(rng()%7)-3);
+    std::vector<uint8_t> a(size_t(rows)*cols);
+    for(uint32_t r=0;r<rows;++r){
+        for(uint32_t c=0;c<cols;++c){
+            int val=int(u[size_t(r)*2])*int(v[c])+int(u[size_t(r)*2+1])*int(v[size_t(cols)+c]);
+            a[size_t(r)*cols+c]=uint8_t(int8_t(val));
+        }
+    }
+    return a;
+}
+
+void test_h9a_sparse_delta_primitives(){
+    const uint32_t R=32,C=32,K=4;
+    const auto x=random_x(C,K,801);
+
+    // 1. SparseCsrMatrix::try_apply_sparse_delta unit checks
+    {
+        auto a=make_sparse_matrix(R,C,30,802);
+        auto csr=nse::SparseCsrMatrix::encode(a.data(),R,C);
+        auto b=a;
+        std::vector<nse::SparseDeltaEntry> deltas;
+        // Zero out first 5 nonzeros, mutate next 5, insert 5 new nonzeros
+        uint32_t zeroed=0,mutated=0,inserted=0;
+        for(uint32_t r=0;r<R;++r){
+            for(uint32_t c=0;c<C;++c){
+                const size_t idx=size_t(r)*C+c;
+                const int8_t old_v=nse::struct_detail::to_i8(a[idx]);
+                if(old_v!=0&&zeroed<5){
+                    b[idx]=0;
+                    deltas.push_back({r,c,int16_t(-old_v)});
+                    ++zeroed;
+                }else if(old_v!=0&&mutated<5){
+                    const int8_t nv=(old_v>0)?int8_t(-old_v):int8_t(17);
+                    b[idx]=nse::struct_detail::from_i8(nv);
+                    deltas.push_back({r,c,int16_t(int(nv)-int(old_v))});
+                    ++mutated;
+                }else if(old_v==0&&inserted<5&&(r+c)%7==0){
+                    const int8_t nv=-42;
+                    b[idx]=nse::struct_detail::from_i8(nv);
+                    deltas.push_back({r,c,int16_t(nv)});
+                    ++inserted;
+                }
+            }
+        }
+        nse::SparseCsrMatrix patched;
+        check(csr.try_apply_sparse_delta(deltas,size_t(R)*C/4,&patched),"SparseCsrMatrix delta patch failed");
+        check(patched.reconstruct()==b,"SparseCsrMatrix patched reconstruct mismatch");
+        check(patched.gemm(x.data(),K)==gemm_oracle(b,R,C,x,K),"SparseCsrMatrix patched gemm mismatch");
+        const auto blob=patched.serialize();
+        const auto rt=nse::SparseCsrMatrix::deserialize(blob.data(),blob.size());
+        check(rt.reconstruct()==b&&rt.nnz()==patched.nnz(),"SparseCsrMatrix patched blob roundtrip mismatch");
+
+        // Reject out-of-range int8_t sum
+        nse::SparseCsrMatrix bad;
+        check(!patched.try_apply_sparse_delta({{0,0,200}},1000,&bad),"SparseCsrMatrix accepted >127 delta");
+        // Reject max_nnz cap
+        check(!csr.try_apply_sparse_delta(deltas,1,&bad),"SparseCsrMatrix ignored max_nnz cap");
+        // Reject unsorted deltas
+        check(!csr.try_apply_sparse_delta({{1,2,1},{0,5,1}},1000,&bad),"SparseCsrMatrix accepted unsorted deltas");
+    }
+
+    // 2. ExactLowRankMatrix::try_apply_sparse_delta unit checks
+    {
+        auto a=make_lowrank_matrix(R,C,803);
+        nse::ExactLowRankMatrix lr;
+        check(nse::ExactLowRankMatrix::try_encode(a.data(),R,C,lr,4),"ExactLowRankMatrix encode failed");
+        check(lr.nnz_residual()==0,"clean low-rank fixture should have 0 residual");
+
+        auto b=a;
+        std::vector<nse::SparseDeltaEntry> d1;
+        for(uint32_t i=0;i<10;++i){
+            const uint32_t r=(i*3)%R,c=(i*5+1)%C;
+            const size_t idx=size_t(r)*C+c;
+            const int8_t ov=nse::struct_detail::to_i8(b[idx]);
+            const int8_t nv=int8_t((ov>=0)?(ov-40):(ov+40));
+            b[idx]=nse::struct_detail::from_i8(nv);
+            d1.push_back({r,c,int16_t(int(nv)-int(ov))});
+        }
+        std::sort(d1.begin(),d1.end(),[](const auto& l,const auto& r){
+            return l.row<r.row||(l.row==r.row&&l.col<r.col);
+        });
+        nse::ExactLowRankMatrix lr1;
+        check(lr.try_apply_sparse_delta(d1,size_t(R)*C/6,&lr1),"ExactLowRankMatrix delta patch 1 failed");
+        check(lr1.rank()==lr.rank()&&lr1.denominator()==lr.denominator(),"ExactLowRankMatrix factors not frozen");
+        check(lr1.nnz_residual()==d1.size(),"ExactLowRankMatrix residual nnz mismatch");
+        check(lr1.reconstruct()==b,"ExactLowRankMatrix patched reconstruct mismatch");
+        check(lr1.gemm(x.data(),K)==gemm_oracle(b,R,C,x,K),"ExactLowRankMatrix patched gemm mismatch");
+        const auto blob1=lr1.serialize();
+        const auto rt1=nse::ExactLowRankMatrix::deserialize(blob1.data(),blob1.size());
+        check(rt1.reconstruct()==b&&rt1.nnz_residual()==lr1.nnz_residual(),"ExactLowRankMatrix blob roundtrip mismatch");
+
+        // Inverse deltas must zero out all residuals cleanly back to nnz_residual()==0
+        std::vector<nse::SparseDeltaEntry> inv=d1;
+        for(auto& e:inv)e.delta=int16_t(-e.delta);
+        nse::ExactLowRankMatrix lr2;
+        check(lr1.try_apply_sparse_delta(inv,size_t(R)*C/6,&lr2),"ExactLowRankMatrix inverse delta failed");
+        check(lr2.nnz_residual()==0,"ExactLowRankMatrix inverse delta did not drop zeros");
+        check(lr2.reconstruct()==a,"ExactLowRankMatrix inverse reconstruct mismatch");
+        check(lr2.gemm(x.data(),K)==gemm_oracle(a,R,C,x,K),"ExactLowRankMatrix inverse gemm mismatch");
+        const auto blob2=lr2.serialize();
+        const auto rt2=nse::ExactLowRankMatrix::deserialize(blob2.data(),blob2.size());
+        check(rt2.nnz_residual()==0&&rt2.reconstruct()==a,"ExactLowRankMatrix zero-residual blob roundtrip mismatch");
+
+        // Reject exceeding max_residual_nnz
+        nse::ExactLowRankMatrix bad;
+        check(!lr.try_apply_sparse_delta(d1,3,&bad),"ExactLowRankMatrix ignored max_residual_nnz cap");
+    }
+    std::cout<<"storage structured: H9a SparseCSR & ExactLowRank delta primitives PASS\n";
+}
+
+void test_h9a_incremental_plan_patching_lifecycle(){
+    const uint32_t R=64,C=64,K=8;
+
+    // (a) ExactLowRank sparse write (~1% entries mutated) + CoW safety on queued AND prepared old-version jobs
+    {
+        StorageService store(make_options(4ull<<20,4ull<<20,2ull<<20));
+        auto a=make_lowrank_matrix(R,C,901);
+        auto cap=store.create_bytes(a,R,C,1);
+        auto x1=random_x(C,K,902);
+        auto j_cold=store.submit_gemm(cap,1,x1,K);
+        complete_structured(j_cold,gemm_oracle(a,R,C,x1,K),K);
+        check(!j_cold->reused_preparation(),"ExactLowRank cold job should miss");
+        check(j_cold->structured_route()==StructuredRoute::ExactLowRank,"expected ExactLowRank route");
+        check(store.incremental_plan_patches()==0,"initial incremental_plan_patches must be 0");
+
+        // Pin two CoW jobs on old_ver: one Queued, one already Prepared
+        const auto old_a=a;
+        auto x_cow=random_x(C,K,903);
+        const auto expected_old=gemm_oracle(old_a,R,C,x_cow,K);
+        auto cow_queued=store.submit_gemm(cap,1,x_cow,K);
+        auto cow_prepared=store.submit_gemm(cap,1,x_cow,K);
+        cow_prepared->step(); // Prepared on old_ver cached plan
+        check(cow_prepared->status()==JobStatus::Prepared&&cow_prepared->reused_preparation(),
+              "cow_prepared should hit old_ver cache before write");
+
+        // Mutate ~1% (40 entries out of 4096) in a contiguous write
+        std::vector<uint8_t> patch(40);
+        for(size_t i=0;i<patch.size();++i)patch[i]=uint8_t(a[200+i]^0x2Au);
+        std::copy(patch.begin(),patch.end(),a.begin()+200);
+        auto new_cap=store.write(cap,1,200,patch);
+
+        check(store.incremental_plan_patches()==1,"ExactLowRank sparse write must increment incremental_plan_patches");
+        check(store.prepared_cache_entries()==1,"patched ExactLowRank plan should be admitted to cache");
+
+        // Next submit_gemm on new_cap must reuse the incrementally patched plan with bit-exact parity
+        auto x2=random_x(C,K,904);
+        auto j_patched=store.submit_gemm(new_cap,1,x2,K);
+        complete_structured(j_patched,gemm_oracle(a,R,C,x2,K),K);
+        check(j_patched->reused_preparation(),"next submit_gemm after ExactLowRank sparse write must hit patched plan");
+        check(j_patched->structured_route()==StructuredRoute::ExactLowRank,"patched plan route must stay ExactLowRank");
+
+        // Both CoW jobs pinned to old_ver must still produce bit-exact old_ver output
+        complete_structured(cow_queued,expected_old,K);
+        check(!cow_queued->reused_preparation(),"queued old_ver job must not reuse new_ver plan");
+        cow_prepared->step();
+        check(cow_prepared->status()==JobStatus::Computed,"cow_prepared compute failed");
+        cow_prepared->step();
+        check(cow_prepared->status()==JobStatus::Completed&&cow_prepared->result()==expected_old,
+              "cow_prepared old_ver output corrupted by incremental patch");
+        check(store.arena_used_bytes()==store.current_object_bytes(),"old_ver extent leaked after CoW jobs");
+    }
+
+    // (b) SparseCSR sparse write (~1% entries mutated, zeroing existing entries + inserting new ones)
+    {
+        StorageService store(make_options(4ull<<20,4ull<<20,2ull<<20));
+        auto a=make_sparse_matrix(R,C,50,910);
+        auto cap=store.create_bytes(a,R,C,1);
+        auto x1=random_x(C,K,911);
+        auto j_cold=store.submit_gemm(cap,1,x1,K);
+        complete_structured(j_cold,gemm_oracle(a,R,C,x1,K),K);
+        check(j_cold->structured_route()==StructuredRoute::SparseCSR,"expected SparseCSR route");
+
+        // Find a 40-byte slice containing at least one existing nonzero, zero existing nonzeros & insert new ones
+        size_t off=0;
+        for(size_t i=0;i+40<=a.size();++i){
+            if(a[i]!=0){off=i;break;}
+        }
+        std::vector<uint8_t> patch(40,0);
+        for(size_t i=0;i<40;++i){
+            if(a[off+i]!=0)patch[i]=0; // zero existing entry
+            else if(i%2==0)patch[i]=uint8_t(11+i); // insert new entry
+        }
+        std::copy(patch.begin(),patch.end(),a.begin()+off);
+        auto new_cap=store.write(cap,1,off,patch);
+        check(store.incremental_plan_patches()==1,"SparseCSR sparse write must increment incremental_plan_patches");
+
+        auto x2=random_x(C,K,912);
+        auto j_patched=store.submit_gemm(new_cap,1,x2,K);
+        complete_structured(j_patched,gemm_oracle(a,R,C,x2,K),K);
+        check(j_patched->reused_preparation(),"next submit_gemm after SparseCSR sparse write must hit patched plan");
+        check(j_patched->structured_route()==StructuredRoute::SparseCSR,"patched SparseCSR route mismatch");
+    }
+
+    // (c) Dense overwrite (50% entries mutated) -> clean fallback, no stale hit, bit-exact parity
+    {
+        StorageService store(make_options(4ull<<20,4ull<<20,2ull<<20));
+        auto a=make_lowrank_matrix(R,C,920);
+        auto cap=store.create_bytes(a,R,C,1);
+        auto x1=random_x(C,K,921);
+        auto j_cold=store.submit_gemm(cap,1,x1,K);
+        complete_structured(j_cold,gemm_oracle(a,R,C,x1,K),K);
+        check(j_cold->structured_route()==StructuredRoute::ExactLowRank,"expected ExactLowRank before dense overwrite");
+
+        std::mt19937 rng(922);
+        std::vector<uint8_t> dense_half(a.size()/2);
+        for(auto& b:dense_half)b=uint8_t(rng()&0xFFu);
+        std::copy(dense_half.begin(),dense_half.end(),a.begin());
+        auto new_cap=store.write(cap,1,0,dense_half);
+
+        check(store.incremental_plan_patches()==0,"dense 50% overwrite must not trigger incremental patch");
+        check(store.prepared_cache_entries()==0&&store.prepared_cache_charge()==0,
+              "dense overwrite must invalidate old cached plan");
+        auto x2=random_x(C,K,923);
+        auto j_new=store.submit_gemm(new_cap,1,x2,K);
+        complete_structured(j_new,gemm_oracle(a,R,C,x2,K),K);
+        check(!j_new->reused_preparation(),"dense overwrite must cold re-prepare");
+    }
+
+    // (d) Cumulative sparse writes pushing ExactLowRank residual past cap (nbytes/6 = 682) -> clean fallback
+    {
+        StorageService store(make_options(4ull<<20,4ull<<20,2ull<<20));
+        auto a=make_lowrank_matrix(R,C,930);
+        auto cap=store.create_bytes(a,R,C,1);
+        auto x=random_x(C,K,931);
+        auto j_cold=store.submit_gemm(cap,1,x,K);
+        complete_structured(j_cold,gemm_oracle(a,R,C,x,K),K);
+        check(j_cold->structured_route()==StructuredRoute::ExactLowRank,"expected ExactLowRank for cumulative test");
+
+        // Each write mutates 200 distinct entries (< max_deltas=256).
+        // Writes 1..3 produce residual 200, 400, 600 (<= 682 -> incremental patch succeeds).
+        // Write 4 pushes residual to 800 (> 682 -> must reject patch & invalidate).
+        for(uint32_t w=0;w<4;++w){
+            const uint64_t off=uint64_t(w)*200;
+            std::vector<uint8_t> patch(200);
+            for(size_t i=0;i<200;++i)patch[i]=uint8_t(a[off+i]^0x55u);
+            std::copy(patch.begin(),patch.end(),a.begin()+off);
+            cap=store.write(cap,1,off,patch);
+            if(w<3){
+                check(store.incremental_plan_patches()==uint64_t(w+1),
+                      "cumulative sparse write within cap should patch incrementally");
+            }else{
+                check(store.incremental_plan_patches()==3,
+                      "cumulative sparse write exceeding residual cap must fall back");
+                check(store.prepared_cache_entries()==0,
+                      "exceeding residual cap must invalidate stale plan");
+            }
+        }
+        auto x2=random_x(C,K,932);
+        auto j_after=store.submit_gemm(cap,1,x2,K);
+        complete_structured(j_after,gemm_oracle(a,R,C,x2,K),K);
+        check(!j_after->reused_preparation(),"after residual cap overflow, next job must cold re-prepare");
+    }
+
+    // (e) Tight max_prepared_cache_bytes budget: never violated when patched plan grows past budget
+    {
+        auto a=make_lowrank_matrix(R,C,940);
+        auto x=random_x(C,K,941);
+        uint64_t initial_charge=0;
+        {
+            StorageService probe(make_options(4ull<<20,4ull<<20,2ull<<20));
+            auto cap=probe.create_bytes(a,R,C,1);
+            auto j=probe.submit_gemm(cap,1,x,K);
+            complete_structured(j,gemm_oracle(a,R,C,x,K),K);
+            check(j->structured_route()==StructuredRoute::ExactLowRank,"probe expected ExactLowRank");
+            initial_charge=probe.prepared_cache_charge();
+            check(initial_charge>0,"probe charge must be positive");
+        }
+        // Set cache budget to EXACTLY initial_charge so adding any residual CSR overflows budget
+        StorageService store(make_options(4ull<<20,4ull<<20,initial_charge));
+        auto cap=store.create_bytes(a,R,C,1);
+        auto j0=store.submit_gemm(cap,1,x,K);
+        complete_structured(j0,gemm_oracle(a,R,C,x,K),K);
+        check(store.prepared_cache_charge()==initial_charge&&store.prepared_cache_entries()==1,
+              "initial plan should fit exact tight budget");
+
+        // Sparse write adds 32 residual entries -> patched working_bytes > initial_charge
+        std::vector<uint8_t> patch(32);
+        for(size_t i=0;i<32;++i)patch[i]=uint8_t(a[100+i]^0x1Fu);
+        std::copy(patch.begin(),patch.end(),a.begin()+100);
+        auto new_cap=store.write(cap,1,100,patch);
+
+        check(store.prepared_cache_charge()<=initial_charge,
+              "tight cache budget violated after sparse write");
+        check(store.incremental_plan_patches()==0&&store.prepared_cache_entries()==0,
+              "oversized patched plan must not be admitted under tight budget");
+
+        auto x2=random_x(C,K,942);
+        auto j1=store.submit_gemm(new_cap,1,x2,K);
+        complete_structured(j1,gemm_oracle(a,R,C,x2,K),K);
+        check(!j1->reused_preparation(),"oversized plan must cold-prepare without cache reuse");
+        check(store.prepared_cache_charge()<=initial_charge,
+              "tight cache budget violated after cold re-prepare");
+    }
+    std::cout<<"storage structured: H9a incremental sparse-delta plan patching lifecycle PASS\n";
+}
 } // namespace
 
 int main(){
@@ -582,6 +883,8 @@ int main(){
         test_multi_entry_lru_eviction();
         test_revocation_scheduler_validation_and_journal();
         test_selective_handle_invalidation();
+        test_h9a_sparse_delta_primitives();
+        test_h9a_incremental_plan_patching_lifecycle();
         std::cout<<"storage_structured PASS\n";
         return 0;
     }catch(const std::exception& e){

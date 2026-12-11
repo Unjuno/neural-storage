@@ -12,14 +12,22 @@
 namespace nse {
 
 // ============================================================================
-// H8a: 1-Kernel Fused Shared-Memory ExactLowRank CTA Architecture
+// H8a / H9b: 1-Kernel Fused Shared-Memory ExactLowRank CTA Architecture
 //
 // Shared tiling geometry between the exact CPU CTA functional simulator and
-// the experimental CUDA kernel (src/structured_cuda.cu).
+// the experimental CUDA kernels (src/structured_cuda.cu).
 //
-// Each 2D CTA (bx, by) covers:
-//   - M-tile: rows [by * kFusedLrTileM, min(rows, (by + 1) * kFusedLrTileM))
-//   - K-tile: cols [bx * kFusedLrTileK, min(k_cols, (bx + 1) * kFusedLrTileK))
+// Baseline (H8a, m_tiles_per_cta = 1):
+//   Each 2D CTA (bx, by) covers:
+//     - M-tile: rows [by * kFusedLrTileM, min(rows, (by + 1) * kFusedLrTileM))
+//     - K-tile: cols [bx * kFusedLrTileK, min(k_cols, (bx + 1) * kFusedLrTileK))
+//
+// Persistent-CTA Z-Reuse (H9b, m_tiles_per_cta >= 1):
+//   Each 2D CTA (bx, by) computes Z_smem[8][64] (4 KiB) ONCE, synchronizes ONCE,
+//   and loops over mt in [0, m_tiles_per_cta) covering row tiles:
+//     m_base = (by * m_tiles_per_cta + mt) * kFusedLrTileM (breaking at rows),
+//   reusing the exact same Z_smem across all row tiles to cut V^T * X
+//   replication by up to m_tiles_per_cta while keeping 0 global Z bytes.
 //
 // Stage 1: Cooperative block projection into CTA-local shared memory:
 //   Z_smem[t][lk] = sum_{j=0}^{cols-1} V[j, t] * to_i8(X[j, k0 + lk])
@@ -82,6 +90,31 @@ inline ExactLowRankDeviceView make_exact_lowrank_view(
     return view;
 }
 
+struct FusedCtaLaunchConfig {
+    uint32_t m_tiles_per_cta = 1;
+};
+
+// Closed-form SM-aware selector for persistent-CTA row-tile persistence factor.
+// Chooses m_tiles_per_cta in [1, ceil(rows / 64)] to balance wave occupancy
+// (grid_x * grid_y_eff <= sm_count when possible) against V^T * X replication
+// across row-tile CTAs (capping grid_y_eff when k_cols is large or sm_count is small).
+inline uint32_t select_fused_lowrank_m_tiles_per_cta(
+    uint32_t rows,
+    uint32_t k_cols,
+    uint32_t sm_count) noexcept {
+    if (rows == 0) return 1u;
+    const uint32_t tiles_m = (rows + kFusedLrTileM - 1) / kFusedLrTileM;
+    const uint32_t tiles_k =
+        (k_cols == 0) ? 1u : ((k_cols + kFusedLrTileK - 1) / kFusedLrTileK);
+    const uint32_t sm = (sm_count == 0) ? 1u : sm_count;
+    // Cap grid_y_eff by both single-wave SM saturation and Z-projection replication cap.
+    const uint32_t wave_gy = std::max<uint32_t>(1u, sm / tiles_k);
+    const uint32_t rep_cap_gy = std::max<uint32_t>(1u, 4u / tiles_k);
+    const uint32_t target_gy = std::min<uint32_t>(wave_gy, rep_cap_gy);
+    const uint32_t m_tiles = (tiles_m + target_gy - 1) / target_gy;
+    return std::max<uint32_t>(1u, std::min<uint32_t>(tiles_m, m_tiles));
+}
+
 struct FusedLowRankCtaStats {
     uint32_t grid_x = 0;
     uint32_t grid_y = 0;
@@ -89,7 +122,11 @@ struct FusedLowRankCtaStats {
     uint64_t global_z_bytes = 0;
     uint32_t kernel_launches = 0;
     uint32_t inter_kernel_syncs = 0;
+    uint32_t m_tiles_per_cta = 1;
+    uint64_t z_projections_computed = 0;
 };
+
+using FusedCtaStats = FusedLowRankCtaStats;
 
 // Host-side decoded storage backing an ExactLowRankDeviceView extracted from a
 // serialized StructuredBlobHeader + ExactLowRank payload.
@@ -273,40 +310,45 @@ inline ExactLowRankDecodedBlob decode_exact_lowrank_blob_for_cta(
     return out;
 }
 
-// Exact CPU CTA functional simulator operating directly on ExactLowRankDeviceView.
-// Mirrors gemm_exact_lowrank_fused1k_kernel's exact 2D grid and shared-memory
-// Z_smem[8][64] tiling.
-inline void fused_lowrank_gemm_cta_view_cpu(
+// Persistent-CTA exact CPU functional simulator operating directly on
+// ExactLowRankDeviceView. Mirrors gemm_exact_lowrank_fused1k_persistent_kernel:
+// each CTA computes z_smem[8][64] ONCE, synchronizes ONCE, and loops over
+// mt in [0, cfg.m_tiles_per_cta) row tiles reusing the exact same z_smem.
+inline void fused_lowrank_gemm_cta_persistent_view_cpu(
     const ExactLowRankDeviceView& view,
     const uint8_t* x,
     uint32_t k_cols,
     int64_t* y,
+    FusedCtaLaunchConfig cfg = {},
     FusedLowRankCtaStats* stats = nullptr) {
+    if (cfg.m_tiles_per_cta == 0) {
+        throw std::invalid_argument("fused_lowrank_gemm_cta_persistent_view_cpu: m_tiles_per_cta must be >= 1");
+    }
     if (!view.rows || !view.cols || !k_cols) {
-        throw std::invalid_argument("fused_lowrank_gemm_cta_view_cpu: zero dimension");
+        throw std::invalid_argument("fused_lowrank_gemm_cta_persistent_view_cpu: zero dimension");
     }
     if (!view.rank || view.rank > kFusedLrMaxRank) {
-        throw std::invalid_argument("fused_lowrank_gemm_cta_view_cpu: rank out of [1, 8]");
+        throw std::invalid_argument("fused_lowrank_gemm_cta_persistent_view_cpu: rank out of [1, 8]");
     }
     if (view.denominator <= 0) {
-        throw std::invalid_argument("fused_lowrank_gemm_cta_view_cpu: non-positive denominator");
+        throw std::invalid_argument("fused_lowrank_gemm_cta_persistent_view_cpu: non-positive denominator");
     }
     if (!view.u || !view.v || !x || !y) {
-        throw std::invalid_argument("fused_lowrank_gemm_cta_view_cpu: null buffer pointer");
+        throw std::invalid_argument("fused_lowrank_gemm_cta_persistent_view_cpu: null buffer pointer");
     }
     if (view.nnz_res > 0 && (!view.res_row_ptr || !view.res_col_idx || !view.res_values)) {
-        throw std::invalid_argument("fused_lowrank_gemm_cta_view_cpu: null residual buffer");
+        throw std::invalid_argument("fused_lowrank_gemm_cta_persistent_view_cpu: null residual buffer");
     }
     (void)struct_detail::checked_mul64(view.rows, k_cols);
     (void)struct_detail::checked_mul64(view.cols, k_cols);
 
     const uint32_t grid_x = (k_cols + kFusedLrTileK - 1) / kFusedLrTileK;
-    const uint32_t grid_y = (view.rows + kFusedLrTileM - 1) / kFusedLrTileM;
+    const uint32_t total_m_tiles = (view.rows + kFusedLrTileM - 1) / kFusedLrTileM;
+    const uint32_t grid_y =
+        (total_m_tiles + cfg.m_tiles_per_cta - 1) / cfg.m_tiles_per_cta;
+    uint64_t z_projections_computed = 0;
 
     for (uint32_t by = 0; by < grid_y; ++by) {
-        const uint32_t r0 = by * kFusedLrTileM;
-        const uint32_t m_tile = std::min<uint32_t>(kFusedLrTileM, view.rows - r0);
-
         for (uint32_t bx = 0; bx < grid_x; ++bx) {
             const uint32_t k0 = bx * kFusedLrTileK;
             const uint32_t k_tile = std::min<uint32_t>(kFusedLrTileK, k_cols - k0);
@@ -319,7 +361,7 @@ inline void fused_lowrank_gemm_cta_view_cpu(
                 }
             }
 
-            // Stage 1: Cooperative block projection Z_smem[t][lk] = sum_j V[j, t] * to_i8(X[j, k0 + lk])
+            // Stage 1: Compute Z_smem[t][lk] = sum_j V[j, t] * to_i8(X[j, k0 + lk]) ONCE per CTA.
             for (uint32_t j = 0; j < view.cols; ++j) {
                 const int16_t* vj = view.v + size_t(j) * view.rank;
                 const uint8_t* xj = x + size_t(j) * k_cols + k0;
@@ -332,35 +374,44 @@ inline void fused_lowrank_gemm_cta_view_cpu(
                     }
                 }
             }
+            ++z_projections_computed;
 
-            // Stage 2: In-CTA fused reconstruction (U * Z_smem) / D + sparse residual R * X
-            for (uint32_t li = 0; li < m_tile; ++li) {
-                const uint32_t i = r0 + li;
-                const int32_t* ui = view.u + size_t(i) * view.rank;
-                int64_t* yi = y + size_t(i) * k_cols + k0;
+            // Stage 2: Loop across m_tiles_per_cta row tiles, reusing z_smem.
+            for (uint32_t mt = 0; mt < cfg.m_tiles_per_cta; ++mt) {
+                const uint64_t m_base64 =
+                    (uint64_t(by) * cfg.m_tiles_per_cta + mt) * kFusedLrTileM;
+                if (m_base64 >= view.rows) break;
+                const uint32_t r0 = static_cast<uint32_t>(m_base64);
+                const uint32_t m_tile = std::min<uint32_t>(kFusedLrTileM, view.rows - r0);
 
-                for (uint32_t lk = 0; lk < k_tile; ++lk) {
-                    int64_t acc = 0;
-                    for (uint32_t t = 0; t < view.rank; ++t) {
-                        acc += int64_t(ui[t]) * z_smem[t][lk];
-                    }
-                    if (view.denominator != 1) {
-                        if ((acc % view.denominator) != 0) {
-                            throw std::invalid_argument(
-                                "fused_lowrank_gemm_cta_view_cpu: exact divisibility invariant violated");
+                for (uint32_t li = 0; li < m_tile; ++li) {
+                    const uint32_t i = r0 + li;
+                    const int32_t* ui = view.u + size_t(i) * view.rank;
+                    int64_t* yi = y + size_t(i) * k_cols + k0;
+
+                    for (uint32_t lk = 0; lk < k_tile; ++lk) {
+                        int64_t acc = 0;
+                        for (uint32_t t = 0; t < view.rank; ++t) {
+                            acc += int64_t(ui[t]) * z_smem[t][lk];
                         }
-                        acc /= view.denominator;
-                    }
-                    if (view.nnz_res > 0) {
-                        const uint32_t p_begin = view.res_row_ptr[i];
-                        const uint32_t p_end = view.res_row_ptr[size_t(i) + 1];
-                        for (uint32_t p = p_begin; p < p_end; ++p) {
-                            const uint32_t col = view.res_col_idx[p];
-                            acc += int64_t(view.res_values[p]) *
-                                   int64_t(struct_detail::to_i8(x[size_t(col) * k_cols + k0 + lk]));
+                        if (view.denominator != 1) {
+                            if ((acc % view.denominator) != 0) {
+                                throw std::invalid_argument(
+                                    "fused_lowrank_gemm_cta_persistent_view_cpu: exact divisibility invariant violated");
+                            }
+                            acc /= view.denominator;
                         }
+                        if (view.nnz_res > 0) {
+                            const uint32_t p_begin = view.res_row_ptr[i];
+                            const uint32_t p_end = view.res_row_ptr[size_t(i) + 1];
+                            for (uint32_t p = p_begin; p < p_end; ++p) {
+                                const uint32_t col = view.res_col_idx[p];
+                                acc += int64_t(view.res_values[p]) *
+                                       int64_t(struct_detail::to_i8(x[size_t(col) * k_cols + k0 + lk]));
+                            }
+                        }
+                        yi[lk] = acc;
                     }
-                    yi[lk] = acc;
                 }
             }
         }
@@ -373,10 +424,25 @@ inline void fused_lowrank_gemm_cta_view_cpu(
         stats->global_z_bytes = 0;
         stats->kernel_launches = 1;
         stats->inter_kernel_syncs = 0;
+        stats->m_tiles_per_cta = cfg.m_tiles_per_cta;
+        stats->z_projections_computed = z_projections_computed;
     }
 }
 
-// End-to-end 1-kernel CTA simulator from a flat POD ExactLowRank ABI blob.
+// Exact CPU CTA functional simulator operating directly on ExactLowRankDeviceView.
+// Mirrors gemm_exact_lowrank_fused1k_kernel's exact 2D grid (m_tiles_per_cta = 1)
+// and shared-memory Z_smem[8][64] tiling.
+inline void fused_lowrank_gemm_cta_view_cpu(
+    const ExactLowRankDeviceView& view,
+    const uint8_t* x,
+    uint32_t k_cols,
+    int64_t* y,
+    FusedLowRankCtaStats* stats = nullptr) {
+    fused_lowrank_gemm_cta_persistent_view_cpu(view, x, k_cols, y, FusedCtaLaunchConfig{1}, stats);
+}
+
+// End-to-end 1-kernel CTA simulator from a flat POD ExactLowRank ABI blob
+// (backward-compatible H8a entry point, m_tiles_per_cta = 1).
 inline void fused_lowrank_gemm_cta_cpu(
     const uint8_t* blob,
     size_t blob_size,
@@ -386,6 +452,45 @@ inline void fused_lowrank_gemm_cta_cpu(
     FusedLowRankCtaStats* stats = nullptr) {
     const ExactLowRankDecodedBlob decoded = decode_exact_lowrank_blob_for_cta(blob, blob_size);
     fused_lowrank_gemm_cta_view_cpu(decoded.view(), x, k_cols, y, stats);
+}
+
+// End-to-end persistent-CTA 1-kernel simulator from a flat POD ExactLowRank
+// ABI blob with signed int8_t input pointer (H9b entry point).
+inline void fused_exact_lowrank_gemm_cta_persistent(
+    const uint8_t* blob,
+    size_t blob_size,
+    const int8_t* x,
+    uint32_t k_cols,
+    int64_t* y,
+    FusedCtaLaunchConfig cfg = {},
+    FusedCtaStats* stats = nullptr) {
+    if (cfg.m_tiles_per_cta == 0) {
+        throw std::invalid_argument("fused_exact_lowrank_gemm_cta_persistent: m_tiles_per_cta must be >= 1");
+    }
+    const ExactLowRankDecodedBlob decoded = decode_exact_lowrank_blob_for_cta(blob, blob_size);
+    fused_lowrank_gemm_cta_persistent_view_cpu(
+        decoded.view(),
+        reinterpret_cast<const uint8_t*>(x),
+        k_cols,
+        y,
+        cfg,
+        stats);
+}
+
+// Convenience uint8_t-typed counterpart to fused_lowrank_gemm_cta_cpu.
+inline void fused_lowrank_gemm_cta_persistent_cpu(
+    const uint8_t* blob,
+    size_t blob_size,
+    const uint8_t* x,
+    uint32_t k_cols,
+    int64_t* y,
+    FusedCtaLaunchConfig cfg = {},
+    FusedLowRankCtaStats* stats = nullptr) {
+    if (cfg.m_tiles_per_cta == 0) {
+        throw std::invalid_argument("fused_lowrank_gemm_cta_persistent_cpu: m_tiles_per_cta must be >= 1");
+    }
+    const ExactLowRankDecodedBlob decoded = decode_exact_lowrank_blob_for_cta(blob, blob_size);
+    fused_lowrank_gemm_cta_persistent_view_cpu(decoded.view(), x, k_cols, y, cfg, stats);
 }
 
 } // namespace nse
