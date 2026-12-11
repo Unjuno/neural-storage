@@ -3,6 +3,7 @@
 #include "compute_fixture.h"
 #include <algorithm>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <iostream>
 #include <map>
@@ -166,6 +167,195 @@ void test_page_pool_oom_rollback(){
     std::cout<<"page pool OOM rollback: exact unique_page_blocks and arena accounting PASS\n";
 }
 
+void test_page_pool_compaction_and_churn(){
+    using Policy=nse::StorageArena::AllocationPolicy;
+
+    // 1. Unit test: overlapping self-move, prefix pointer stability, live Block::extent
+    // relocation, and 100% capacity usability after PagePool::compact().
+    {
+        auto arena=std::make_shared<nse::StorageArena>(96,Policy::BestFit);
+        auto pool=std::make_shared<nse::PagePool>(arena,/*auto_compact=*/false);
+        std::vector<uint8_t> p0(16),p1(8),p2(40),p3(40);
+        for(size_t i=0;i<p0.size();++i)p0[i]=uint8_t(0x10+i);
+        for(size_t i=0;i<p1.size();++i)p1[i]=uint8_t(0x20+i);
+        for(size_t i=0;i<p2.size();++i)p2[i]=uint8_t(0x40+i);
+        for(size_t i=0;i<p3.size();++i)p3[i]=uint8_t(0x80+i);
+
+        auto b0=pool->intern(p0.data(),uint32_t(p0.size())); // [0,16)
+        auto b1=pool->intern(p1.data(),uint32_t(p1.size())); // [16,24)
+        auto b2=pool->intern(p2.data(),uint32_t(p2.size())); // [24,64)
+        const uint8_t* stable0=b0->data();
+
+        // Free b1 -> 8-byte hole at [16,24) + 32-byte tail at [64,96) => 40 B total free,
+        // max contiguous = 32 B. Allocating 40 B must fail with auto_compact=false.
+        b1.reset();
+        check(pool->arena_stats().free_bytes==40&&pool->arena_stats().largest_free_extent==32,
+              "pre-compact fragmentation state");
+        check(pool->arena_stats().external_fragmentation_ratio()>0.19,"non-zero external fragmentation");
+        rejects([&]{(void)pool->intern(p3.data(),uint32_t(p3.size()));},
+                "fragmented intern must fail when auto_compact is false");
+
+        // Compact via PagePool -> b2 slides from offset 24 to 16 (overlapping memmove!).
+        const auto res=pool->compact();
+        check(res.moved_chunks==1&&res.moved_bytes==40&&pool->compactions()==1,
+              "exact PagePool compaction telemetry");
+        check(pool->arena_stats().external_fragmentation_ratio()==0.0,"zero fragmentation after compact");
+        check(b0->data()==stable0&&std::memcmp(b0->data(),p0.data(),p0.size())==0,
+              "unmoved prefix retains pointer stability and exact bytes");
+        check(b2->extent.offset==16&&std::memcmp(b2->data(),p2.data(),p2.size())==0,
+              "relocated block updates extent.offset and preserves overlapping bytes");
+
+        // Dedup lookup on moved block must still hit without allocating.
+        auto b2_dup=pool->intern(p2.data(),uint32_t(p2.size()));
+        check(b2_dup.get()==b2.get()&&pool->unique_blocks()==2,"dedup works seamlessly after compact");
+        b2_dup.reset();
+
+        // Now full 96 B capacity is usable.
+        auto b3=pool->intern(p3.data(),uint32_t(p3.size()));
+        check(b3->extent.offset==56&&pool->arena_used_bytes()==96,"full capacity usable after compact");
+        check(std::memcmp(b3->data(),p3.data(),p3.size())==0,"new block payload intact");
+
+        // Proactive threshold helper no-op when fragmentation is 0.
+        check(pool->compact_if_fragmented(0.05).moved_chunks==0,"threshold compact no-op when unfragmented");
+
+        b0.reset();b2.reset();b3.reset();
+        check(pool->arena_used_bytes()==0&&pool->unique_blocks()==0,"clean zero state after compact release");
+    }
+
+    // 2. Paired 1,500-step bimodal compressed-page churn (Issue #10 H/T/D/C/U):
+    // Arena capacity = 64 KiB (~1.15x peak live bytes under 85% occupancy target).
+    {
+        constexpr uint64_t kCap=64*1024;
+        struct ChurnSummary {
+            uint64_t frag_failures=0;
+            uint64_t compactions=0;
+            uint64_t moved_bytes=0;
+            double peak_frag=0.0;
+        };
+        const auto run_churn=[&](bool enable_auto_compact)->ChurnSummary{
+            auto arena=std::make_shared<nse::StorageArena>(kCap,Policy::BestFit);
+            auto pool=std::make_shared<nse::PagePool>(arena,enable_auto_compact);
+            struct Live { nse::PagePool::BlockPtr blk; std::vector<uint8_t> oracle; };
+            std::vector<Live> live;
+            std::mt19937 rng(20261211);
+            ChurnSummary s{};
+            for(unsigned step=0;step<1500;++step){
+                const double occ=double(pool->arena_used_bytes())/double(kCap);
+                if(!live.empty()&&(occ>0.85||(occ>0.60&&rng()%2==0))){
+                    const size_t idx=rng()%live.size();
+                    live.erase(live.begin()+idx);
+                }else{
+                    const unsigned bucket=rng()%10;
+                    const uint32_t sz=bucket<4?(64u+(rng()%512u))
+                                     :(bucket<8?(512u+(rng()%1536u)):(2048u+(rng()%2049u)));
+                    if(uint64_t(sz)>kCap-pool->arena_used_bytes())continue;
+                    std::vector<uint8_t> payload(sz);
+                    const uint8_t tag=uint8_t((step*31u+7u)&255u);
+                    for(uint32_t i=0;i<sz;++i)payload[i]=uint8_t(tag^uint8_t(i*13u));
+                    try{
+                        auto blk=pool->intern(payload.data(),sz);
+                        live.push_back({std::move(blk),std::move(payload)});
+                    }catch(const std::runtime_error&){
+                        ++s.frag_failures;
+                    }
+                }
+                const double frag=pool->arena_stats().external_fragmentation_ratio();
+                if(frag>s.peak_frag)s.peak_frag=frag;
+            }
+            for(const auto& item:live){
+                check(item.blk->size()==item.oracle.size()&&
+                      std::memcmp(item.blk->data(),item.oracle.data(),item.oracle.size())==0,
+                      "churn live block oracle mismatch");
+            }
+            if(enable_auto_compact){
+                (void)pool->compact();
+                check(pool->arena_stats().external_fragmentation_ratio()==0.0,
+                      "post-churn compact must reach F = 0.0");
+                for(const auto& item:live){
+                    check(std::memcmp(item.blk->data(),item.oracle.data(),item.oracle.size())==0,
+                          "post-churn compact oracle mismatch");
+                }
+            }
+            s.compactions=pool->compactions();
+            s.moved_bytes=pool->compacted_bytes();
+            live.clear();
+            check(pool->arena_used_bytes()==0&&pool->unique_blocks()==0,"churn leaked arena or pool blocks");
+            return s;
+        };
+
+        const auto without_c=run_churn(false);
+        const auto with_c=run_churn(true);
+        check(with_c.frag_failures==0,"PagePool auto-compact must eliminate 100% of fragmentation OOMs");
+        std::cout<<"page pool compaction churn (64KiB, 1500 steps): "
+                 <<"no_compact fails="<<without_c.frag_failures<<" peak_F="<<without_c.peak_frag
+                 <<" | auto_compact fails="<<with_c.frag_failures<<" compactions="<<with_c.compactions
+                 <<" moved_B="<<with_c.moved_bytes<<" PASS\n";
+    }
+}
+
+void test_storage_service_tight_arena_compaction(){
+    // End-to-end StorageService test under tight arena with variable-size
+    // compressed pages (kBlockLzModel, kCoordinateModel, kRaw), pinned GEMM
+    // jobs, and repeated updates/erases that fragment the backing arena.
+    std::mt19937 rng(20261212);
+    nse::StorageOptions opt;
+    opt.arena_bytes=32*1024;
+    opt.max_logical_bytes=16*1024;
+    opt.max_objects=8;
+    opt.max_grants=4;
+    opt.enable_page_cow_dedup=true;
+
+    StorageService store(opt);
+    struct Obj { StorageCapability cap; uint32_t rows,cols; std::vector<uint8_t> oracle; };
+    std::vector<Obj> objs;
+
+    // Create 4 objects of varying compressibility (2x 8 KiB structured/INT8 + 2x 4 KiB random).
+    for(int i=0;i<4;++i){
+        const uint32_t rows=(i<2)?32u:16u,cols=256u;
+        std::vector<uint8_t> buf(size_t(rows)*cols);
+        if(i==0){
+            for(size_t k=0;k<buf.size();++k)buf[k]=uint8_t(int8_t(int(rng()%15u)-7));
+        }else if(i==1){
+            for(size_t k=0;k<buf.size();++k)buf[k]=(k%19==0)?uint8_t(rng()):0u;
+        }else{
+            for(auto& b:buf)b=uint8_t(rng());
+        }
+        auto cap=store.create_bytes(buf,rows,cols,1);
+        objs.push_back({cap,rows,cols,std::move(buf)});
+    }
+
+    // Pin object 0 with a batched GEMM job (K=4), then churn writes & creates
+    // to force variable-size compressed page fragmentation and auto-compaction.
+    std::vector<uint8_t> X(256*4);for(auto& b:X)b=uint8_t(rng());
+    const auto pinned_oracle=objs[0].oracle;
+    auto pinned_job=store.submit_gemm(objs[0].cap,1,X,4);
+
+    for(unsigned step=0;step<24;++step){
+        const size_t idx=step%objs.size();
+        const size_t off=rng()%(objs[idx].oracle.size()-64);
+        std::vector<uint8_t> patch(64);
+        for(auto& b:patch)b=uint8_t(rng());
+        objs[idx].cap=store.write(objs[idx].cap,1,off,patch);
+        std::copy(patch.begin(),patch.end(),objs[idx].oracle.begin()+off);
+        check(store.read(objs[idx].cap,1,0,objs[idx].oracle.size())==objs[idx].oracle,
+              "tight-arena write readback mismatch");
+    }
+
+    // Verify pinned old-version GEMM and latest-version GEMM both match dense oracle.
+    finish(pinned_job);
+    check(pinned_job->result()==gemm_oracle(pinned_oracle,objs[0].rows,objs[0].cols,X,4),
+          "pinned GEMM mismatch after tight-arena churn");
+    auto latest_job=store.submit_gemm(objs[0].cap,1,X,4);
+    finish(latest_job);
+    check(latest_job->result()==gemm_oracle(objs[0].oracle,objs[0].rows,objs[0].cols,X,4),
+          "latest GEMM mismatch after tight-arena churn");
+
+    for(const auto& o:objs)store.erase(o.cap,1);
+    check(store.arena_used_bytes()==0&&store.unique_page_blocks()==0,
+          "tight-arena StorageService leaked arena or page blocks");
+    std::cout<<"storage service tight-arena compaction: pinned GEMM + 24 variable-size CoW churn steps PASS\n";
+}
+
 void test_hybrid_codec_and_persistence(){
     TempDir tmp;
     const auto jpath=tmp.path/"paged.journal";
@@ -265,6 +455,8 @@ int main(){
     try{
         test_page_cow_and_dedup();
         test_page_pool_oom_rollback();
+        test_page_pool_compaction_and_churn();
+        test_storage_service_tight_arena_compaction();
         test_hybrid_codec_and_persistence();
         test_seeded_paged_lifecycle();
         std::cout<<"page cow dedup suite PASS\n";
