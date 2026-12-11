@@ -4,6 +4,7 @@
 #include "nse/journal.h"
 #include <atomic>
 #include <cstring>
+#include <list>
 #include <map>
 #include <set>
 
@@ -46,6 +47,15 @@ bool same_structured_options(const StructuredDispatchOptions& a,const Structured
            a.allow_direct==b.allow_direct &&
            a.allow_dictionary==b.allow_dictionary;
 }
+struct CacheEntry {
+    bool structured=false;
+    std::weak_ptr<const Version> version;
+    uint64_t legacy_budget=0;
+    StructuredDispatchOptions structured_options{};
+    std::shared_ptr<const PreparedDispatch> legacy_plan;
+    std::shared_ptr<const StructuredDispatch> structured_plan;
+    uint64_t charge_bytes=0;
+};
 struct Control {
     StorageOptions options;
     std::shared_ptr<StorageArena> arena;
@@ -53,18 +63,61 @@ struct Control {
     State state;
     uint64_t session=0;
     bool alive=true,poisoned=false;
-    std::weak_ptr<const Version> cached_version;
-    std::shared_ptr<const PreparedDispatch> cached_plan;
-    uint64_t cached_budget=0;
-    std::weak_ptr<const Version> cached_structured_version;
-    std::shared_ptr<const StructuredDispatch> cached_structured_plan;
-    StructuredDispatchOptions cached_structured_options{};
-    void clear_legacy_cache() noexcept {cached_version.reset();cached_plan.reset();cached_budget=0;}
-    void clear_structured_cache() noexcept {
-        cached_structured_version.reset();cached_structured_plan.reset();
-        cached_structured_options=StructuredDispatchOptions{};
+    std::list<CacheEntry> plan_cache; // MRU at front, LRU at back
+    uint64_t plan_cache_bytes=0;
+    void prune_expired_cache() noexcept {
+        for(auto it=plan_cache.begin();it!=plan_cache.end();){
+            if(it->version.expired()){
+                plan_cache_bytes-=it->charge_bytes;
+                it=plan_cache.erase(it);
+            }else{
+                ++it;
+            }
+        }
     }
-    void clear_cache() noexcept {clear_legacy_cache();clear_structured_cache();}
+    void clear_cache() noexcept {plan_cache.clear();plan_cache_bytes=0;}
+    std::shared_ptr<const PreparedDispatch> lookup_legacy(const std::shared_ptr<const Version>& v,uint64_t budget) noexcept {
+        prune_expired_cache();
+        for(auto it=plan_cache.begin();it!=plan_cache.end();++it){
+            if(!it->structured&&it->version.lock()==v&&it->legacy_budget==budget){
+                plan_cache.splice(plan_cache.begin(),plan_cache,it);
+                return it->legacy_plan;
+            }
+        }
+        return nullptr;
+    }
+    std::shared_ptr<const StructuredDispatch> lookup_structured(
+        const std::shared_ptr<const Version>& v,const StructuredDispatchOptions& opt,uint32_t k_cols){
+        prune_expired_cache();
+        for(auto it=plan_cache.begin();it!=plan_cache.end();++it){
+            if(it->structured&&it->version.lock()==v&&
+               same_structured_options(it->structured_options,opt)&&
+               it->structured_plan->runtime_working_bytes(k_cols)<=opt.max_working_bytes){
+                plan_cache.splice(plan_cache.begin(),plan_cache,it);
+                return it->structured_plan;
+            }
+        }
+        return nullptr;
+    }
+    void admit_cache_entry(CacheEntry entry){
+        if(!options.max_prepared_cache_bytes||entry.charge_bytes>options.max_prepared_cache_bytes)return;
+        prune_expired_cache();
+        // Remove any duplicate key already present
+        const auto target_v=entry.version.lock();
+        for(auto it=plan_cache.begin();it!=plan_cache.end();){
+            const bool dup=(it->structured==entry.structured)&&(it->version.lock()==target_v)&&
+                (entry.structured?same_structured_options(it->structured_options,entry.structured_options)
+                                 :(it->legacy_budget==entry.legacy_budget));
+            if(dup){plan_cache_bytes-=it->charge_bytes;it=plan_cache.erase(it);}
+            else ++it;
+        }
+        while(!plan_cache.empty()&&entry.charge_bytes>options.max_prepared_cache_bytes-plan_cache_bytes){
+            plan_cache_bytes-=plan_cache.back().charge_bytes;
+            plan_cache.pop_back();
+        }
+        plan_cache_bytes+=entry.charge_bytes;
+        plan_cache.push_front(std::move(entry));
+    }
 };
 struct Job {
     std::weak_ptr<Control> control;
@@ -391,10 +444,14 @@ uint64_t StorageService::current_object_bytes() const{
     uint64_t bytes=0;for(const auto& slot:healthy(control_).state.slots)if(slot.live)bytes+=slot.current->extent.length;return bytes;
 }
 uint64_t StorageService::prepared_cache_charge() const{
-    const auto& c=healthy(control_);
-    if(c.cached_plan)return c.cached_plan->working_bytes();
-    if(c.cached_structured_plan)return c.cached_structured_plan->working_bytes();
-    return 0;
+    auto& c=healthy(control_);
+    c.prune_expired_cache();
+    return c.plan_cache_bytes;
+}
+size_t StorageService::prepared_cache_entries() const{
+    auto& c=healthy(control_);
+    c.prune_expired_cache();
+    return c.plan_cache.size();
 }
 uint64_t StorageService::journal_sequence() const{const auto& c=healthy(control_);return c.journal?c.journal->sequence():0;}
 bool StorageService::repaired_tail() const{const auto& c=healthy(control_);return c.journal&&c.journal->repaired_tail();}
@@ -441,40 +498,38 @@ void ComputeJob::step(){
             // install a new cache entry for a no-longer-current version.
             auto& control=healthy(c);
             if(job_->structured){
-                if(control.cached_structured_plan&&
-                   control.cached_structured_version.lock()==job_->version&&
-                   same_structured_options(control.cached_structured_options,job_->structured_options)&&
-                   control.cached_structured_plan->runtime_working_bytes(job_->k_cols)<=job_->structured_options.max_working_bytes){
-                    job_->structured_prepared=control.cached_structured_plan;job_->reused=true;
+                if(auto hit=control.lookup_structured(job_->version,job_->structured_options,job_->k_cols)){
+                    job_->structured_prepared=std::move(hit);job_->reused=true;
                 }else{
                     auto packed=job_->version->packed();
                     job_->structured_prepared=std::make_shared<const StructuredDispatch>(
                         StructuredDispatch::prepare(packed,job_->version->rows,job_->version->cols,job_->structured_options));
-                    if(control.options.max_prepared_cache_bytes&&
-                       job_->structured_prepared->working_bytes()<=control.options.max_prepared_cache_bytes&&
-                       resolve(control,job_->cap.handle).current==job_->version){
-                        control.clear_legacy_cache();
-                        control.cached_structured_version=job_->version;
-                        control.cached_structured_options=job_->structured_options;
-                        control.cached_structured_plan=job_->structured_prepared;
+                    if(resolve(control,job_->cap.handle).current==job_->version){
+                        CacheEntry entry{};
+                        entry.structured=true;
+                        entry.version=job_->version;
+                        entry.structured_options=job_->structured_options;
+                        entry.structured_plan=job_->structured_prepared;
+                        entry.charge_bytes=job_->structured_prepared->working_bytes();
+                        control.admit_cache_entry(std::move(entry));
                     }
                 }
                 job_->structured_route=job_->structured_prepared->route();
             }else{
-                if(control.cached_plan&&control.cached_version.lock()==job_->version&&
-                   control.cached_budget==job_->options.max_working_bytes){
-                    job_->prepared=control.cached_plan;job_->reused=true;
+                if(auto hit=control.lookup_legacy(job_->version,job_->options.max_working_bytes)){
+                    job_->prepared=std::move(hit);job_->reused=true;
                 }else{
                     auto packed=job_->version->packed();
                     job_->prepared=std::make_shared<const PreparedDispatch>(PreparedDispatch::prepare(
                         packed,job_->version->rows,job_->version->cols,job_->options));
-                    if(control.options.max_prepared_cache_bytes&&
-                       job_->prepared->working_bytes()<=control.options.max_prepared_cache_bytes&&
-                       resolve(control,job_->cap.handle).current==job_->version){
-                        control.clear_structured_cache();
-                        control.cached_version=job_->version;
-                        control.cached_budget=job_->options.max_working_bytes;
-                        control.cached_plan=job_->prepared;
+                    if(resolve(control,job_->cap.handle).current==job_->version){
+                        CacheEntry entry{};
+                        entry.structured=false;
+                        entry.version=job_->version;
+                        entry.legacy_budget=job_->options.max_working_bytes;
+                        entry.legacy_plan=job_->prepared;
+                        entry.charge_bytes=job_->prepared->working_bytes();
+                        control.admit_cache_entry(std::move(entry));
                     }
                 }
                 job_->route=job_->prepared->route();

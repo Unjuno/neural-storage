@@ -146,8 +146,11 @@ public:
                         }
                     }
 
-                    // Candidate B: ExactLowRank (only when S==2 or another plane is already structured)
-                    if (max_rank > 0 && (any_fast_struct || stride == 2)) {
+                    // Candidate B: ExactLowRank (skip if current best plane work already beats rank-1 lower bound)
+                    const uint64_t lr_work_lb = checked_add64(
+                        checked_mul64(checked_add64(rows, pcols), k_hint),
+                        checked_mul64(rows, k_hint));
+                    if (max_rank > 0 && (any_fast_struct || stride == 2) && pl_best_work > lr_work_lb) {
                         ExactLowRankMatrix lr;
                         if (ExactLowRankMatrix::try_encode(raw_planes[s].data(), rows, pcols, lr, max_rank)) {
                             Plane lr_pl;

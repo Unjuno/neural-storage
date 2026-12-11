@@ -216,6 +216,10 @@ class ExactLowRankMatrix {
         if (r_cap == 0 || rows < 4 || cols < 4) return false;
 
         const size_t mn = size_t(rows) * cols;
+        size_t nnz = 0;
+        for (size_t i = 0; i < mn; ++i) if (data[i] != 0) ++nnz;
+        // >90% zeros makes 75th-percentile residual degenerately 0; SparseCSR dominates.
+        if (nnz * 10 < mn) return false;
         std::vector<double> A(mn);
         for (size_t i = 0; i < mn; ++i) A[i] = double(struct_detail::to_i8(data[i]));
 
@@ -467,11 +471,14 @@ class ExactLowRankMatrix {
             ExactLowRankMatrix cand;
             if (try_exact_skeleton(clean_bytes.data(), data, rows, cols, r, cand)) {
                 const uint64_t sz = cand.serialized_bytes();
+                const uint64_t res_nnz = cand.nnz_residual();
                 if (!have_best || sz < best_bytes) {
                     have_best = true;
                     best_bytes = sz;
                     best_cand = std::move(cand);
                 }
+                // Subspace cleanly recovered (<=3% outliers): higher ranks only add factor cost.
+                if (res_nnz * 100 <= uint64_t(mn) * 3) break;
             }
         }
 
@@ -491,6 +498,10 @@ public:
         (void)struct_detail::checked_mul64(rows, cols);
         ExactLowRankMatrix skel, als;
         const bool ok_a = try_exact_skeleton(data, data, rows, cols, max_rank, skel);
+        if (ok_a && skel.nnz_residual() == 0) {
+            out = std::move(skel);
+            return true;
+        }
         const bool ok_b = try_rpca_skeleton(data, rows, cols, max_rank, als);
         if (ok_a && ok_b) {
             out = (skel.serialized_bytes() <= als.serialized_bytes()) ? std::move(skel) : std::move(als);
