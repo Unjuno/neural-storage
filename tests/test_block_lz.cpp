@@ -1,3 +1,4 @@
+#include <cmath>
 #include <cstring>
 #include "nse/block_lz.h"
 #include "nse/dispatch.h"
@@ -345,7 +346,7 @@ void test_phase_b5_compute_aware_pareto() {
     while (!job_s->terminal()) job_s->step();
 
     nse::StorageOptions opt_compute{};
-    opt_compute.direct_compute_bonus_permille = 250;
+    opt_compute.direct_compute_bonus_permille = 350; // Cycle 6 shared Huffman tightened kBlockLz further
     nse::StorageService svc_c(opt_compute);
     auto cap_c = svc_c.create_bytes(meta_mat, rows, cols, 1);
     auto info_c = svc_c.info(cap_c, 1);
@@ -416,7 +417,7 @@ void test_cycle5_adaptive_pareto_promotion() {
     nse::StorageOptions opt{};
     opt.direct_compute_bonus_permille = 0;
     opt.adaptive_compute_col_threshold = 16;
-    opt.adaptive_compute_bonus_permille = 250;
+    opt.adaptive_compute_bonus_permille = 350;
     nse::StorageService svc(opt);
 
     auto cap_cold = svc.create_bytes(meta_mat, rows, cols, 1);
@@ -446,6 +447,163 @@ void test_cycle5_adaptive_pareto_promotion() {
     CHECK(svc.info(cap_cold, 1).stored_bytes < svc.info(cap_hot, 1).stored_bytes);
 }
 
+
+void test_cycle6_shared_huff_and_zero_spill() {
+    // 16-page (64 KiB) FP16-like smooth data where cross-page Shared Huffman
+    // eliminates repeated per-page 256-entry Huffman length tables.
+    constexpr uint32_t kPages = 16;
+    std::vector<uint8_t> data(kPages * nse::kPageSize);
+    for (uint32_t i = 0; i < data.size() / 2; ++i) {
+        const uint16_t v = uint16_t(0x3C00u + ((i * 7u) & 0x1FFu) + ((i >> 8) & 0x3Fu));
+        data[2 * i] = uint8_t(v & 0xFFu);
+        data[2 * i + 1] = uint8_t(v >> 8);
+    }
+
+    const nse::Model shared = nse::train_block_lz_shared_model(data.data(), data.size());
+    uint8_t len0[256];
+    CHECK(nse::block_lz_detail::unpack_shared_huff_table(&shared, 0u, len0));
+
+    uint64_t total_unshared = 0, total_shared = 0;
+    nse::BlockLzDecodeScratch scratch{};
+    uint16_t ext_lut[nse::block_lz_detail::kHuffLutSize];
+    uint8_t coded_u[nse::kPageSize], coded_s[nse::kPageSize], out1[nse::kPageSize], out2[nse::kPageSize];
+    bool saw_shared_page = false;
+
+    for (uint32_t p = 0; p < kPages; ++p) {
+        const uint8_t* page = data.data() + size_t(p) * nse::kPageSize;
+        const auto mu = nse::encode_block_lz(page, nse::kPageSize, coded_u, nullptr);
+        const auto ms = nse::encode_block_lz(page, nse::kPageSize, coded_s, &shared);
+        CHECK(ms.mode == nse::kNeural);
+        total_unshared += mu.size;
+        total_shared += ms.size;
+
+        // Check if page actually used shared Huffman (0xE0 NoLz or 3-stream shared bits 0x70)
+        if ((coded_s[0] & 0xE0u) == 0xE0u || ((coded_s[0] & 0xC0u) == 0x80u && ms.size >= 2 && (coded_s[1] & 0x70u))) {
+            saw_shared_page = true;
+            // Fail-closed: decoding a shared page with nullptr shared_model MUST fail.
+            CHECK(!nse::decode_block_lz(coded_s, ms, out1, nse::kPageSize, &scratch, nullptr));
+            // Fail-closed: corrupted magic MUST fail.
+            nse::Model bad_magic = shared;
+            bad_magic.w[0][0] ^= 0xFF;
+            CHECK(!nse::decode_block_lz(coded_s, ms, out1, nse::kPageSize, &scratch, &bad_magic));
+            // Fail-closed: corrupted CRC MUST fail.
+            nse::Model bad_crc = shared;
+            bad_crc.w[7][24] ^= 0x01;
+            CHECK(!nse::decode_block_lz(coded_s, ms, out1, nse::kPageSize, &scratch, &bad_crc));
+        }
+
+        // Exact decode with BlockLzDecodeScratch AND legacy lut_scratch overload
+        CHECK(nse::decode_block_lz(coded_s, ms, out1, nse::kPageSize, &scratch, &shared));
+        CHECK(nse::decode_block_lz(coded_s, ms, out2, nse::kPageSize, ext_lut, &shared));
+        CHECK(std::memcmp(page, out1, nse::kPageSize) == 0);
+        CHECK(std::memcmp(page, out2, nse::kPageSize) == 0);
+    }
+    CHECK(saw_shared_page);
+    CHECK(total_shared + 401u < total_unshared);
+
+    // Fail-closed: conflicting sub_flags (both inline 0x01 and shared 0x10 set) MUST fail.
+    {
+        uint8_t bad[16] = {};
+        bad[0] = 0x80u;       // 3-stream split, transform 0
+        bad[1] = 0x11u;       // conflict: lit inline + lit shared
+        nse::PageMeta pm{nse::kNeural, 16, 0};
+        CHECK(!nse::decode_block_lz_body(bad, pm, out1, nse::kPageSize, &scratch, &shared));
+    }
+}
+
+void test_cycle6_page_fused_gemm() {
+    auto oracle = [](const std::vector<uint8_t>& A, uint32_t M, uint32_t N,
+                     const std::vector<uint8_t>& X, uint32_t K) {
+        std::vector<int64_t> Y(size_t(M) * K, 0);
+        for (uint32_t r = 0; r < M; ++r) {
+            for (uint32_t c = 0; c < N; ++c) {
+                const int a = A[size_t(r) * N + c];
+                const int64_t sa = a < 128 ? a : a - 256;
+                for (uint32_t k = 0; k < K; ++k) {
+                    const int x = X[size_t(c) * K + k];
+                    Y[size_t(r) * K + k] += sa * (x < 128 ? x : x - 256);
+                }
+            }
+        }
+        return Y;
+    };
+
+    // 1. 256x256 smooth non-linear 16-bit tensor (all 256 rows unique, ~14x compressed by kBlockLz)
+    const uint32_t rows = 256, cols = 256;
+    std::vector<uint8_t> mat(size_t(rows) * cols);
+    const size_t n16 = mat.size() / 2;
+    for (size_t i = 0; i < n16; ++i) {
+        const double g = -2.0 + 4.0 * double(i) / double(n16 - 1);
+        const int16_t v = int16_t(std::lround((std::sin(g * 3.0) * 0.75 + 0.1 * std::cos(g * 11.0)) * 12000.0));
+        const uint16_t u = static_cast<uint16_t>(v);
+        mat[2 * i] = uint8_t(u & 0xFFu);
+        mat[2 * i + 1] = uint8_t(u >> 8);
+    }
+
+    // Build PackedMatrix via StorageService (kBlockLz + shared Huffman)
+    nse::StorageOptions sopt{};
+    sopt.enable_page_fused_compute = true;
+    nse::StorageService svc(sopt);
+    auto cap = svc.create_bytes(mat, rows, cols, 1);
+    const auto info = svc.info(cap, 1);
+    CHECK(info.stored_bytes < mat.size() / 4u);
+
+    // Prepare directly with tight working-set budget where Dense cannot fit
+    // Dense for K=32 needs ~65536 (A) + 8192 (X) + 65536 (Y) = ~139 KiB.
+    // PageFused needs ~stored (~5 KiB) + 16 KiB scratch + 8 KiB X + 65 KiB Y = ~95 KiB!
+    // Use StorageService::submit_gemm with max_working_bytes = 110 KiB.
+    for (uint32_t K : {1u, 4u, 16u, 32u}) {
+        const std::vector<uint8_t> X = make_prng(size_t(cols) * K, 0xCAFE0000ull + K);
+        // Tight budget that excludes Dense (> 65536 + X + Y) but allows PageFused
+        const uint64_t x_b = uint64_t(cols) * K;
+        const uint64_t y_b = uint64_t(rows) * sizeof(int64_t) * K;
+        const uint64_t tight_budget = x_b + y_b + 36000ull; // < 65536 + x_b + y_b
+        nse::DispatchOptions dopt{};
+        dopt.max_working_bytes = tight_budget;
+        dopt.batch_cols = K;
+        dopt.allow_page_fused = true;
+
+        // Verify via StorageService::submit_gemm
+        auto job = svc.submit_gemm(cap, 1, X, K, dopt);
+        while (!job->terminal()) job->step();
+        CHECK(job->status() == nse::JobStatus::Completed);
+        CHECK(job->route() == nse::ComputeRoute::PageFused);
+        CHECK(job->result() == oracle(mat, rows, cols, X, K));
+    }
+
+    // 2. Odd non-page-aligned shape (137 x 191, K = 7) directly via PreparedDispatch
+    {
+        const uint32_t M = 137, N = 191, K = 7;
+        std::vector<uint8_t> odd(size_t(M) * N);
+        for (size_t i = 0; i < odd.size(); ++i) odd[i] = uint8_t((i * 13u + (i >> 5)) & 0x3Fu);
+        nse::Model sm = nse::train_block_lz_shared_model(odd.data(), odd.size());
+        nse::PackedMatrix pm;
+        pm.logical_bytes = odd.size();
+        pm.models = {sm};
+        pm.types = {nse::kBlockLzModel};
+        uint8_t coded[nse::kPageSize];
+        for (uint64_t at = 0; at < odd.size(); at += nse::kPageSize) {
+            const uint32_t n = uint32_t(std::min<uint64_t>(nse::kPageSize, odd.size() - at));
+            const auto meta = nse::encode_block_lz(odd.data() + at, n, coded, &sm);
+            const uint32_t sel = meta.mode == nse::kNeural ? 1u : 0u;
+            pm.pages.push_back({pm.payload.size(), meta.size, sel, meta.crc, 0});
+            const uint8_t* ptr = sel ? coded : (odd.data() + at);
+            if (meta.size) pm.payload.insert(pm.payload.end(), ptr, ptr + meta.size);
+        }
+        const uint64_t x_b = uint64_t(N) * K;
+        const uint64_t y_b = uint64_t(M) * sizeof(int64_t) * K;
+        // Budget strictly below Dense (M*N + x_b + y_b)
+        const uint64_t budget = x_b + y_b + pm.payload.size() + 20000ull;
+        CHECK(budget < uint64_t(M) * N + x_b + y_b);
+        nse::DispatchOptions dopt{budget, K, true};
+        auto prep = nse::PreparedDispatch::prepare(pm, M, N, dopt);
+        CHECK(prep.route() == nse::ComputeRoute::PageFused);
+        CHECK(!prep.materialized_dense());
+        const std::vector<uint8_t> X = make_prng(size_t(N) * K, 0xFACE1234ull);
+        CHECK(prep.gemm(X, K) == oracle(odd, M, N, X, K));
+    }
+}
+
 int main() {
     test_transform_bijections();
     test_roundtrip_patterns();
@@ -455,6 +613,8 @@ int main() {
     test_storage_and_gemm_integration();
     test_phase_b5_compute_aware_pareto();
     test_cycle5_adaptive_pareto_promotion();
+    test_cycle6_shared_huff_and_zero_spill();
+    test_cycle6_page_fused_gemm();
     std::cout << "test_block_lz passed\n";
     return 0;
 }

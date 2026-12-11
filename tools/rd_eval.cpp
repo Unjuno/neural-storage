@@ -186,9 +186,61 @@ void run_pareto_sweep(const std::string& path,const std::vector<uint8_t>& bytes,
 }
 }
 
+void run_page_fused_bench(const std::string& path,const std::vector<uint8_t>& bytes,uint32_t rows,uint32_t cols){
+    const uint32_t K=32;
+    std::mt19937_64 rng(0x61a7f00d12345678ull);
+    std::vector<uint8_t> X(size_t(cols)*K);
+    for(auto& b:X)b=uint8_t(rng());
+    const auto ref=gemm_oracle(bytes,rows,cols,X,K);
+
+    // 1. Dense / unconstrained baseline (enable_page_fused_compute=false)
+    nse::StorageOptions opt_d{};
+    opt_d.arena_bytes=32ull*1024*1024;
+    opt_d.max_logical_bytes=16ull*1024*1024;
+    opt_d.max_prepared_cache_bytes=16ull*1024*1024;
+    opt_d.enable_page_fused_compute=false;
+    nse::StorageService svc_d(opt_d);
+    const auto cap_d=svc_d.create_bytes(bytes,rows,cols,1);
+    const auto info_d=svc_d.info(cap_d,1);
+    auto jd1=svc_d.submit_gemm(cap_d,1,X,K);while(!jd1->terminal())jd1->step();
+    if(jd1->result()!=ref)throw std::runtime_error("dense bench mismatch");
+    const auto td0=Clock::now();
+    auto jd2=svc_d.submit_gemm(cap_d,1,X,K);while(!jd2->terminal())jd2->step();
+    const double dense_hot_ms=ms_since(td0);
+    const uint64_t dense_wb=jd2->working_bytes();
+
+    // 2. PageFused under tight working-set budget (just below Dense working_bytes)
+    nse::StorageOptions opt_p=opt_d;
+    opt_p.enable_page_fused_compute=true;
+    nse::StorageService svc_p(opt_p);
+    const auto cap_p=svc_p.create_bytes(bytes,rows,cols,1);
+    const uint64_t xy_b_tmp=uint64_t(cols)*K+uint64_t(rows)*sizeof(int64_t)*K;
+    const uint64_t tight_budget=xy_b_tmp+info_d.stored_bytes+4096ull;
+    nse::DispatchOptions dopt_p{tight_budget,K,true};
+    auto jp1=svc_p.submit_gemm(cap_p,1,X,K,dopt_p);while(!jp1->terminal())jp1->step();
+    if(jp1->result()!=ref)throw std::runtime_error("page_fused bench mismatch");
+    const auto tp0=Clock::now();
+    auto jp2=svc_p.submit_gemm(cap_p,1,X,K,dopt_p);while(!jp2->terminal())jp2->step();
+    const double pf_hot_ms=ms_since(tp0);
+    const uint64_t pf_wb=jp2->working_bytes();
+
+    // Matrix-resident working-set bytes (excluding X and Y which are identical across routes)
+    const uint64_t xy_b=uint64_t(cols)*K+uint64_t(rows)*sizeof(int64_t)*K;
+    const uint64_t dense_mat_wb=dense_wb>xy_b?(dense_wb-xy_b):0;
+    const uint64_t pf_mat_wb=pf_wb>xy_b?(pf_wb-xy_b):0;
+
+    std::cout<<"PAGE_FUSED file="<<path<<" stored_B="<<info_d.stored_bytes<<" K="<<K
+             <<" dense_route="<<nse::compute_route_name(jd2->route())
+             <<" dense_wb_B="<<dense_wb<<" dense_mat_wb_B="<<dense_mat_wb
+             <<" dense_hot_ms="<<std::fixed<<std::setprecision(4)<<dense_hot_ms
+             <<" pf_route="<<nse::compute_route_name(jp2->route())
+             <<" pf_wb_B="<<pf_wb<<" pf_mat_wb_B="<<pf_mat_wb
+             <<" pf_hot_ms="<<pf_hot_ms<<"\n";
+}
+
 int main(int argc,char** argv){
     try{
-        if(argc!=3&&!(argc==4&&std::string(argv[1])=="--pareto")){
+        if(argc!=3&&!(argc==4&&(std::string(argv[1])=="--pareto"||std::string(argv[1])=="--page-fused"))){
             std::cerr<<"usage: nse_rd_eval FILE ROWS_OR_AUTO\n"
                      <<"   or: nse_rd_eval --sim 0\n";
             return 2;
@@ -204,6 +256,15 @@ int main(int argc,char** argv){
             const uint32_t eff_cols=(cols&&bytes.size()%cols==0)?cols:uint32_t(bytes.size());
             const uint32_t rows=uint32_t(bytes.size()/eff_cols);
             run_pareto_sweep(path,bytes,rows,eff_cols);
+            return 0;
+        }
+        if(argc==4&&std::string(argv[1])=="--page-fused"){
+            const std::string path=argv[2];
+            const auto bytes=read_file(path);
+            const uint32_t cols=uint32_t(std::stoul(argv[3]));
+            const uint32_t eff_cols=(cols&&bytes.size()%cols==0)?cols:uint32_t(bytes.size());
+            const uint32_t rows=uint32_t(bytes.size()/eff_cols);
+            run_page_fused_bench(path,bytes,rows,eff_cols);
             return 0;
         }
         const std::string path=argv[1];
