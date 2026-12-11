@@ -139,6 +139,130 @@ inline bool decode_block_lz(const uint8_t* src, uint32_t src_len, uint8_t* out, 
     return op == expected_len;
 }
 
+// Fused single-pass streaming BlockLz decode-and-accumulate batched GEMM.
+// Decodes LZ77 tokens into an uninitialized 4 KiB stack window (zero heap alloc)
+// and streams completed row segments immediately into Y while hot in L1 cache,
+// using exact int32_t page-local accumulation (max |4096 * 128 * 128| = 67M << INT32_MAX)
+// with K=1 and K=8 SIMD-friendly register-tiled inner loops.
+inline bool fused_gemm_block_lz(const uint8_t* src, uint32_t src_len,
+                                uint64_t page_start, uint32_t expected_len,
+                                uint32_t cols, const uint8_t* X, uint32_t K,
+                                int64_t* Y, bool verify_crc = false,
+                                uint32_t expected_crc = 0u) noexcept {
+    if (!src || !X || !Y || expected_len == 0u || expected_len > kGnoPageSize || cols == 0u || K == 0u) {
+        return false;
+    }
+    uint8_t win[kGnoPageSize];
+    uint32_t ip = 0;
+    uint32_t op = 0;
+    uint32_t flushed = 0;
+    uint32_t r = uint32_t(page_start / cols);
+    uint32_t c = uint32_t(page_start % cols);
+    int64_t* yrow = Y + size_t(r) * K;
+    uint32_t next_flush = std::min(expected_len, cols - c);
+
+    const auto* Xs = reinterpret_cast<const int8_t*>(X);
+
+    auto flush_rows = [&]() noexcept {
+        while (op >= next_flush && flushed < expected_len) {
+            const uint32_t seg = next_flush - flushed;
+            const auto* bp = reinterpret_cast<const int8_t*>(win + flushed);
+            if (K == 1u) {
+                int32_t acc = 0;
+                const int8_t* xp = Xs + c;
+                for (uint32_t i = 0; i < seg; ++i) {
+                    acc += int32_t(bp[i]) * int32_t(xp[i]);
+                }
+                yrow[0] += int64_t(acc);
+            } else if (K == 8u) {
+                int32_t a0 = 0, a1 = 0, a2 = 0, a3 = 0;
+                int32_t a4 = 0, a5 = 0, a6 = 0, a7 = 0;
+                const int8_t* xp = Xs + size_t(c) * 8u;
+                for (uint32_t i = 0; i < seg; ++i) {
+                    const int32_t av = int32_t(bp[i]);
+                    a0 += av * int32_t(xp[0]);
+                    a1 += av * int32_t(xp[1]);
+                    a2 += av * int32_t(xp[2]);
+                    a3 += av * int32_t(xp[3]);
+                    a4 += av * int32_t(xp[4]);
+                    a5 += av * int32_t(xp[5]);
+                    a6 += av * int32_t(xp[6]);
+                    a7 += av * int32_t(xp[7]);
+                    xp += 8u;
+                }
+                yrow[0] += int64_t(a0); yrow[1] += int64_t(a1);
+                yrow[2] += int64_t(a2); yrow[3] += int64_t(a3);
+                yrow[4] += int64_t(a4); yrow[5] += int64_t(a5);
+                yrow[6] += int64_t(a6); yrow[7] += int64_t(a7);
+            } else {
+                for (uint32_t i = 0; i < seg; ++i) {
+                    const int32_t av = int32_t(bp[i]);
+                    const int8_t* xrow = Xs + size_t(c + i) * K;
+                    uint32_t k = 0;
+                    for (; k + 8u <= K; k += 8u) {
+                        yrow[k + 0u] += int64_t(av * int32_t(xrow[k + 0u]));
+                        yrow[k + 1u] += int64_t(av * int32_t(xrow[k + 1u]));
+                        yrow[k + 2u] += int64_t(av * int32_t(xrow[k + 2u]));
+                        yrow[k + 3u] += int64_t(av * int32_t(xrow[k + 3u]));
+                        yrow[k + 4u] += int64_t(av * int32_t(xrow[k + 4u]));
+                        yrow[k + 5u] += int64_t(av * int32_t(xrow[k + 5u]));
+                        yrow[k + 6u] += int64_t(av * int32_t(xrow[k + 6u]));
+                        yrow[k + 7u] += int64_t(av * int32_t(xrow[k + 7u]));
+                    }
+                    for (; k < K; ++k) {
+                        yrow[k] += int64_t(av * int32_t(xrow[k]));
+                    }
+                }
+            }
+            flushed = next_flush;
+            c += seg;
+            if (c == cols) {
+                c = 0u;
+                ++r;
+                yrow += K;
+            }
+            next_flush = std::min(expected_len, flushed + (cols - c));
+        }
+    };
+
+    while (ip < src_len) {
+        const uint8_t tok = src[ip++];
+        if ((tok & 0x80u) == 0u) {
+            const uint32_t run = uint32_t(tok) + 1u;
+            if (ip + run > src_len || op + run > expected_len) return false;
+            std::memcpy(win + op, src + ip, run);
+            ip += run;
+            op += run;
+        } else {
+            if (ip + 2u > src_len) return false;
+            const uint32_t mlen = 3u + uint32_t(tok & 0x7Fu);
+            const uint32_t dist = uint32_t(src[ip]) | (uint32_t(src[ip + 1]) << 8);
+            ip += 2u;
+            if (dist == 0u || dist > op || op + mlen > expected_len) return false;
+            if (dist == 1u) {
+                std::memset(win + op, win[op - 1u], mlen);
+            } else if (dist >= mlen) {
+                std::memcpy(win + op, win + op - dist, mlen);
+            } else {
+                uint32_t rem = mlen;
+                uint32_t dst_i = op;
+                while (rem > 0u) {
+                    const uint32_t chunk = std::min(rem, dist);
+                    std::memcpy(win + dst_i, win + dst_i - dist, chunk);
+                    dst_i += chunk;
+                    rem -= chunk;
+                }
+            }
+            op += mlen;
+        }
+        if (op >= next_flush) flush_rows();
+    }
+    if (op != expected_len) return false;
+    if (flushed < expected_len) flush_rows();
+    if (verify_crc && crc32(win, expected_len) != expected_crc) return false;
+    return true;
+}
+
 // ============================================================================
 // 2. 2-Byte Stride De-Interleaved LZ77 (kGnoCodecBytePlaneLz)
 // Separates even/odd bytes (e.g. BF16/FP16 mantissa vs exponent planes)
@@ -1064,6 +1188,278 @@ inline bool direct_gemm_byte_plane_direct(const uint8_t* src, uint32_t src_len,
     }
     return detail::direct_gemm_single_plane(1u, m1, src + 4u + sz0, sz1, n1, page_start, page_len,
                                             cols, prefix_even, prefix_odd, X, K, Y);
+}
+
+// ============================================================================
+// 6. Stride-4 Direct-Computable BytePlane Codec (kGnoCodecBytePlaneDirect4)
+// Splits a <= 4 KiB page into 4 stride-4 byte planes (s = 0, 1, 2, 3) for
+// FP32/INT32 weights, activations, KV-cache, and OS 32-bit page/metadata tables.
+// Each plane independently selects the smallest exact direct-computable mode:
+//   ModeSparse (0), RleRuns (1), PeriodicRle (2), or RawPlane (3).
+// Header (10 B):
+//   [0..3] modes[0..3]
+//   [4..5] u16 LE sz0
+//   [6..7] u16 LE sz1
+//   [8..9] u16 LE sz2   (sz3 = src_len - 10 - sz0 - sz1 - sz2)
+// Supports exact O(1)-interval zero-decode batched GEMM via mod-4 column prefix
+// sums (lane = 0, 1, 2, 3) for ALL matrix shapes (cols % 4 == 0, 1, 2, 3).
+// ============================================================================
+namespace detail {
+
+inline void add_plane4_interval(uint32_t s, uint32_t t0, uint32_t t1, int64_t val,
+                                uint64_t page_start, uint32_t cols,
+                                const int64_t* const prefix_mod4[4],
+                                uint32_t K, int64_t* Y) noexcept {
+    if (val == 0 || t0 >= t1) return;
+    const uint64_t g_lo = page_start + uint64_t(4u * t0 + s);
+    const uint64_t g_hi = page_start + uint64_t(4u * (t1 - 1u) + s) + 1u;
+    const uint32_t r0 = uint32_t(g_lo / cols);
+    const uint32_t r1 = uint32_t((g_hi - 1u) / cols);
+    const size_t pstride = size_t(cols) + 1u;
+    for (uint32_t r = r0; r <= r1; ++r) {
+        const uint64_t r_start = uint64_t(r) * cols;
+        const uint64_t seg_lo = std::max(g_lo, r_start);
+        const uint64_t seg_hi = std::min(g_hi, r_start + cols);
+        const uint32_t c0 = uint32_t(seg_lo - r_start);
+        const uint32_t c1 = uint32_t(seg_hi - r_start);
+        const uint32_t lane = uint32_t((page_start + uint64_t(s) - r_start) & 3u);
+        const int64_t* P = prefix_mod4[lane];
+        int64_t* yrow = Y + size_t(r) * K;
+        for (uint32_t k = 0; k < K; ++k) {
+            const int64_t* pk = P + size_t(k) * pstride;
+            yrow[k] += val * (pk[c1] - pk[c0]);
+        }
+    }
+}
+
+inline bool direct_gemm_single_plane4(uint32_t s, uint8_t mode, const uint8_t* src, uint32_t src_len,
+                                      uint32_t plen_s, uint64_t page_start, uint32_t page_len,
+                                      uint32_t cols, const int64_t* const prefix_mod4[4],
+                                      const uint8_t* X, uint32_t K, int64_t* Y) noexcept {
+    switch (mode) {
+        case kBpModeSparse: {
+            if (src_len < 3u) return false;
+            const int64_t base_s = int64_t(signed_byte(src[0]));
+            const uint32_t nnz = gno_wire::get_u16(src + 1u);
+            if (src_len != 3u + 3u * nnz) return false;
+            if (base_s != 0) {
+                add_plane4_interval(s, 0u, plen_s, base_s, page_start, cols, prefix_mod4, K, Y);
+            }
+            for (uint32_t i = 0; i < nnz; ++i) {
+                const uint32_t idx = gno_wire::get_u16(src + 3u + 3u * i);
+                if (idx >= plen_s) return false;
+                const int64_t delta = int64_t(signed_byte(src[3u + 3u * i + 2u])) - base_s;
+                if (delta == 0) continue;
+                const uint64_t gpos = page_start + uint64_t(4u * idx + s);
+                const uint32_t r = uint32_t(gpos / cols);
+                const uint32_t c = uint32_t(gpos % cols);
+                int64_t* yrow = Y + size_t(r) * K;
+                const uint8_t* xrow = X + size_t(c) * K;
+                for (uint32_t k = 0; k < K; ++k) yrow[k] += delta * int64_t(signed_byte(xrow[k]));
+            }
+            return true;
+        }
+        case kBpModeRle: {
+            if (src_len < 2u) return false;
+            const uint32_t nruns = gno_wire::get_u16(src);
+            if (src_len != 2u + 2u * nruns) return false;
+            uint32_t t = 0;
+            for (uint32_t r = 0; r < nruns; ++r) {
+                const int64_t val = int64_t(signed_byte(src[2u + 2u * r]));
+                const uint32_t rlen = uint32_t(src[2u + 2u * r + 1u]) + 1u;
+                if (t + rlen > plen_s) return false;
+                if (val != 0) {
+                    add_plane4_interval(s, t, t + rlen, val, page_start, cols, prefix_mod4, K, Y);
+                }
+                t += rlen;
+            }
+            return t == plen_s;
+        }
+        case kBpModePeriodicRle: {
+            if (src_len < 6u) return false;
+            const uint32_t per = gno_wire::get_u16(src + 0u);
+            const uint32_t nruns = gno_wire::get_u16(src + 2u);
+            const uint32_t nnz_exc = gno_wire::get_u16(src + 4u);
+            if (per == 0u || per > plen_s || src_len != 6u + 2u * nruns + 3u * nnz_exc) return false;
+
+            std::array<uint8_t, 256> tmpl{};
+            if (nnz_exc > 0u) {
+                uint32_t op = 0;
+                for (uint32_t r = 0; r < nruns; ++r) {
+                    const uint8_t v = src[6u + 2u * r];
+                    const uint32_t rlen = uint32_t(src[6u + 2u * r + 1u]) + 1u;
+                    if (op + rlen > per) return false;
+                    std::memset(tmpl.data() + op, v, rlen);
+                    op += rlen;
+                }
+                if (op != per) return false;
+            }
+
+            // Fast path: row-aligned page where 4*per divides cols -> identical row dot product!
+            const uint32_t row_per_bytes = 4u * per;
+            if ((cols % row_per_bytes) == 0u && (page_start % cols) == 0u && (page_len % cols) == 0u) {
+                const uint32_t num_rows = page_len / cols;
+                const uint32_t first_row = uint32_t(page_start / cols);
+                const uint32_t reps_per_row = cols / row_per_bytes;
+                const size_t pstride = size_t(cols) + 1u;
+                const int64_t* P = prefix_mod4[s];
+                int64_t stack_dot[64]{};
+                std::vector<int64_t> heap_dot;
+                int64_t* row_dot = stack_dot;
+                if (K > 64u) {
+                    heap_dot.assign(K, 0);
+                    row_dot = heap_dot.data();
+                }
+                for (uint32_t rep = 0; rep < reps_per_row; ++rep) {
+                    uint32_t t = rep * per;
+                    for (uint32_t r = 0; r < nruns; ++r) {
+                        const int64_t val = int64_t(signed_byte(src[6u + 2u * r]));
+                        const uint32_t rlen = uint32_t(src[6u + 2u * r + 1u]) + 1u;
+                        if (val != 0) {
+                            const uint32_t c0 = 4u * t + s;
+                            const uint32_t c1 = 4u * (t + rlen - 1u) + s + 1u;
+                            for (uint32_t k = 0; k < K; ++k) {
+                                const int64_t* pk = P + size_t(k) * pstride;
+                                row_dot[k] += val * (pk[c1] - pk[c0]);
+                            }
+                        }
+                        t += rlen;
+                    }
+                }
+                for (uint32_t i = 0; i < num_rows; ++i) {
+                    int64_t* yrow = Y + size_t(first_row + i) * K;
+                    for (uint32_t k = 0; k < K; ++k) yrow[k] += row_dot[k];
+                }
+            } else {
+                for (uint32_t base = 0; base < plen_s; base += per) {
+                    uint32_t off = 0;
+                    for (uint32_t r = 0; r < nruns; ++r) {
+                        const int64_t val = int64_t(signed_byte(src[6u + 2u * r]));
+                        const uint32_t rlen = uint32_t(src[6u + 2u * r + 1u]) + 1u;
+                        const uint32_t t0 = base + off;
+                        const uint32_t t1 = std::min(plen_s, t0 + rlen);
+                        if (val != 0 && t0 < t1) {
+                            add_plane4_interval(s, t0, t1, val, page_start, cols,
+                                                prefix_mod4, K, Y);
+                        }
+                        off += rlen;
+                        if (t1 == plen_s) break;
+                    }
+                }
+            }
+
+            const uint32_t exc_base = 6u + 2u * nruns;
+            for (uint32_t e = 0; e < nnz_exc; ++e) {
+                const uint32_t idx = gno_wire::get_u16(src + exc_base + 3u * e);
+                if (idx >= plen_s) return false;
+                const int64_t delta = int64_t(signed_byte(src[exc_base + 3u * e + 2u])) -
+                                      int64_t(signed_byte(tmpl[idx % per]));
+                if (delta == 0) continue;
+                const uint64_t gpos = page_start + uint64_t(4u * idx + s);
+                const uint32_t r = uint32_t(gpos / cols);
+                const uint32_t c = uint32_t(gpos % cols);
+                int64_t* yrow = Y + size_t(r) * K;
+                const uint8_t* xrow = X + size_t(c) * K;
+                for (uint32_t k = 0; k < K; ++k) yrow[k] += delta * int64_t(signed_byte(xrow[k]));
+            }
+            return true;
+        }
+        case kBpModeRaw: {
+            if (src_len != plen_s) return false;
+            for (uint32_t idx = 0; idx < plen_s; ++idx) {
+                const int64_t a = int64_t(signed_byte(src[idx]));
+                if (a == 0) continue;
+                const uint64_t gpos = page_start + uint64_t(4u * idx + s);
+                const uint32_t r = uint32_t(gpos / cols);
+                const uint32_t c = uint32_t(gpos % cols);
+                int64_t* yrow = Y + size_t(r) * K;
+                const uint8_t* xrow = X + size_t(c) * K;
+                for (uint32_t k = 0; k < K; ++k) yrow[k] += a * int64_t(signed_byte(xrow[k]));
+            }
+            return true;
+        }
+        default:
+            return false;
+    }
+}
+
+} // namespace detail
+
+inline bool encode_byte_plane_direct4(const uint8_t* src, uint32_t len, std::vector<uint8_t>& out) {
+    out.clear();
+    if (!src || len < 12u || len > kGnoPageSize) return false;
+    std::array<std::array<uint8_t, (kGnoPageSize + 3u) / 4u>, 4> planes{};
+    std::array<uint32_t, 4> ns{};
+    for (uint32_t s = 0; s < 4u; ++s) {
+        ns[s] = (len + 3u - s) / 4u;
+    }
+    for (uint32_t i = 0; i < len; ++i) {
+        planes[i & 3u][i >> 2] = src[i];
+    }
+    std::array<uint8_t, 4> modes{kBpModeRaw, kBpModeRaw, kBpModeRaw, kBpModeRaw};
+    std::array<std::vector<uint8_t>, 4> bufs;
+    uint32_t total = 10u;
+    for (uint32_t s = 0; s < 4u; ++s) {
+        detail::encode_single_plane(planes[s].data(), ns[s], modes[s], bufs[s]);
+        total += uint32_t(bufs[s].size());
+    }
+    if (total >= len) return false;
+    out.resize(total);
+    for (uint32_t s = 0; s < 4u; ++s) out[s] = modes[s];
+    gno_wire::put_u16(out.data() + 4u, uint16_t(bufs[0].size()));
+    gno_wire::put_u16(out.data() + 6u, uint16_t(bufs[1].size()));
+    gno_wire::put_u16(out.data() + 8u, uint16_t(bufs[2].size()));
+    uint32_t pos = 10u;
+    for (uint32_t s = 0; s < 4u; ++s) {
+        if (!bufs[s].empty()) {
+            std::memcpy(out.data() + pos, bufs[s].data(), bufs[s].size());
+            pos += uint32_t(bufs[s].size());
+        }
+    }
+    return true;
+}
+
+inline bool decode_byte_plane_direct4(const uint8_t* src, uint32_t src_len,
+                                      uint8_t* out, uint32_t expected_len) {
+    if (!src || !out || src_len < 10u || expected_len < 12u || expected_len > kGnoPageSize) return false;
+    const uint32_t sz0 = gno_wire::get_u16(src + 4u);
+    const uint32_t sz1 = gno_wire::get_u16(src + 6u);
+    const uint32_t sz2 = gno_wire::get_u16(src + 8u);
+    if (10u + sz0 + sz1 + sz2 > src_len) return false;
+    const uint32_t szs[4] = {sz0, sz1, sz2, src_len - 10u - sz0 - sz1 - sz2};
+    const uint32_t offs[4] = {10u, 10u + sz0, 10u + sz0 + sz1, 10u + sz0 + sz1 + sz2};
+    std::array<std::array<uint8_t, (kGnoPageSize + 3u) / 4u>, 4> planes{};
+    for (uint32_t s = 0; s < 4u; ++s) {
+        const uint32_t ns = (expected_len + 3u - s) / 4u;
+        if (!detail::decode_single_plane(src[s], src + offs[s], szs[s], planes[s].data(), ns)) {
+            return false;
+        }
+    }
+    for (uint32_t i = 0; i < expected_len; ++i) {
+        out[i] = planes[i & 3u][i >> 2];
+    }
+    return true;
+}
+
+inline bool direct_gemm_byte_plane_direct4(const uint8_t* src, uint32_t src_len,
+                                           uint64_t page_start, uint32_t page_len,
+                                           uint32_t cols, const int64_t* const prefix_mod4[4],
+                                           const uint8_t* X, uint32_t K, int64_t* Y) noexcept {
+    if (!src || src_len < 10u || page_len < 12u || page_len > kGnoPageSize) return false;
+    const uint32_t sz0 = gno_wire::get_u16(src + 4u);
+    const uint32_t sz1 = gno_wire::get_u16(src + 6u);
+    const uint32_t sz2 = gno_wire::get_u16(src + 8u);
+    if (10u + sz0 + sz1 + sz2 > src_len) return false;
+    const uint32_t szs[4] = {sz0, sz1, sz2, src_len - 10u - sz0 - sz1 - sz2};
+    const uint32_t offs[4] = {10u, 10u + sz0, 10u + sz0 + sz1, 10u + sz0 + sz1 + sz2};
+    for (uint32_t s = 0; s < 4u; ++s) {
+        const uint32_t ns = (page_len + 3u - s) / 4u;
+        if (!detail::direct_gemm_single_plane4(s, src[s], src + offs[s], szs[s], ns,
+                                               page_start, page_len, cols, prefix_mod4, X, K, Y)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 } // namespace gno_hybrid
