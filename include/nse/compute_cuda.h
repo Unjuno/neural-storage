@@ -21,6 +21,13 @@ cudaError_t matvec_page_shared_cuda(PackedView v,const uint8_t* x,uint32_t rows,
                                    int64_t* y,uint8_t* row_status,int64_t* partials,
                                    uint64_t partial_capacity,uint8_t* page_status,
                                    uint64_t page_status_capacity,cudaStream_t stream);
+// Phase C.6 single-pass batched-K page-shared GEMM for page-contained rows:
+// requires is_single_pass_page_contained(rows, cols). Zero partials HBM scratch,
+// zero second pass, exact INT64 output (rows x batch_cols row-major).
+cudaError_t gemm_page_shared_single_pass_cuda(PackedView v,const uint8_t* X,uint32_t rows,
+                                              uint32_t cols,uint32_t batch_cols,
+                                              int64_t* out,uint8_t* row_status,
+                                              cudaStream_t stream);
 // Baseline: expand the full matrix to device global memory (logical_bytes bytes).
 // page_status has page_count bytes. Do not use the dense output until all pass.
 cudaError_t unpack_packed_cuda(PackedView v,uint32_t rows,uint32_t cols,uint8_t* dense,

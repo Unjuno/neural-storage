@@ -47,6 +47,24 @@ NSE_COMPUTE_HD inline bool valid_packed_view(const PackedView& v,uint32_t rows,u
            v.pages&&(!v.payload_bytes||v.payload)&&v.model_count<=8&&
            (!v.model_count||(v.models&&v.types));
 }
+// Phase C.6: necessary and sufficient O(1) check that every matrix row lies
+// strictly within a single 4 KiB page (zero row straddling across pages).
+NSE_COMPUTE_HD inline bool is_single_pass_page_contained(uint32_t rows,uint32_t cols) noexcept{
+    if(!rows||!cols||cols>kPageSize)return false;
+    const uint64_t logical=uint64_t(rows)*cols;
+    return logical<=kPageSize||(kPageSize%cols)==0u;
+}
+#ifdef NSE_ENABLE_CUDA
+constexpr bool kHasCudaBackend=true;
+bool gemm_page_shared_single_pass_device(PackedView v,const uint8_t* X,uint32_t rows,
+                                         uint32_t cols,uint32_t batch_cols,int64_t* out,
+                                         uint8_t* row_status,void* cuda_stream=nullptr);
+#else
+constexpr bool kHasCudaBackend=false;
+inline bool gemm_page_shared_single_pass_device(PackedView,const uint8_t*,uint32_t,
+                                                uint32_t,uint32_t,int64_t*,uint8_t*,
+                                                void* =nullptr) noexcept{return false;}
+#endif
 struct TileAccess {
     const uint8_t* payload;
     const Model* model;
