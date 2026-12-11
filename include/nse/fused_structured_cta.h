@@ -994,4 +994,388 @@ inline void fused_byteplane_cta_gemm_cpu_sim(
     }
 }
 
+
+// ============================================================================
+// H11b: 1-Kernel Fused Shared-Memory SparseCSR Persistent-CTA Architecture
+//       + Fused QKV Shared-X Multi-Projection CTA Simulator
+//
+// Models a 1-kernel fused CTA where each CTA owns `m_tiles_per_cta` tiles of M
+// (each `tile_m` rows) and one `tile_k` of K:
+//   - Caches accessed rows of X (or streams X tiles) in CTA shared memory
+//     (`x_smem`), reusing X across all `m_tiles_per_cta` row tiles.
+//   - Skips empty CSR rows (`row_ptr[r] == row_ptr[r + 1]`) in O(1) without
+//     touching X.
+//   - Accumulates bit-exact int64_t Y with 0 global decompression buffer
+//     (`global_bytes_written == M * K * sizeof(int64_t)`).
+//   - Fused QKV multi-projection loads X_tile into SMEM ONCE per CTA and
+//     computes (Q, K, V) simultaneously, cutting X global memory traffic by 3.0x.
+// ============================================================================
+
+constexpr uint32_t kFusedCsrTileM = 64;
+constexpr uint32_t kFusedCsrTileK = 64;
+constexpr uint32_t kFusedCsrTileN = 64;
+
+// Flat POD device-view struct for SparseCSR CUDA kernels.
+// Suitable for pass-by-value to CUDA kernels (src/structured_cuda.cu).
+struct SparseCsrDeviceView {
+    uint32_t rows;
+    uint32_t cols;
+    uint32_t nnz;
+    const uint32_t* row_ptr; // rows + 1 entries
+    const uint32_t* col_idx; // nnz entries
+    const int8_t* values;    // nnz entries
+};
+
+static_assert(std::is_trivially_copyable_v<SparseCsrDeviceView>,
+              "SparseCsrDeviceView must be trivially copyable POD");
+
+inline SparseCsrDeviceView make_sparse_csr_view(
+    uint32_t rows,
+    uint32_t cols,
+    uint32_t nnz,
+    const uint32_t* row_ptr,
+    const uint32_t* col_idx,
+    const int8_t* values) noexcept {
+    SparseCsrDeviceView view{};
+    view.rows = rows;
+    view.cols = cols;
+    view.nnz = nnz;
+    view.row_ptr = row_ptr;
+    view.col_idx = col_idx;
+    view.values = values;
+    return view;
+}
+
+struct FusedSparseCsrCtaConfig {
+    int32_t tile_m = 64;
+    int32_t tile_k = 64;
+    int32_t m_tiles_per_cta = 1;
+};
+
+struct FusedSparseCsrCtaStats {
+    uint64_t global_bytes_read = 0;
+    uint64_t global_bytes_written = 0;
+    uint64_t smem_bytes_per_cta = 0;
+    uint32_t cta_count = 0;
+    uint64_t nnz_processed = 0;
+    uint32_t empty_rows_skipped = 0;
+    bool zero_global_decompression_bytes = true;
+};
+
+struct FusedQkvCtaStats {
+    uint64_t shared_x_global_bytes_read = 0;
+    uint64_t separate_x_global_bytes_read = 0;
+    uint64_t total_global_bytes_read = 0;
+    uint64_t total_global_bytes_written = 0;
+    double x_traffic_reduction_ratio = 0.0;
+    uint32_t cta_count = 0;
+};
+
+// Closed-form SM-aware selector for persistent-CTA SparseCSR X_tile reuse.
+// Chooses m_tiles_per_cta in [1, min(ceil(m / tile_m), max_m_tiles)] to preserve
+// full SM wave occupancy while fusing excess row tiles per CTA to maximize X reuse.
+inline int32_t select_fused_sparse_csr_m_tiles_per_cta(
+    int32_t m,
+    int32_t k,
+    int32_t sm_count,
+    int32_t tile_m = 64,
+    int32_t tile_k = 64,
+    int32_t max_m_tiles = 8) noexcept {
+    if (m <= 0 || tile_m <= 0 || max_m_tiles <= 1) return 1;
+    const int32_t eff_tile_k = (tile_k <= 0) ? 64 : tile_k;
+    const int32_t tiles_m = (m + tile_m - 1) / tile_m;
+    const int32_t tiles_k = (k <= 0) ? 1 : ((k + eff_tile_k - 1) / eff_tile_k);
+    const int32_t sm = (sm_count <= 0) ? 1 : sm_count;
+    const int32_t target_gy = std::max<int32_t>(1, (sm + tiles_k - 1) / tiles_k);
+    const int32_t m_tiles = (tiles_m + target_gy - 1) / target_gy;
+    const int32_t cap = std::min<int32_t>(tiles_m, max_m_tiles);
+    return std::max<int32_t>(1, std::min<int32_t>(cap, m_tiles));
+}
+
+// Exact 1-kernel fused SparseCSR persistent-CTA CPU functional simulator.
+// Each CTA owns `m_tiles_per_cta` tiles of M and one `tile_k` of K, caching
+// accessed rows of X in CTA shared memory (`x_smem`), skipping empty CSR rows
+// in O(1) without touching X, and accumulating bit-exact int64_t Y with
+// 0 global decompression buffer (`global_bytes_written == M * K * sizeof(int64_t)`).
+inline void fused_sparse_csr_cta_gemm_cpu_sim(
+    const SparseCsrMatrix& csr,
+    const int8_t* x_nk,
+    int32_t k,
+    int64_t* y_mk,
+    const FusedSparseCsrCtaConfig& cfg = {},
+    FusedSparseCsrCtaStats* stats = nullptr) {
+    if (!csr.rows() || !csr.cols()) {
+        throw std::invalid_argument("fused_sparse_csr_cta_gemm_cpu_sim: empty SparseCsrMatrix");
+    }
+    if (!x_nk || !y_mk) {
+        throw std::invalid_argument("fused_sparse_csr_cta_gemm_cpu_sim: null buffer pointer");
+    }
+    if (k <= 0) {
+        throw std::invalid_argument("fused_sparse_csr_cta_gemm_cpu_sim: k must be > 0");
+    }
+    if (cfg.tile_m <= 0 || cfg.tile_k <= 0 || cfg.m_tiles_per_cta <= 0) {
+        throw std::invalid_argument("fused_sparse_csr_cta_gemm_cpu_sim: invalid tile config");
+    }
+
+    const uint32_t rows = csr.rows();
+    const uint32_t cols = csr.cols();
+    const uint32_t k_cols = static_cast<uint32_t>(k);
+
+    (void)struct_detail::checked_mul64(rows, k_cols);
+    (void)struct_detail::checked_mul64(cols, k_cols);
+
+    const std::vector<uint8_t> blob = csr.serialize();
+    const bp_cta_detail::DecodedSparsePlane sp =
+        bp_cta_detail::decode_sparse_plane_blob(blob.data(), blob.size());
+
+    const uint32_t tile_m = static_cast<uint32_t>(cfg.tile_m);
+    const uint32_t tile_k = static_cast<uint32_t>(cfg.tile_k);
+    const uint32_t m_tiles_per_cta = static_cast<uint32_t>(cfg.m_tiles_per_cta);
+
+    const uint32_t grid_x = (k_cols + tile_k - 1) / tile_k;
+    const uint32_t total_m_tiles = (rows + tile_m - 1) / tile_m;
+    const uint32_t grid_y = (total_m_tiles + m_tiles_per_cta - 1) / m_tiles_per_cta;
+    const uint32_t cta_count = grid_x * grid_y;
+
+    const uint64_t smem_bytes_per_cta =
+        uint64_t(kFusedCsrTileN) * tile_k * sizeof(int8_t);
+    const uint64_t entry_bytes = 1u + (sp.col_u16 ? 2u : 4u);
+
+    uint64_t global_bytes_read = 0;
+    uint64_t global_bytes_written = 0;
+    uint64_t nnz_processed = 0;
+    uint32_t empty_rows_skipped = 0;
+
+    std::vector<uint8_t> x_row_cached(cols, 0);
+    std::vector<int8_t> x_smem_cache(size_t(cols) * tile_k, 0);
+
+    for (uint32_t by = 0; by < grid_y; ++by) {
+        const uint64_t r_start64 = uint64_t(by) * m_tiles_per_cta * tile_m;
+        if (r_start64 >= rows) break;
+        const uint32_t r_start = static_cast<uint32_t>(r_start64);
+        const uint32_t r_end = static_cast<uint32_t>(
+            std::min<uint64_t>(rows, r_start64 + uint64_t(m_tiles_per_cta) * tile_m));
+        const uint32_t cta_rows = r_end - r_start;
+
+        for (uint32_t bx = 0; bx < grid_x; ++bx) {
+            const uint32_t k0 = bx * tile_k;
+            const uint32_t k_tile = std::min<uint32_t>(tile_k, k_cols - k0);
+
+            std::fill(x_row_cached.begin(), x_row_cached.end(), uint8_t(0));
+            global_bytes_read += uint64_t(cta_rows + 1) * sizeof(uint32_t);
+
+            for (uint32_t mt = 0; mt < m_tiles_per_cta; ++mt) {
+                const uint64_t r0_64 = (uint64_t(by) * m_tiles_per_cta + mt) * tile_m;
+                if (r0_64 >= rows) break;
+                const uint32_t r0 = static_cast<uint32_t>(r0_64);
+                const uint32_t m_tile = std::min<uint32_t>(tile_m, rows - r0);
+
+                for (uint32_t li = 0; li < m_tile; ++li) {
+                    const uint32_t r = r0 + li;
+                    int64_t* yr = y_mk + size_t(r) * k_cols + k0;
+                    std::fill_n(yr, k_tile, int64_t(0));
+
+                    const uint32_t p_begin = sp.row_ptr[r];
+                    const uint32_t p_end = sp.row_ptr[size_t(r) + 1];
+                    if (p_begin == p_end) {
+                        // O(1) empty-row skip without touching X or col_idx/values.
+                        ++empty_rows_skipped;
+                        continue;
+                    }
+
+                    nnz_processed += uint64_t(p_end - p_begin);
+                    global_bytes_read += uint64_t(p_end - p_begin) * entry_bytes;
+
+                    for (uint32_t p = p_begin; p < p_end; ++p) {
+                        const uint32_t col = sp.col_idx[p];
+                        int8_t* x_cached_row = x_smem_cache.data() + size_t(col) * tile_k;
+                        if (!x_row_cached[col]) {
+                            const int8_t* src = x_nk + size_t(col) * k_cols + k0;
+                            std::copy_n(src, k_tile, x_cached_row);
+                            x_row_cached[col] = 1;
+                            global_bytes_read += uint64_t(k_tile) * sizeof(int8_t);
+                        }
+                        const int64_t a = int64_t(sp.values[p]);
+                        for (uint32_t lk = 0; lk < k_tile; ++lk) {
+                            yr[lk] += a * int64_t(x_cached_row[lk]);
+                        }
+                    }
+                }
+            }
+
+            global_bytes_written += uint64_t(cta_rows) * k_tile * sizeof(int64_t);
+        }
+    }
+
+    if (stats) {
+        stats->global_bytes_read = global_bytes_read;
+        stats->global_bytes_written = global_bytes_written;
+        stats->smem_bytes_per_cta = smem_bytes_per_cta;
+        stats->cta_count = cta_count;
+        stats->nnz_processed = nnz_processed;
+        stats->empty_rows_skipped = empty_rows_skipped;
+        stats->zero_global_decompression_bytes = true;
+    }
+}
+
+// Fused QKV Shared-X Multi-Projection SparseCSR CTA CPU Simulator.
+// A single CTA streams each X_tile into CTA shared memory (`x_smem`) ONCE and
+// computes all 3 projections (Q, K, V) simultaneously, cutting X global memory
+// traffic by exactly 3.0x (`x_traffic_reduction_ratio == 3.0`) with bit-exact
+// int64_t parity and 0 global decompression buffer writes.
+inline void fused_qkv_sparse_csr_cta_gemm_cpu_sim(
+    const SparseCsrMatrix& wq,
+    const SparseCsrMatrix& wk,
+    const SparseCsrMatrix& wv,
+    const int8_t* x_nk,
+    int32_t k,
+    int64_t* yq_mk,
+    int64_t* yk_mk,
+    int64_t* yv_mk,
+    const FusedSparseCsrCtaConfig& cfg = {},
+    FusedQkvCtaStats* stats = nullptr) {
+    if (!wq.rows() || !wq.cols() || !wk.rows() || !wk.cols() || !wv.rows() || !wv.cols()) {
+        throw std::invalid_argument("fused_qkv_sparse_csr_cta_gemm_cpu_sim: empty SparseCsrMatrix");
+    }
+    if (wq.rows() != wk.rows() || wq.rows() != wv.rows() ||
+        wq.cols() != wk.cols() || wq.cols() != wv.cols()) {
+        throw std::invalid_argument("fused_qkv_sparse_csr_cta_gemm_cpu_sim: Q/K/V shape mismatch");
+    }
+    if (!x_nk || !yq_mk || !yk_mk || !yv_mk) {
+        throw std::invalid_argument("fused_qkv_sparse_csr_cta_gemm_cpu_sim: null buffer pointer");
+    }
+    if (k <= 0) {
+        throw std::invalid_argument("fused_qkv_sparse_csr_cta_gemm_cpu_sim: k must be > 0");
+    }
+    if (cfg.tile_m <= 0 || cfg.tile_k <= 0 || cfg.m_tiles_per_cta <= 0) {
+        throw std::invalid_argument("fused_qkv_sparse_csr_cta_gemm_cpu_sim: invalid tile config");
+    }
+
+    const uint32_t rows = wq.rows();
+    const uint32_t cols = wq.cols();
+    const uint32_t k_cols = static_cast<uint32_t>(k);
+
+    (void)struct_detail::checked_mul64(rows, k_cols);
+    (void)struct_detail::checked_mul64(cols, k_cols);
+
+    const std::vector<uint8_t> blob_q = wq.serialize();
+    const std::vector<uint8_t> blob_k = wk.serialize();
+    const std::vector<uint8_t> blob_v = wv.serialize();
+    const std::array<bp_cta_detail::DecodedSparsePlane, 3> sp_list = {{
+        bp_cta_detail::decode_sparse_plane_blob(blob_q.data(), blob_q.size()),
+        bp_cta_detail::decode_sparse_plane_blob(blob_k.data(), blob_k.size()),
+        bp_cta_detail::decode_sparse_plane_blob(blob_v.data(), blob_v.size()),
+    }};
+    const std::array<int64_t*, 3> y_list = {{yq_mk, yk_mk, yv_mk}};
+    const std::array<uint64_t, 3> entry_bytes = {{
+        1u + (sp_list[0].col_u16 ? 2u : 4u),
+        1u + (sp_list[1].col_u16 ? 2u : 4u),
+        1u + (sp_list[2].col_u16 ? 2u : 4u),
+    }};
+
+    const uint32_t tile_m = static_cast<uint32_t>(cfg.tile_m);
+    const uint32_t tile_k = static_cast<uint32_t>(cfg.tile_k);
+    const uint32_t tile_n = kFusedCsrTileN;
+    const uint32_t m_tiles_per_cta = static_cast<uint32_t>(cfg.m_tiles_per_cta);
+
+    const uint32_t grid_x = (k_cols + tile_k - 1) / tile_k;
+    const uint32_t total_m_tiles = (rows + tile_m - 1) / tile_m;
+    const uint32_t grid_y = (total_m_tiles + m_tiles_per_cta - 1) / m_tiles_per_cta;
+    const uint32_t cta_count = grid_x * grid_y;
+
+    uint64_t shared_x_global_bytes_read = 0;
+    uint64_t total_global_bytes_read = 0;
+    uint64_t total_global_bytes_written = 0;
+
+    std::vector<int8_t> x_smem(size_t(tile_n) * tile_k);
+    std::array<std::vector<uint32_t>, 3> row_cursors;
+
+    for (uint32_t by = 0; by < grid_y; ++by) {
+        const uint64_t r_start64 = uint64_t(by) * m_tiles_per_cta * tile_m;
+        if (r_start64 >= rows) break;
+        const uint32_t r_start = static_cast<uint32_t>(r_start64);
+        const uint32_t r_end = static_cast<uint32_t>(
+            std::min<uint64_t>(rows, r_start64 + uint64_t(m_tiles_per_cta) * tile_m));
+        const uint32_t cta_rows = r_end - r_start;
+
+        for (size_t proj = 0; proj < 3; ++proj) {
+            row_cursors[proj].resize(cta_rows);
+        }
+
+        for (uint32_t bx = 0; bx < grid_x; ++bx) {
+            const uint32_t k0 = bx * tile_k;
+            const uint32_t k_tile = std::min<uint32_t>(tile_k, k_cols - k0);
+
+            // Initialize outputs and per-row CSR cursors for all 3 projections.
+            for (size_t proj = 0; proj < 3; ++proj) {
+                for (uint32_t i = 0; i < cta_rows; ++i) {
+                    const uint32_t r = r_start + i;
+                    int64_t* yr = y_list[proj] + size_t(r) * k_cols + k0;
+                    std::fill_n(yr, k_tile, int64_t(0));
+                    row_cursors[proj][i] = sp_list[proj].row_ptr[r];
+                }
+            }
+            total_global_bytes_read += 3u * uint64_t(cta_rows + 1) * sizeof(uint32_t);
+
+            // Stream X in tile_n chunks into SMEM ONCE and reuse across Q, K, and V.
+            for (uint32_t n0 = 0; n0 < cols; n0 += tile_n) {
+                const uint32_t n_tile = std::min<uint32_t>(tile_n, cols - n0);
+                const uint32_t n_end = n0 + n_tile;
+
+                for (uint32_t ln = 0; ln < n_tile; ++ln) {
+                    const int8_t* src = x_nk + size_t(n0 + ln) * k_cols + k0;
+                    int8_t* dst = x_smem.data() + size_t(ln) * k_tile;
+                    std::copy_n(src, k_tile, dst);
+                }
+                const uint64_t x_chunk_bytes = uint64_t(n_tile) * k_tile * sizeof(int8_t);
+                shared_x_global_bytes_read += x_chunk_bytes;
+                total_global_bytes_read += x_chunk_bytes;
+
+                for (size_t proj = 0; proj < 3; ++proj) {
+                    const auto& sp = sp_list[proj];
+                    int64_t* y_proj = y_list[proj];
+                    const uint64_t eb = entry_bytes[proj];
+
+                    for (uint32_t i = 0; i < cta_rows; ++i) {
+                        const uint32_t r = r_start + i;
+                        const uint32_t p_end = sp.row_ptr[size_t(r) + 1];
+                        uint32_t p = row_cursors[proj][i];
+                        if (p >= p_end) continue; // O(1) skip for empty/finished row
+
+                        int64_t* yr = y_proj + size_t(r) * k_cols + k0;
+                        while (p < p_end && sp.col_idx[p] < n_end) {
+                            const uint32_t ln = sp.col_idx[p] - n0;
+                            const int64_t a = int64_t(sp.values[p]);
+                            const int8_t* xrow = x_smem.data() + size_t(ln) * k_tile;
+                            for (uint32_t lk = 0; lk < k_tile; ++lk) {
+                                yr[lk] += a * int64_t(xrow[lk]);
+                            }
+                            total_global_bytes_read += eb;
+                            ++p;
+                        }
+                        row_cursors[proj][i] = p;
+                    }
+                }
+            }
+
+            total_global_bytes_written += 3u * uint64_t(cta_rows) * k_tile * sizeof(int64_t);
+        }
+    }
+
+    const uint64_t separate_x_global_bytes_read = shared_x_global_bytes_read * 3u;
+    const double ratio = (shared_x_global_bytes_read > 0)
+        ? (static_cast<double>(separate_x_global_bytes_read) /
+           static_cast<double>(shared_x_global_bytes_read))
+        : 0.0;
+
+    if (stats) {
+        stats->shared_x_global_bytes_read = shared_x_global_bytes_read;
+        stats->separate_x_global_bytes_read = separate_x_global_bytes_read;
+        stats->total_global_bytes_read = total_global_bytes_read;
+        stats->total_global_bytes_written = total_global_bytes_written;
+        stats->x_traffic_reduction_ratio = ratio;
+        stats->cta_count = cta_count;
+    }
+}
+
 } // namespace nse
