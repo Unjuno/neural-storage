@@ -35,6 +35,194 @@ class ExactLowRankMatrix {
         col_u16_ = (cols_ <= 65536u);
     }
 
+    // Small dense linear solver (Gaussian elimination with partial pivoting) for r <= 8.
+    static bool solve_small(std::vector<double>& G, std::vector<double>& b, uint32_t dim, std::vector<double>& x) {
+        x.assign(dim, 0.0);
+        for (uint32_t p = 0; p < dim; ++p) {
+            uint32_t piv = p;
+            double best_v = std::abs(G[size_t(p) * dim + p]);
+            for (uint32_t i = p + 1; i < dim; ++i) {
+                double av = std::abs(G[size_t(i) * dim + p]);
+                if (av > best_v) { best_v = av; piv = i; }
+            }
+            if (best_v < 1e-12) return false;
+            if (piv != p) {
+                for (uint32_t j = p; j < dim; ++j) std::swap(G[size_t(p) * dim + j], G[size_t(piv) * dim + j]);
+                std::swap(b[p], b[piv]);
+            }
+            const double diag = G[size_t(p) * dim + p];
+            for (uint32_t i = p + 1; i < dim; ++i) {
+                const double f = G[size_t(i) * dim + p] / diag;
+                for (uint32_t j = p; j < dim; ++j) G[size_t(i) * dim + j] -= f * G[size_t(p) * dim + j];
+                b[i] -= f * b[p];
+            }
+        }
+        for (int i = int(dim) - 1; i >= 0; --i) {
+            double s = b[size_t(i)];
+            for (uint32_t j = uint32_t(i) + 1; j < dim; ++j) s -= G[size_t(i) * dim + j] * x[j];
+            x[size_t(i)] = s / G[size_t(i) * dim + size_t(i)];
+        }
+        return true;
+    }
+
+    // Exact __int128 Bareiss adjugate / CUR skeleton builder from a clean r-cross:
+    //   clean_W: r x r (row-major) pivot intersection
+    //   clean_C: rows x r (row-major) pivot columns
+    //   clean_R: r x cols (row-major) pivot rows
+    // Verifies Theorem 2 overflow safety and Theorem 1 exact divisibility, and builds exact
+    // sparse residual R against true_data in a single fast int64 pass.
+    static bool build_skeleton_from_clean_cross(const int8_t* clean_W, const int8_t* clean_C,
+                                                const int8_t* clean_R, const uint8_t* true_data,
+                                                uint32_t rows, uint32_t cols, uint32_t r,
+                                                ExactLowRankMatrix& out) {
+        if (r == 0 || r > 8u) return false;
+
+        std::vector<std::vector<i128>> W(r, std::vector<i128>(r, 0));
+        for (uint32_t a = 0; a < r; ++a) {
+            for (uint32_t b = 0; b < r; ++b) {
+                W[a][b] = i128(clean_W[size_t(a) * r + b]);
+            }
+        }
+        i128 detW = 0;
+        if (!struct_detail::bareiss_det(W, detW) || detW == 0) return false;
+
+        std::vector<std::vector<i128>> adj(r, std::vector<i128>(r, 0));
+        if (r == 1) {
+            adj[0][0] = 1;
+        } else {
+            std::vector<std::vector<i128>> minor(r - 1, std::vector<i128>(r - 1, 0));
+            for (uint32_t a = 0; a < r; ++a) {
+                for (uint32_t b = 0; b < r; ++b) {
+                    uint32_t mr = 0;
+                    for (uint32_t i = 0; i < r; ++i) {
+                        if (i == b) continue;
+                        uint32_t mc = 0;
+                        for (uint32_t j = 0; j < r; ++j) {
+                            if (j == a) continue;
+                            minor[mr][mc++] = W[i][j];
+                        }
+                        ++mr;
+                    }
+                    i128 md = 0;
+                    if (!struct_detail::bareiss_det(minor, md)) return false;
+                    adj[a][b] = ((a + b) & 1u) ? -md : md;
+                }
+            }
+        }
+
+        if (detW < 0) {
+            detW = -detW;
+            for (auto& row_adj : adj) for (auto& x : row_adj) x = -x;
+        }
+
+        std::vector<i128> u_tilde(size_t(rows) * r, 0);
+        i128 g = detW;
+        for (uint32_t i = 0; i < rows; ++i) {
+            const int8_t* ci = clean_C + size_t(i) * r;
+            for (uint32_t t = 0; t < r; ++t) {
+                i128 acc = 0;
+                for (uint32_t b = 0; b < r; ++b) {
+                    acc += i128(ci[b]) * adj[b][t];
+                }
+                u_tilde[size_t(i) * r + t] = acc;
+                if (acc != 0) g = struct_detail::gcd128(g, acc);
+            }
+        }
+        if (g <= 0) return false;
+
+        const i128 denom128 = detW / g;
+        if (denom128 <= 0 || denom128 > (i128(1) << 30)) return false;
+        const int64_t denom = int64_t(denom128);
+
+        std::vector<int32_t> U(size_t(rows) * r);
+        uint64_t u_max = 0;
+        for (size_t idx = 0; idx < U.size(); ++idx) {
+            const i128 val = u_tilde[idx] / g;
+            if (val < -i128(INT32_MAX) || val > i128(INT32_MAX)) return false;
+            U[idx] = int32_t(val);
+            const uint64_t av = uint64_t(val < 0 ? -val : val);
+            if (av > u_max) u_max = av;
+        }
+
+        std::vector<int16_t> V(size_t(cols) * r);
+        uint64_t v_max = 0;
+        for (uint32_t j = 0; j < cols; ++j) {
+            for (uint32_t t = 0; t < r; ++t) {
+                const int16_t vv = int16_t(clean_R[size_t(t) * cols + j]);
+                V[size_t(j) * r + t] = vv;
+                const uint64_t av = uint64_t(vv < 0 ? -vv : vv);
+                if (av > v_max) v_max = av;
+            }
+        }
+
+        // Theorem 2: Verify strict int64 overflow safety
+        if (!struct_detail::check_lowrank_overflow_safe(r, cols, u_max, v_max)) return false;
+
+        // Theorem 1: Verify exact divisibility by D for ALL (i, j) and build exact residual against true_data.
+        // Since r <= 8, |U| <= INT32_MAX, and |V| <= 128, |sum_t U[i,t]*V[j,t]| <= 8*2^31*128 < 2^41 << INT64_MAX.
+        std::vector<uint32_t> r_ptr(size_t(rows) + 1, 0);
+        std::vector<uint32_t> r_col;
+        std::vector<int16_t> r_val;
+        const uint64_t max_allowed_res = (uint64_t(rows) * cols) / 2;
+        if (denom == 1) {
+            for (uint32_t i = 0; i < rows; ++i) {
+                const int32_t* ui = U.data() + size_t(i) * r;
+                const uint8_t* ai = true_data + size_t(i) * cols;
+                for (uint32_t j = 0; j < cols; ++j) {
+                    const int16_t* vj = V.data() + size_t(j) * r;
+                    int64_t prod = 0;
+                    for (uint32_t t = 0; t < r; ++t) prod += int64_t(ui[t]) * int64_t(vj[t]);
+                    const int64_t diff = int64_t(struct_detail::to_i8(ai[j])) - prod;
+                    if (diff != 0) {
+                        if (diff < -32767 || diff > 32767) return false;
+                        if (r_col.size() >= max_allowed_res) return false;
+                        r_col.push_back(j);
+                        r_val.push_back(int16_t(diff));
+                    }
+                }
+                r_ptr[size_t(i) + 1] = uint32_t(r_col.size());
+            }
+        } else {
+            for (uint32_t i = 0; i < rows; ++i) {
+                const int32_t* ui = U.data() + size_t(i) * r;
+                const uint8_t* ai = true_data + size_t(i) * cols;
+                for (uint32_t j = 0; j < cols; ++j) {
+                    const int16_t* vj = V.data() + size_t(j) * r;
+                    int64_t prod = 0;
+                    for (uint32_t t = 0; t < r; ++t) prod += int64_t(ui[t]) * int64_t(vj[t]);
+                    if ((prod % denom) != 0) return false;
+                    const int64_t pred = prod / denom;
+                    const int64_t diff = int64_t(struct_detail::to_i8(ai[j])) - pred;
+                    if (diff != 0) {
+                        if (diff < -32767 || diff > 32767) return false;
+                        if (r_col.size() >= max_allowed_res) return false;
+                        r_col.push_back(j);
+                        r_val.push_back(int16_t(diff));
+                    }
+                }
+                r_ptr[size_t(i) + 1] = uint32_t(r_col.size());
+            }
+        }
+
+        out.rows_ = rows;
+        out.cols_ = cols;
+        out.rank_ = r;
+        out.denominator_ = denom;
+        out.u_ = std::move(U);
+        out.v_ = std::move(V);
+        if (!r_val.empty()) {
+            out.res_row_ptr_ = std::move(r_ptr);
+            out.res_col_idx_ = std::move(r_col);
+            out.res_values_ = std::move(r_val);
+        } else {
+            out.res_row_ptr_.clear();
+            out.res_col_idx_.clear();
+            out.res_values_.clear();
+        }
+        out.update_element_widths();
+        return true;
+    }
+
     // Method A: Exact Integer Pivot Skeleton (CUR) via Bareiss __int128 adjugate.
     // Fits exact integer skeleton on `basis_data`, then computes exact lossless residual
     // against `true_data` (allowing clean-subspace fitting even when `true_data` has outliers).
@@ -81,127 +269,472 @@ class ExactLowRankMatrix {
         const uint32_t r = uint32_t(P.size());
         if (r == 0) return false;
 
-        std::vector<std::vector<i128>> W(r, std::vector<i128>(r, 0));
+        if (basis_data == true_data && r == r_cap) {
+            const size_t max_res = work.size() / 2;
+            size_t nz_rem = 0;
+            for (size_t i = 0; i < work.size(); ++i) {
+                if (std::abs(work[i]) >= 0.5) {
+                    if (++nz_rem >= max_res) return false;
+                }
+            }
+        }
+
+        std::vector<int8_t> clean_W(size_t(r) * r);
         for (uint32_t a = 0; a < r; ++a) {
             for (uint32_t b = 0; b < r; ++b) {
-                W[a][b] = i128(struct_detail::to_i8(basis_data[size_t(P[a]) * cols + Q[b]]));
+                clean_W[size_t(a) * r + b] = struct_detail::to_i8(basis_data[size_t(P[a]) * cols + Q[b]]);
             }
         }
-        i128 detW = 0;
-        if (!struct_detail::bareiss_det(W, detW) || detW == 0) return false;
-
-        std::vector<std::vector<i128>> adj(r, std::vector<i128>(r, 0));
-        if (r == 1) {
-            adj[0][0] = 1;
-        } else {
-            std::vector<std::vector<i128>> minor(r - 1, std::vector<i128>(r - 1, 0));
-            for (uint32_t a = 0; a < r; ++a) {
-                for (uint32_t b = 0; b < r; ++b) {
-                    uint32_t mr = 0;
-                    for (uint32_t i = 0; i < r; ++i) {
-                        if (i == b) continue;
-                        uint32_t mc = 0;
-                        for (uint32_t j = 0; j < r; ++j) {
-                            if (j == a) continue;
-                            minor[mr][mc++] = W[i][j];
-                        }
-                        ++mr;
-                    }
-                    i128 md = 0;
-                    if (!struct_detail::bareiss_det(minor, md)) return false;
-                    adj[a][b] = ((a + b) & 1u) ? -md : md;
-                }
-            }
-        }
-
-        if (detW < 0) {
-            detW = -detW;
-            for (auto& row_adj : adj) for (auto& x : row_adj) x = -x;
-        }
-
-        std::vector<i128> u_tilde(size_t(rows) * r, 0);
-        i128 g = detW;
+        std::vector<int8_t> clean_C(size_t(rows) * r);
         for (uint32_t i = 0; i < rows; ++i) {
-            for (uint32_t t = 0; t < r; ++t) {
-                i128 acc = 0;
-                for (uint32_t b = 0; b < r; ++b) {
-                    acc += i128(struct_detail::to_i8(basis_data[size_t(i) * cols + Q[b]])) * adj[b][t];
-                }
-                u_tilde[size_t(i) * r + t] = acc;
-                if (acc != 0) g = struct_detail::gcd128(g, acc);
+            for (uint32_t b = 0; b < r; ++b) {
+                clean_C[size_t(i) * r + b] = struct_detail::to_i8(basis_data[size_t(i) * cols + Q[b]]);
             }
         }
-        if (g <= 0) return false;
-
-        const i128 denom128 = detW / g;
-        if (denom128 <= 0 || denom128 > (i128(1) << 30)) return false;
-        const int64_t denom = int64_t(denom128);
-
-        std::vector<int32_t> U(size_t(rows) * r);
-        uint64_t u_max = 0;
-        for (size_t idx = 0; idx < U.size(); ++idx) {
-            const i128 val = u_tilde[idx] / g;
-            if (val < -i128(INT32_MAX) || val > i128(INT32_MAX)) return false;
-            U[idx] = int32_t(val);
-            const uint64_t av = uint64_t(val < 0 ? -val : val);
-            if (av > u_max) u_max = av;
-        }
-
-        std::vector<int16_t> V(size_t(cols) * r);
-        uint64_t v_max = 0;
-        for (uint32_t j = 0; j < cols; ++j) {
-            for (uint32_t t = 0; t < r; ++t) {
-                const int16_t vv = struct_detail::to_i8(basis_data[size_t(P[t]) * cols + j]);
-                V[size_t(j) * r + t] = vv;
-                const uint64_t av = uint64_t(vv < 0 ? -vv : vv);
-                if (av > v_max) v_max = av;
-            }
-        }
-
-        // Theorem 2: Verify strict int64 overflow safety
-        if (!struct_detail::check_lowrank_overflow_safe(r, cols, u_max, v_max)) return false;
-
-        // Theorem 1: Verify exact divisibility by D for ALL (i, j) and build exact residual against true_data
-        std::vector<uint32_t> r_ptr(size_t(rows) + 1, 0);
-        std::vector<uint32_t> r_col;
-        std::vector<int16_t> r_val;
-        const uint64_t max_allowed_res = (uint64_t(rows) * cols) / 2;
-        for (uint32_t i = 0; i < rows; ++i) {
-            const int32_t* ui = U.data() + size_t(i) * r;
-            const uint8_t* ai = true_data + size_t(i) * cols;
+        std::vector<int8_t> clean_R(size_t(r) * cols);
+        for (uint32_t t = 0; t < r; ++t) {
             for (uint32_t j = 0; j < cols; ++j) {
-                const int16_t* vj = V.data() + size_t(j) * r;
-                i128 prod = 0;
-                for (uint32_t t = 0; t < r; ++t) prod += i128(ui[t]) * i128(vj[t]);
-                if (denom > 1 && (prod % denom) != 0) return false;
-                const i128 pred = prod / denom;
-                const i128 diff = i128(struct_detail::to_i8(ai[j])) - pred;
-                if (diff != 0) {
-                    if (diff < -32767 || diff > 32767) return false;
-                    if (r_col.size() >= max_allowed_res) return false;
-                    r_col.push_back(j);
-                    r_val.push_back(int16_t(diff));
+                clean_R[size_t(t) * cols + j] = struct_detail::to_i8(basis_data[size_t(P[t]) * cols + j]);
+            }
+        }
+        return build_skeleton_from_clean_cross(clean_W.data(), clean_C.data(), clean_R.data(),
+                                               true_data, rows, cols, r, out);
+    }
+
+    // Deterministic subspace projection of M (m x n) onto rank r via block orthogonal iteration,
+    // returning U (m x r), V (n x r), and out_L = U * V^T (m x n).
+    static void project_rank_r_factors(const std::vector<double>& M, uint32_t m, uint32_t n, uint32_t r,
+                                       std::vector<double>& out_U, std::vector<double>& out_V,
+                                       std::vector<double>& out_L,
+                                       bool warm_start = false, int power_iters = 5) {
+        auto orthonormalize = [&](std::vector<double>& B, uint32_t n_rows) {
+            for (uint32_t t = 0; t < r; ++t) {
+                for (uint32_t prev = 0; prev < t; ++prev) {
+                    double dot = 0.0;
+                    for (uint32_t i = 0; i < n_rows; ++i) dot += B[size_t(i) * r + t] * B[size_t(i) * r + prev];
+                    for (uint32_t i = 0; i < n_rows; ++i) B[size_t(i) * r + t] -= dot * B[size_t(i) * r + prev];
+                }
+                double nrm = 0.0;
+                for (uint32_t i = 0; i < n_rows; ++i) nrm += B[size_t(i) * r + t] * B[size_t(i) * r + t];
+                nrm = std::sqrt(nrm);
+                if (nrm > 1e-12) {
+                    for (uint32_t i = 0; i < n_rows; ++i) B[size_t(i) * r + t] /= nrm;
                 }
             }
-            r_ptr[size_t(i) + 1] = uint32_t(r_col.size());
+        };
+        if (!warm_start || out_V.size() != size_t(n) * r) {
+            out_V.assign(size_t(n) * r, 0.0);
+            for (uint32_t t = 0; t < r; ++t) {
+                for (uint32_t j = 0; j < n; ++j) {
+                    out_V[size_t(j) * r + t] = std::cos(3.14159265358979323846 * (double(j) + 0.5) * double(t + 1) / double(n));
+                }
+            }
+            orthonormalize(out_V, n);
         }
 
-        out.rows_ = rows;
-        out.cols_ = cols;
-        out.rank_ = r;
-        out.denominator_ = denom;
-        out.u_ = std::move(U);
-        out.v_ = std::move(V);
-        if (!r_val.empty()) {
-            out.res_row_ptr_ = std::move(r_ptr);
-            out.res_col_idx_ = std::move(r_col);
-            out.res_values_ = std::move(r_val);
-        } else {
-            out.res_row_ptr_.clear();
-            out.res_col_idx_.clear();
-            out.res_values_.clear();
+        out_U.assign(size_t(m) * r, 0.0);
+        for (int iter = 0; iter < power_iters; ++iter) {
+            std::fill(out_U.begin(), out_U.end(), 0.0);
+            for (uint32_t i = 0; i < m; ++i) {
+                const double* mi = M.data() + size_t(i) * n;
+                double* yi = out_U.data() + size_t(i) * r;
+                for (uint32_t j = 0; j < n; ++j) {
+                    const double mij = mi[j];
+                    if (mij == 0.0) continue;
+                    const double* qj = out_V.data() + size_t(j) * r;
+                    for (uint32_t t = 0; t < r; ++t) yi[t] += mij * qj[t];
+                }
+            }
+            orthonormalize(out_U, m);
+            std::fill(out_V.begin(), out_V.end(), 0.0);
+            for (uint32_t i = 0; i < m; ++i) {
+                const double* mi = M.data() + size_t(i) * n;
+                const double* yi = out_U.data() + size_t(i) * r;
+                for (uint32_t j = 0; j < n; ++j) {
+                    const double mij = mi[j];
+                    if (mij == 0.0) continue;
+                    double* qj = out_V.data() + size_t(j) * r;
+                    for (uint32_t t = 0; t < r; ++t) qj[t] += mij * yi[t];
+                }
+            }
+            orthonormalize(out_V, n);
         }
-        out.update_element_widths();
+        // Final out_U = M * out_V, then out_L = out_U * out_V^T
+        std::fill(out_U.begin(), out_U.end(), 0.0);
+        for (uint32_t i = 0; i < m; ++i) {
+            const double* mi = M.data() + size_t(i) * n;
+            double* yi = out_U.data() + size_t(i) * r;
+            for (uint32_t j = 0; j < n; ++j) {
+                const double mij = mi[j];
+                if (mij == 0.0) continue;
+                const double* qj = out_V.data() + size_t(j) * r;
+                for (uint32_t t = 0; t < r; ++t) yi[t] += mij * qj[t];
+            }
+        }
+        out_L.assign(size_t(m) * n, 0.0);
+        for (uint32_t i = 0; i < m; ++i) {
+            const double* yi = out_U.data() + size_t(i) * r;
+            double* li = out_L.data() + size_t(i) * n;
+            for (uint32_t j = 0; j < n; ++j) {
+                const double* qj = out_V.data() + size_t(j) * r;
+                double acc = 0.0;
+                for (uint32_t t = 0; t < r; ++t) acc += yi[t] * qj[t];
+                li[j] = acc;
+            }
+        }
+    }
+
+    // Method B (H7a): Deterministic Subsampled RPCA + Sparse-Pivot Exact Integer Skeleton.
+    // For large matrices (rows > 64 || cols > 64), runs RPCA + masked ALS on a deterministic
+    // strided submatrix A_sub (ms x ns, ms,ns <= 48), extends U_f and V_f via robust 2-pass
+    // inlier least-squares against the sampled cross, extracts clean pivots from A_sub, and
+    // builds the exact __int128 Bareiss skeleton directly from the clean r-cross without ever
+    // allocating or materializing an M x N floating-point L_proj.
+    static bool try_rpca_skeleton_subsampled(const uint8_t* data, uint32_t rows, uint32_t cols,
+                                             uint32_t r_cap, ExactLowRankMatrix& out) {
+        const size_t mn = size_t(rows) * cols;
+        const uint32_t ms = std::min<uint32_t>(rows, 48u);
+        const uint32_t ns = std::min<uint32_t>(cols, 48u);
+
+        std::vector<uint32_t> S_r(ms), S_c(ns);
+        for (uint32_t a = 0; a < ms; ++a) S_r[a] = uint32_t((uint64_t(a) * rows) / ms);
+        for (uint32_t b = 0; b < ns; ++b) S_c[b] = uint32_t((uint64_t(b) * cols) / ns);
+
+        const size_t sub_mn = size_t(ms) * ns;
+        std::vector<double> A_sub(sub_mn);
+        for (uint32_t a = 0; a < ms; ++a) {
+            const uint8_t* row_ptr = data + size_t(S_r[a]) * cols;
+            double* dst = A_sub.data() + size_t(a) * ns;
+            for (uint32_t b = 0; b < ns; ++b) {
+                dst[b] = double(struct_detail::to_i8(row_ptr[S_c[b]]));
+            }
+        }
+
+        bool have_best = false;
+        uint64_t best_bytes = UINT64_MAX;
+        ExactLowRankMatrix best_cand;
+
+        std::vector<double> L_cur_sub(sub_mn), L_proj_sub(sub_mn);
+        std::vector<double> U_sub, V_sub;
+        std::vector<double> sample(sub_mn);
+
+        static constexpr uint32_t kRanks[] = {1, 2, 3, 4, 6, 8};
+        for (uint32_t r : kRanks) {
+            if (r > r_cap || r > ms || r > ns) break;
+
+            // (a) Deterministic RPCA alternating projection on A_sub (ms x ns)
+            L_cur_sub = A_sub;
+            double prev_p75 = 1e9;
+            for (int iter = 0; iter < 7; ++iter) {
+                project_rank_r_factors(L_cur_sub, ms, ns, r, U_sub, V_sub, L_proj_sub, iter > 0, (iter == 0) ? 5 : 2);
+                for (size_t k = 0; k < sub_mn; ++k) sample[k] = std::abs(A_sub[k] - L_proj_sub[k]);
+                std::nth_element(sample.begin(), sample.begin() + (sub_mn * 3) / 4, sample.end());
+                const double p75 = sample[(sub_mn * 3) / 4];
+                const bool stalled = (iter > 0 && p75 > 0.45 && p75 >= prev_p75 * 0.92);
+                prev_p75 = p75;
+                if ((iter == 0 && p75 > 20.0) || stalled) break;
+                if (p75 < 0.05) break;
+                const double thresh = std::max(0.55, 3.0 * p75);
+                for (size_t k = 0; k < sub_mn; ++k) {
+                    L_cur_sub[k] = (std::abs(A_sub[k] - L_proj_sub[k]) > thresh) ? L_proj_sub[k] : A_sub[k];
+                }
+            }
+            if (prev_p75 > 0.45) continue;
+
+            // 3-pass masked least-squares refinement ONLY on A_sub (ms x ns)
+            std::vector<double> G(size_t(r) * r), rhs(r), sol(r);
+            for (int m_pass = 0; m_pass < 3; ++m_pass) {
+                const double inlier_th = (m_pass == 0) ? 0.55 : 0.35;
+                for (uint32_t a = 0; a < ms; ++a) {
+                    std::fill(G.begin(), G.end(), 0.0);
+                    std::fill(rhs.begin(), rhs.end(), 0.0);
+                    const double* a_row = A_sub.data() + size_t(a) * ns;
+                    const double* l_row = L_proj_sub.data() + size_t(a) * ns;
+                    for (uint32_t b = 0; b < ns; ++b) {
+                        if (std::abs(a_row[b] - l_row[b]) > inlier_th) continue;
+                        const double aij = a_row[b];
+                        const double* vb = V_sub.data() + size_t(b) * r;
+                        for (uint32_t p = 0; p < r; ++p) {
+                            rhs[p] += vb[p] * aij;
+                            for (uint32_t q = 0; q < r; ++q) G[size_t(p) * r + q] += vb[p] * vb[q];
+                        }
+                    }
+                    if (solve_small(G, rhs, r, sol)) {
+                        for (uint32_t p = 0; p < r; ++p) U_sub[size_t(a) * r + p] = sol[p];
+                    }
+                }
+                for (uint32_t b = 0; b < ns; ++b) {
+                    std::fill(G.begin(), G.end(), 0.0);
+                    std::fill(rhs.begin(), rhs.end(), 0.0);
+                    for (uint32_t a = 0; a < ms; ++a) {
+                        const double aij = A_sub[size_t(a) * ns + b];
+                        if (std::abs(aij - L_proj_sub[size_t(a) * ns + b]) > inlier_th) continue;
+                        const double* ua = U_sub.data() + size_t(a) * r;
+                        for (uint32_t p = 0; p < r; ++p) {
+                            rhs[p] += ua[p] * aij;
+                            for (uint32_t q = 0; q < r; ++q) G[size_t(p) * r + q] += ua[p] * ua[q];
+                        }
+                    }
+                    if (solve_small(G, rhs, r, sol)) {
+                        for (uint32_t p = 0; p < r; ++p) V_sub[size_t(b) * r + p] = sol[p];
+                    }
+                }
+                for (uint32_t a = 0; a < ms; ++a) {
+                    const double* ua = U_sub.data() + size_t(a) * r;
+                    double* l_row = L_proj_sub.data() + size_t(a) * ns;
+                    for (uint32_t b = 0; b < ns; ++b) {
+                        const double* vb = V_sub.data() + size_t(b) * r;
+                        double acc = 0.0;
+                        for (uint32_t t = 0; t < r; ++t) acc += ua[t] * vb[t];
+                        l_row[b] = acc;
+                    }
+                }
+            }
+
+            // (b) Extend U_f (rows x r) against sampled columns S_c using V_sub,
+            //     and V_f (cols x r) against sampled rows S_r using U_sub.
+            //     Each row/col uses 1 initial unweighted LS solve + adaptive inlier-refit
+            //     pass(es) to prevent sparse outliers in the sampled cross from corrupting it.
+            std::vector<double> G_base(size_t(r) * r, 0.0);
+            for (uint32_t b = 0; b < ns; ++b) {
+                const double* vb = V_sub.data() + size_t(b) * r;
+                for (uint32_t p = 0; p < r; ++p) {
+                    for (uint32_t q = 0; q < r; ++q) G_base[size_t(p) * r + q] += vb[p] * vb[q];
+                }
+            }
+
+            std::vector<double> U_f(size_t(rows) * r, 0.0);
+            std::vector<double> vals_c(ns), errs_c(ns), errs_c_tmp(ns);
+            for (uint32_t i = 0; i < rows; ++i) {
+                const uint8_t* row_ptr = data + size_t(i) * cols;
+                std::fill(rhs.begin(), rhs.end(), 0.0);
+                for (uint32_t b = 0; b < ns; ++b) {
+                    const double y = double(struct_detail::to_i8(row_ptr[S_c[b]]));
+                    vals_c[b] = y;
+                    const double* vb = V_sub.data() + size_t(b) * r;
+                    for (uint32_t p = 0; p < r; ++p) rhs[p] += vb[p] * y;
+                }
+                G = G_base;
+                if (!solve_small(G, rhs, r, sol)) continue;
+
+                // Check residuals; if any entry > 0.55, perform adaptive inlier refit + polish
+                double max_err = 0.0;
+                for (uint32_t b = 0; b < ns; ++b) {
+                    const double* vb = V_sub.data() + size_t(b) * r;
+                    double pred = 0.0;
+                    for (uint32_t t = 0; t < r; ++t) pred += sol[t] * vb[t];
+                    const double e = std::abs(vals_c[b] - pred);
+                    errs_c[b] = e;
+                    if (e > max_err) max_err = e;
+                }
+                if (max_err > 0.55) {
+                    errs_c_tmp = errs_c;
+                    std::nth_element(errs_c_tmp.begin(), errs_c_tmp.begin() + (ns * 3) / 4, errs_c_tmp.end());
+                    const double row_p75 = errs_c_tmp[(ns * 3) / 4];
+                    const double th1 = std::max(0.55, 2.5 * row_p75);
+                    std::fill(G.begin(), G.end(), 0.0);
+                    std::fill(rhs.begin(), rhs.end(), 0.0);
+                    for (uint32_t b = 0; b < ns; ++b) {
+                        if (errs_c[b] > th1) continue;
+                        const double y = vals_c[b];
+                        const double* vb = V_sub.data() + size_t(b) * r;
+                        for (uint32_t p = 0; p < r; ++p) {
+                            rhs[p] += vb[p] * y;
+                            for (uint32_t q = 0; q < r; ++q) G[size_t(p) * r + q] += vb[p] * vb[q];
+                        }
+                    }
+                    std::vector<double> sol2;
+                    if (solve_small(G, rhs, r, sol2)) {
+                        sol = std::move(sol2);
+                        {
+                            std::fill(G.begin(), G.end(), 0.0);
+                            std::fill(rhs.begin(), rhs.end(), 0.0);
+                            for (uint32_t b = 0; b < ns; ++b) {
+                                const double* vb = V_sub.data() + size_t(b) * r;
+                                double pred = 0.0;
+                                for (uint32_t t = 0; t < r; ++t) pred += sol[t] * vb[t];
+                                if (std::abs(vals_c[b] - pred) > 0.55) continue;
+                                const double y = vals_c[b];
+                                for (uint32_t p = 0; p < r; ++p) {
+                                    rhs[p] += vb[p] * y;
+                                    for (uint32_t q = 0; q < r; ++q) G[size_t(p) * r + q] += vb[p] * vb[q];
+                                }
+                            }
+                            if (solve_small(G, rhs, r, sol2)) sol = std::move(sol2);
+                        }
+                    }
+                }
+                for (uint32_t t = 0; t < r; ++t) U_f[size_t(i) * r + t] = sol[t];
+            }
+
+            std::fill(G_base.begin(), G_base.end(), 0.0);
+            for (uint32_t a = 0; a < ms; ++a) {
+                const double* ua = U_sub.data() + size_t(a) * r;
+                for (uint32_t p = 0; p < r; ++p) {
+                    for (uint32_t q = 0; q < r; ++q) G_base[size_t(p) * r + q] += ua[p] * ua[q];
+                }
+            }
+
+            std::vector<double> V_f(size_t(cols) * r, 0.0);
+            std::vector<double> vals_r(ms), errs_r(ms), errs_r_tmp(ms);
+            for (uint32_t j = 0; j < cols; ++j) {
+                std::fill(rhs.begin(), rhs.end(), 0.0);
+                for (uint32_t a = 0; a < ms; ++a) {
+                    const double y = double(struct_detail::to_i8(data[size_t(S_r[a]) * cols + j]));
+                    vals_r[a] = y;
+                    const double* ua = U_sub.data() + size_t(a) * r;
+                    for (uint32_t p = 0; p < r; ++p) rhs[p] += ua[p] * y;
+                }
+                G = G_base;
+                if (!solve_small(G, rhs, r, sol)) continue;
+
+                double max_err = 0.0;
+                for (uint32_t a = 0; a < ms; ++a) {
+                    const double* ua = U_sub.data() + size_t(a) * r;
+                    double pred = 0.0;
+                    for (uint32_t t = 0; t < r; ++t) pred += sol[t] * ua[t];
+                    const double e = std::abs(vals_r[a] - pred);
+                    errs_r[a] = e;
+                    if (e > max_err) max_err = e;
+                }
+                if (max_err > 0.55) {
+                    errs_r_tmp = errs_r;
+                    std::nth_element(errs_r_tmp.begin(), errs_r_tmp.begin() + (ms * 3) / 4, errs_r_tmp.end());
+                    const double col_p75 = errs_r_tmp[(ms * 3) / 4];
+                    const double th1 = std::max(0.55, 2.5 * col_p75);
+                    std::fill(G.begin(), G.end(), 0.0);
+                    std::fill(rhs.begin(), rhs.end(), 0.0);
+                    for (uint32_t a = 0; a < ms; ++a) {
+                        if (errs_r[a] > th1) continue;
+                        const double y = vals_r[a];
+                        const double* ua = U_sub.data() + size_t(a) * r;
+                        for (uint32_t p = 0; p < r; ++p) {
+                            rhs[p] += ua[p] * y;
+                            for (uint32_t q = 0; q < r; ++q) G[size_t(p) * r + q] += ua[p] * ua[q];
+                        }
+                    }
+                    std::vector<double> sol2;
+                    if (solve_small(G, rhs, r, sol2)) {
+                        sol = std::move(sol2);
+                        {
+                            std::fill(G.begin(), G.end(), 0.0);
+                            std::fill(rhs.begin(), rhs.end(), 0.0);
+                            for (uint32_t a = 0; a < ms; ++a) {
+                                const double* ua = U_sub.data() + size_t(a) * r;
+                                double pred = 0.0;
+                                for (uint32_t t = 0; t < r; ++t) pred += sol[t] * ua[t];
+                                if (std::abs(vals_r[a] - pred) > 0.55) continue;
+                                const double y = vals_r[a];
+                                for (uint32_t p = 0; p < r; ++p) {
+                                    rhs[p] += ua[p] * y;
+                                    for (uint32_t q = 0; q < r; ++q) G[size_t(p) * r + q] += ua[p] * ua[q];
+                                }
+                            }
+                            if (solve_small(G, rhs, r, sol2)) sol = std::move(sol2);
+                        }
+                    }
+                }
+                for (uint32_t t = 0; t < r; ++t) V_f[size_t(j) * r + t] = sol[t];
+            }
+
+            // (c) Find r clean pivot rows P and r clean pivot columns Q from rounded L_sub (ms x ns)
+            std::vector<double> work_sub(sub_mn);
+            for (uint32_t a = 0; a < ms; ++a) {
+                const double* ua = U_f.data() + size_t(S_r[a]) * r;
+                double* w_row = work_sub.data() + size_t(a) * ns;
+                for (uint32_t b = 0; b < ns; ++b) {
+                    const double* vb = V_f.data() + size_t(S_c[b]) * r;
+                    double acc = 0.0;
+                    for (uint32_t t = 0; t < r; ++t) acc += ua[t] * vb[t];
+                    w_row[b] = double(std::clamp<long long>(std::llround(acc), -128, 127));
+                }
+            }
+
+            std::vector<uint32_t> P, Q;
+            P.reserve(r);
+            Q.reserve(r);
+            std::vector<double> col_vec(ms), row_vec(ns);
+            for (uint32_t step = 0; step < r; ++step) {
+                double best = 0.0;
+                uint32_t best_a = 0, best_b = 0;
+                for (uint32_t a = 0; a < ms; ++a) {
+                    const double* wr = work_sub.data() + size_t(a) * ns;
+                    for (uint32_t b = 0; b < ns; ++b) {
+                        const double av = std::abs(wr[b]);
+                        if (av > best) { best = av; best_a = a; best_b = b; }
+                    }
+                }
+                if (best < 0.5) break;
+                P.push_back(S_r[best_a]);
+                Q.push_back(S_c[best_b]);
+
+                const double piv = work_sub[size_t(best_a) * ns + best_b];
+                for (uint32_t a = 0; a < ms; ++a) col_vec[a] = work_sub[size_t(a) * ns + best_b] / piv;
+                for (uint32_t b = 0; b < ns; ++b) row_vec[b] = work_sub[size_t(best_a) * ns + b];
+                for (uint32_t a = 0; a < ms; ++a) {
+                    const double factor = col_vec[a];
+                    if (factor == 0.0) continue;
+                    double* wr = work_sub.data() + size_t(a) * ns;
+                    for (uint32_t b = 0; b < ns; ++b) wr[b] -= factor * row_vec[b];
+                }
+            }
+
+            const uint32_t r_eff = uint32_t(P.size());
+            if (r_eff == 0) continue;
+            if (have_best && r_eff < r) break;
+
+            // (d) Build clean r_eff-cross directly from U_f and V_f (no M x N L_proj!)
+            std::vector<int8_t> clean_W(size_t(r_eff) * r_eff);
+            for (uint32_t a = 0; a < r_eff; ++a) {
+                const double* ua = U_f.data() + size_t(P[a]) * r;
+                for (uint32_t b = 0; b < r_eff; ++b) {
+                    const double* vb = V_f.data() + size_t(Q[b]) * r;
+                    double acc = 0.0;
+                    for (uint32_t t = 0; t < r; ++t) acc += ua[t] * vb[t];
+                    clean_W[size_t(a) * r_eff + b] = int8_t(std::clamp<long long>(std::llround(acc), -128, 127));
+                }
+            }
+            std::vector<int8_t> clean_C(size_t(rows) * r_eff);
+            for (uint32_t i = 0; i < rows; ++i) {
+                const double* ui = U_f.data() + size_t(i) * r;
+                int8_t* ci = clean_C.data() + size_t(i) * r_eff;
+                for (uint32_t b = 0; b < r_eff; ++b) {
+                    const double* vb = V_f.data() + size_t(Q[b]) * r;
+                    double acc = 0.0;
+                    for (uint32_t t = 0; t < r; ++t) acc += ui[t] * vb[t];
+                    ci[b] = int8_t(std::clamp<long long>(std::llround(acc), -128, 127));
+                }
+            }
+            std::vector<int8_t> clean_R(size_t(r_eff) * cols);
+            for (uint32_t t_row = 0; t_row < r_eff; ++t_row) {
+                const double* up = U_f.data() + size_t(P[t_row]) * r;
+                int8_t* rt = clean_R.data() + size_t(t_row) * cols;
+                for (uint32_t j = 0; j < cols; ++j) {
+                    const double* vj = V_f.data() + size_t(j) * r;
+                    double acc = 0.0;
+                    for (uint32_t t = 0; t < r; ++t) acc += up[t] * vj[t];
+                    rt[j] = int8_t(std::clamp<long long>(std::llround(acc), -128, 127));
+                }
+            }
+
+            // (e) Exact __int128 Bareiss skeleton + Theorem 2 + Theorem 1 + exact residual R
+            ExactLowRankMatrix cand;
+            if (build_skeleton_from_clean_cross(clean_W.data(), clean_C.data(), clean_R.data(),
+                                                data, rows, cols, r_eff, cand)) {
+                const uint64_t sz = cand.serialized_bytes();
+                const uint64_t res_nnz = cand.nnz_residual();
+                if (!have_best || sz < best_bytes) {
+                    have_best = true;
+                    best_bytes = sz;
+                    best_cand = std::move(cand);
+                }
+                // (f) Early-exit if subspace cleanly recovered (<=3% outliers)
+                if (res_nnz * 100 <= uint64_t(mn) * 3) break;
+            }
+        }
+
+        if (!have_best) return false;
+        out = std::move(best_cand);
         return true;
     }
 
@@ -220,94 +753,22 @@ class ExactLowRankMatrix {
         for (size_t i = 0; i < mn; ++i) if (data[i] != 0) ++nnz;
         // >90% zeros makes 75th-percentile residual degenerately 0; SparseCSR dominates.
         if (nnz * 10 < mn) return false;
+
+        // H7a: Subsampled RPCA + Sparse-Pivot Exact Integer Skeleton for larger matrices.
+        if (rows > 64u || cols > 64u) {
+            return try_rpca_skeleton_subsampled(data, rows, cols, r_cap, out);
+        }
+
+        // Exact full-matrix path preserved untouched for small matrices (rows <= 64 && cols <= 64).
         std::vector<double> A(mn);
         for (size_t i = 0; i < mn; ++i) A[i] = double(struct_detail::to_i8(data[i]));
-
-        // Deterministic subspace projection of M (rows x cols) onto rank r via block orthogonal iteration
-        auto project_rank_r = [&](const std::vector<double>& M, uint32_t r, std::vector<double>& out_L) {
-            // Initialize Q (cols x r) deterministically using discrete cosine / striped basis
-            std::vector<double> Q(size_t(cols) * r, 0.0);
-            for (uint32_t t = 0; t < r; ++t) {
-                for (uint32_t j = 0; j < cols; ++j) {
-                    Q[size_t(j) * r + t] = std::cos(3.14159265358979323846 * (double(j) + 0.5) * double(t + 1) / double(cols));
-                }
-            }
-            auto orthonormalize = [&](std::vector<double>& B, uint32_t n_rows) {
-                for (uint32_t t = 0; t < r; ++t) {
-                    for (uint32_t prev = 0; prev < t; ++prev) {
-                        double dot = 0.0;
-                        for (uint32_t i = 0; i < n_rows; ++i) dot += B[size_t(i) * r + t] * B[size_t(i) * r + prev];
-                        for (uint32_t i = 0; i < n_rows; ++i) B[size_t(i) * r + t] -= dot * B[size_t(i) * r + prev];
-                    }
-                    double nrm = 0.0;
-                    for (uint32_t i = 0; i < n_rows; ++i) nrm += B[size_t(i) * r + t] * B[size_t(i) * r + t];
-                    nrm = std::sqrt(nrm);
-                    if (nrm > 1e-12) {
-                        for (uint32_t i = 0; i < n_rows; ++i) B[size_t(i) * r + t] /= nrm;
-                    }
-                }
-            };
-            orthonormalize(Q, cols);
-
-            std::vector<double> Y(size_t(rows) * r, 0.0);
-            for (int iter = 0; iter < 5; ++iter) {
-                // Y = M * Q
-                std::fill(Y.begin(), Y.end(), 0.0);
-                for (uint32_t i = 0; i < rows; ++i) {
-                    const double* mi = M.data() + size_t(i) * cols;
-                    double* yi = Y.data() + size_t(i) * r;
-                    for (uint32_t j = 0; j < cols; ++j) {
-                        const double mij = mi[j];
-                        if (mij == 0.0) continue;
-                        const double* qj = Q.data() + size_t(j) * r;
-                        for (uint32_t t = 0; t < r; ++t) yi[t] += mij * qj[t];
-                    }
-                }
-                orthonormalize(Y, rows);
-                // Q = M^T * Y
-                std::fill(Q.begin(), Q.end(), 0.0);
-                for (uint32_t i = 0; i < rows; ++i) {
-                    const double* mi = M.data() + size_t(i) * cols;
-                    const double* yi = Y.data() + size_t(i) * r;
-                    for (uint32_t j = 0; j < cols; ++j) {
-                        const double mij = mi[j];
-                        if (mij == 0.0) continue;
-                        double* qj = Q.data() + size_t(j) * r;
-                        for (uint32_t t = 0; t < r; ++t) qj[t] += mij * yi[t];
-                    }
-                }
-                orthonormalize(Q, cols);
-            }
-            // Final Y = M * Q, then out_L = Y * Q^T
-            std::fill(Y.begin(), Y.end(), 0.0);
-            for (uint32_t i = 0; i < rows; ++i) {
-                const double* mi = M.data() + size_t(i) * cols;
-                double* yi = Y.data() + size_t(i) * r;
-                for (uint32_t j = 0; j < cols; ++j) {
-                    const double mij = mi[j];
-                    if (mij == 0.0) continue;
-                    const double* qj = Q.data() + size_t(j) * r;
-                    for (uint32_t t = 0; t < r; ++t) yi[t] += mij * qj[t];
-                }
-            }
-            out_L.assign(mn, 0.0);
-            for (uint32_t i = 0; i < rows; ++i) {
-                const double* yi = Y.data() + size_t(i) * r;
-                double* li = out_L.data() + size_t(i) * cols;
-                for (uint32_t j = 0; j < cols; ++j) {
-                    const double* qj = Q.data() + size_t(j) * r;
-                    double acc = 0.0;
-                    for (uint32_t t = 0; t < r; ++t) acc += yi[t] * qj[t];
-                    li[j] = acc;
-                }
-            }
-        };
 
         bool have_best = false;
         uint64_t best_bytes = UINT64_MAX;
         ExactLowRankMatrix best_cand;
 
         std::vector<double> L_cur(mn), L_proj(mn);
+        std::vector<double> U_f, V_f;
         std::vector<uint8_t> clean_bytes(mn);
 
         // Test candidate ranks: 1, 2, 3, 4, 6, 8 (up to r_cap)
@@ -317,7 +778,7 @@ class ExactLowRankMatrix {
             L_cur = A;
             double prev_p75 = 1e9;
             for (int iter = 0; iter < 5; ++iter) {
-                project_rank_r(L_cur, r, L_proj);
+                project_rank_r_factors(L_cur, rows, cols, r, U_f, V_f, L_proj);
                 // Sample residuals to estimate robust 75th percentile error
                 std::vector<double> sample;
                 const size_t stride = std::max<size_t>(1, mn / 512);
@@ -335,84 +796,8 @@ class ExactLowRankMatrix {
             }
             if (prev_p75 > 0.45) continue;
 
-            // 2-pass masked least-squares refinement on inliers (|A - L_proj| <= 0.45)
-            // eliminates residual outlier leakage so round(L_proj) hits exact integer rank-r.
-            auto solve_small = [](std::vector<double>& G, std::vector<double>& b, uint32_t dim, std::vector<double>& x) -> bool {
-                x.assign(dim, 0.0);
-                for (uint32_t p = 0; p < dim; ++p) {
-                    uint32_t piv = p;
-                    double best_v = std::abs(G[size_t(p) * dim + p]);
-                    for (uint32_t i = p + 1; i < dim; ++i) {
-                        double av = std::abs(G[size_t(i) * dim + p]);
-                        if (av > best_v) { best_v = av; piv = i; }
-                    }
-                    if (best_v < 1e-12) return false;
-                    if (piv != p) {
-                        for (uint32_t j = p; j < dim; ++j) std::swap(G[size_t(p) * dim + j], G[size_t(piv) * dim + j]);
-                        std::swap(b[p], b[piv]);
-                    }
-                    const double diag = G[size_t(p) * dim + p];
-                    for (uint32_t i = p + 1; i < dim; ++i) {
-                        const double f = G[size_t(i) * dim + p] / diag;
-                        for (uint32_t j = p; j < dim; ++j) G[size_t(i) * dim + j] -= f * G[size_t(p) * dim + j];
-                        b[i] -= f * b[p];
-                    }
-                }
-                for (int i = int(dim) - 1; i >= 0; --i) {
-                    double s = b[size_t(i)];
-                    for (uint32_t j = uint32_t(i) + 1; j < dim; ++j) s -= G[size_t(i) * dim + j] * x[j];
-                    x[size_t(i)] = s / G[size_t(i) * dim + size_t(i)];
-                }
-                return true;
-            };
-
-            // Extract initial rank-r column basis V_f (cols x r) from L_proj
-            std::vector<double> U_f(size_t(rows) * r, 0.0), V_f(size_t(cols) * r, 0.0);
-            {
-                std::vector<double> Q(size_t(cols) * r, 0.0);
-                for (uint32_t t = 0; t < r; ++t)
-                    for (uint32_t j = 0; j < cols; ++j)
-                        Q[size_t(j) * r + t] = std::cos(3.14159265358979323846 * (double(j) + 0.5) * double(t + 1) / double(cols));
-                for (int it = 0; it < 3; ++it) {
-                    std::fill(U_f.begin(), U_f.end(), 0.0);
-                    for (uint32_t i = 0; i < rows; ++i)
-                        for (uint32_t j = 0; j < cols; ++j) {
-                            const double v = L_proj[size_t(i) * cols + j];
-                            for (uint32_t t = 0; t < r; ++t) U_f[size_t(i) * r + t] += v * Q[size_t(j) * r + t];
-                        }
-                    // Orthonormalize U_f
-                    for (uint32_t t = 0; t < r; ++t) {
-                        for (uint32_t pr = 0; pr < t; ++pr) {
-                            double d = 0.0;
-                            for (uint32_t i = 0; i < rows; ++i) d += U_f[size_t(i) * r + t] * U_f[size_t(i) * r + pr];
-                            for (uint32_t i = 0; i < rows; ++i) U_f[size_t(i) * r + t] -= d * U_f[size_t(i) * r + pr];
-                        }
-                        double nrm = 0.0;
-                        for (uint32_t i = 0; i < rows; ++i) nrm += U_f[size_t(i) * r + t] * U_f[size_t(i) * r + t];
-                        nrm = std::sqrt(nrm);
-                        if (nrm > 1e-12) for (uint32_t i = 0; i < rows; ++i) U_f[size_t(i) * r + t] /= nrm;
-                    }
-                    std::fill(Q.begin(), Q.end(), 0.0);
-                    for (uint32_t i = 0; i < rows; ++i)
-                        for (uint32_t j = 0; j < cols; ++j) {
-                            const double v = L_proj[size_t(i) * cols + j];
-                            for (uint32_t t = 0; t < r; ++t) Q[size_t(j) * r + t] += v * U_f[size_t(i) * r + t];
-                        }
-                    for (uint32_t t = 0; t < r; ++t) {
-                        for (uint32_t pr = 0; pr < t; ++pr) {
-                            double d = 0.0;
-                            for (uint32_t j = 0; j < cols; ++j) d += Q[size_t(j) * r + t] * Q[size_t(j) * r + pr];
-                            for (uint32_t j = 0; j < cols; ++j) Q[size_t(j) * r + t] -= d * Q[size_t(j) * r + pr];
-                        }
-                        double nrm = 0.0;
-                        for (uint32_t j = 0; j < cols; ++j) nrm += Q[size_t(j) * r + t] * Q[size_t(j) * r + t];
-                        nrm = std::sqrt(nrm);
-                        if (nrm > 1e-12) for (uint32_t j = 0; j < cols; ++j) Q[size_t(j) * r + t] /= nrm;
-                    }
-                }
-                V_f = std::move(Q);
-            }
-
+            // 3-pass masked least-squares refinement on inliers eliminates residual outlier leakage
+            // so round(L_proj) hits exact integer rank-r.
             std::vector<double> G(size_t(r) * r), rhs(r), sol(r);
             for (int m_pass = 0; m_pass < 3; ++m_pass) {
                 const double inlier_th = (m_pass == 0) ? 0.55 : 0.35;
