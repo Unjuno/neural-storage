@@ -3,12 +3,12 @@
   "batch_cols": 16,
   "hot_iters": 100,
   "results": [
-    {"dataset": "bf16_dense_mantissa_heldout", "route": "BytePlane", "rows": 256, "cols": 256, "cache_bytes": 72144, "auto_cold_ms": 6.9271, "auto_hot_ms": 0.1400, "dense_cold_ms": 3.0655, "dense_hot_ms": 0.2602, "hot_speedup": 1.8580, "breakeven_calls": 33, "cache_hits": 100, "hot_calls": 100},
-    {"dataset": "bf16_structured_heldout", "route": "ExactLowRank", "rows": 256, "cols": 256, "cache_bytes": 51904, "auto_cold_ms": 15.4936, "auto_hot_ms": 0.0337, "dense_cold_ms": 4.7917, "dense_hot_ms": 0.5208, "hot_speedup": 15.4653, "breakeven_calls": 22, "cache_hits": 100, "hot_calls": 100},
-    {"dataset": "int32_structured_heldout", "route": "SparseCSR", "rows": 256, "cols": 256, "cache_bytes": 50412, "auto_cold_ms": 4.6385, "auto_hot_ms": 0.0134, "dense_cold_ms": 2.5453, "dense_hot_ms": 0.2530, "hot_speedup": 18.8620, "breakeven_calls": 9, "cache_hits": 100, "hot_calls": 100},
-    {"dataset": "nn_lora_r4_out3_heldout", "route": "ExactLowRank", "rows": 256, "cols": 256, "cache_bytes": 46086, "auto_cold_ms": 7.5202, "auto_hot_ms": 0.0213, "dense_cold_ms": 1.4775, "dense_hot_ms": 0.2571, "hot_speedup": 12.0564, "breakeven_calls": 26, "cache_hits": 100, "hot_calls": 100},
-    {"dataset": "nn_pruned_98_heldout", "route": "SparseCSR", "rows": 256, "cols": 256, "cache_bytes": 44607, "auto_cold_ms": 4.4228, "auto_hot_ms": 0.0078, "dense_cold_ms": 2.5431, "dense_hot_ms": 0.2529, "hot_speedup": 32.6192, "breakeven_calls": 8, "cache_hits": 100, "hot_calls": 100},
-    {"dataset": "random_incompressible_neg", "route": "Dense", "rows": 256, "cols": 256, "cache_bytes": 102640, "auto_cold_ms": 4.6749, "auto_hot_ms": 0.2534, "dense_cold_ms": 1.4542, "dense_hot_ms": 0.2544, "hot_speedup": 1.0040, "breakeven_calls": 3194, "cache_hits": 100, "hot_calls": 100}
+    {"dataset": "bf16_dense_mantissa_heldout", "route": "BytePlane", "rows": 256, "cols": 256, "cache_bytes": 72016, "auto_cold_ms": 7.0746, "auto_hot_ms": 0.0769, "dense_cold_ms": 3.2329, "dense_hot_ms": 0.2728, "hot_speedup": 3.5468, "breakeven_calls": 20, "cache_hits": 100, "hot_calls": 100},
+    {"dataset": "bf16_structured_heldout", "route": "ExactLowRank", "rows": 256, "cols": 256, "cache_bytes": 51904, "auto_cold_ms": 7.4225, "auto_hot_ms": 0.0131, "dense_cold_ms": 2.8184, "dense_hot_ms": 0.2772, "hot_speedup": 21.0868, "breakeven_calls": 18, "cache_hits": 100, "hot_calls": 100},
+    {"dataset": "int32_structured_heldout", "route": "SparseCSR", "rows": 256, "cols": 256, "cache_bytes": 50412, "auto_cold_ms": 4.8357, "auto_hot_ms": 0.0138, "dense_cold_ms": 2.6693, "dense_hot_ms": 0.2579, "hot_speedup": 18.6428, "breakeven_calls": 9, "cache_hits": 100, "hot_calls": 100},
+    {"dataset": "nn_lora_r4_out3_heldout", "route": "ExactLowRank", "rows": 256, "cols": 256, "cache_bytes": 46086, "auto_cold_ms": 7.5080, "auto_hot_ms": 0.0218, "dense_cold_ms": 1.5108, "dense_hot_ms": 0.4506, "hot_speedup": 20.6345, "breakeven_calls": 14, "cache_hits": 100, "hot_calls": 100},
+    {"dataset": "nn_pruned_98_heldout", "route": "SparseCSR", "rows": 256, "cols": 256, "cache_bytes": 44607, "auto_cold_ms": 6.5652, "auto_hot_ms": 0.0078, "dense_cold_ms": 2.7443, "dense_hot_ms": 0.2626, "hot_speedup": 33.6511, "breakeven_calls": 15, "cache_hits": 100, "hot_calls": 100},
+    {"dataset": "random_incompressible_neg", "route": "Dense", "rows": 256, "cols": 256, "cache_bytes": 102640, "auto_cold_ms": 5.0069, "auto_hot_ms": 0.2618, "dense_cold_ms": 1.4946, "dense_hot_ms": 0.2681, "hot_speedup": 1.0243, "breakeven_calls": 552, "cache_hits": 100, "hot_calls": 100}
   ],
   "interleaved_lru": {
     "layers": 4,
@@ -16,13 +16,13 @@
     "total_calls": 400,
     "lru_hits": 396,
     "single_slot_hits": 0,
-    "lru_cache_bytes": 219067,
-    "single_slot_budget_bytes": 73168,
+    "lru_cache_bytes": 218939,
+    "single_slot_budget_bytes": 73040,
     "lru_cache_entries": 4,
-    "lru_total_ms": 47.2634,
-    "single_slot_total_ms": 2279.9858,
-    "dense_total_ms": 115.8631,
-    "speedup_vs_single_slot": 48.2400,
-    "speedup_vs_dense": 2.4514
+    "lru_total_ms": 33.6840,
+    "single_slot_total_ms": 2337.3457,
+    "dense_total_ms": 141.9285,
+    "speedup_vs_single_slot": 69.3905,
+    "speedup_vs_dense": 4.2135
   }
 }

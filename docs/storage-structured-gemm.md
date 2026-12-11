@@ -140,3 +140,44 @@ At 100 steps, multi-entry LRU already breaks even with Dense-only (**118.78 ms**
 ### 6.4 Remaining Counter-Hypotheses & Uncertainties (C7 / U7)
 - **C7**: Subsampled $48 \times 48$ RPCA assumes sparse outliers are distributed broadly enough that the strided $48 \times 48$ submatrix retains full rank $r$ and clean inlier majority; adversarially concentrating outliers exclusively on the strided rows/columns can cause subsampled RPCA to miss the low-rank subspace and safely fall back to `SparseCSR`/`Dense` (preserving exactness, losing compression).
 - **U7**: The H7c GPU roofline model confirms that achieving physical GPU speedups for `ExactLowRank` on $\le 1024^2$ matrices requires **1-kernel fused CUDA execution** (keeping $Z = V^T X$ in shared memory/registers) rather than 2 separate kernel launches; physical GPU validation remains tracked under Issue #1.
+
+## 7. Falsifiable Research Record — H8 (1-Kernel Fused Shared-Memory ExactLowRank CTA + Adversarial-Outlier RPCA + Zero-Copy BytePlane GEMM)
+
+### 7.1 Bottlenecks Targeted (from C7 / U7)
+1. **2-kernel GPU launch bottleneck (`U7`)**: H7c proved that a 2-kernel `ExactLowRank` path ($Z = V^T X$ to global memory $\rightarrow$ grid sync $\rightarrow$ $Y = \frac{1}{D} U Z + R X$) achieves **0/324 (0.0%)** wins against Dense INT8 Tensor Cores on $\le 1024 \times 1024$ matrices because two launches and global $Z$ round-trips dominate execution time.
+2. **Adversarial strided-grid outlier blindness (`C7`)**: H7a sampled a single strided $48 \times 48$ submatrix at offset `(0, 0)`. Adversarially placing corruptions on every primary strided row or column broke primary subspace recovery, forcing a lossless fallback to `Dense` and sacrificing compression.
+3. **BytePlane hot-GEMM scratch allocation & scalar widening overhead**: `BytePlaneMatrix::gemm` unconditionally allocated `x_plane` and `col_sum` heap vectors on every call (even for `Constant` planes) and accumulated `Dense` planes in scalar `int64_t` loops rather than overflow-safe `int32_t` tiled accumulators.
+
+### 7.2 Hypotheses & Decisions (H8a / H8b / H8c)
+- **H8a (1-Kernel Fused Shared-Memory `ExactLowRank` CTA + Experimental CUDA Kernel + Updated Roofline — `include/nse/fused_structured_cta.h`, `include/nse/structured_cuda.h`, `src/structured_cuda.cu`, `tests/test_fused_structured_cta.cpp`, `tools/gpu_roofline_sensitivity.py`)**:
+  - *Architecture & Invariants*: Grid `(ceil(K / 64), ceil(M / 64))`, 256 threads/CTA (`TILE_M = 64`, `TILE_K = 64`, $r \le 8$). Each CTA reads the flat POD `StructuredBlobHeader` directly (zero host-side deserialization), cooperatively computes $Z_{\text{smem}} = V^T X_{\text{tile}} \in \mathbb{Z}^{r \times 64}$ inside **$4,096\text{ B}$** of static CTA shared memory (`int64_t z_smem[8][64]`), synchronizes once within the CTA (`__syncthreads()`), and fuses $Y_{\text{tile}} = \frac{1}{D} U_{\text{tile}} Z_{\text{smem}} + R_{\text{tile}} X_{\text{tile}}$ into a single kernel launch (`kernel_launches = 1`, `inter_kernel_syncs = 0`, `global_z_bytes = 0`). Supports all packed factor widths ($u \in \{1,2,4\}$ B, $v \in \{1,2\}$ B, `col_idx` $\in \{u16, u32\}$) and exact rational denominators $D \ge 1$.
+  - *Decision (D8a)*: **PASS (CPU bit-exact CTA simulation & analytical roofline; CUDA kernel uncompiled/unverified on physical GPU)**:
+    - `nse_fused_structured_cta_tests` passes **bit-exact** `int64_t` parity against both `ExactLowRankMatrix::gemm` and an independent naive dense oracle across shapes `(67x71, 130x97, 256x256)`, ranks $r \in \{1,2,4,8\}$, batch widths $K \in \{1,7,16,33,64,100\}$, $D \in \{1, 3, 100000\}$, all packed width combinations, signed extremes (`-128`/`127`), and 13 corruption/rejection cases under both Release and Debug+ASan/UBSan.
+    - In the 324-cell **`HYPOTHETICAL_GPU_SIMULATION`** roofline sweep (`tools/gpu_roofline_sensitivity.py`), `ExactLowRank_Fused1K` beats 2-kernel `ExactLowRank` in **324/324 (100.0%)** cells (**1.18×–2.43×**, median **2.33×**) and raises the win rate vs Dense INT8 Tensor Cores from **0/324 (0.0%)** to **288/324 (88.9%)** (e.g., on $1024 \times 1024$ nominal: Orin $K=1$ `0.55x -> 1.23x`, A100 $K=64$ `0.56x -> 1.23x`, H100 $K=64$ `0.49x -> 1.11x`).
+    - *Explicit Hardware Boundary*: `src/structured_cuda.cu` is an **experimental prototype** gated under `NSE_ENABLE_CUDA` and has **not** been compiled with `nvcc` or executed on physical GPU hardware (tracked under Issue #1).
+- **H8b (Adversarial-Outlier-Resilient Multi-Offset Subsampled RPCA — `include/nse/exact_lowrank.h`)**:
+  - *Method*: Adds a fast half-stride shifted-grid probe `(stride_r / 2, stride_c / 2)` invoked **only** when the primary grid `(0, 0)` fails or leaves $>10\%$ residual entries, plus a strict inlier-support guard preventing outlier-contaminated submatrices from corrupting the basis. On incompressible random matrices where the primary grid exits immediately on `iter == 0`, the shifted probe is gated by a lightweight variance/rank check to avoid doubling cold-prepare overhead.
+  - *Decision (D8b)*: **PASS** — `test_adversarial_grid_outliers_h8b()` verifies exact rank-4 recovery (`nnz_residual > 0`, exact `int64_t` GEMM parity, `< 30%` of raw size) even when **100%** of primary strided rows and columns are adversarially corrupted, while `random_incompressible_neg` cold-prepare stays flat (`5.007 ms` vs H7 `4.675 ms`).
+- **H8c (Zero-Copy Constant-Plane & `int32_t`-Tiled Dense `BytePlane` Hot GEMM — `include/nse/byte_plane.h`)**:
+  - *Method*: Lazily computes `x_plane` only when a `Sparse` or `Dense` plane actually needs it; evaluates `Constant` planes using a stack-buffered column-sum accumulator with zero heap allocation; tiles `Dense` planes across blocks of $\le 65,536$ elements using `int32_t` stack accumulators (mathematically overflow-free since $65,536 \times 128 \times 128 = 2^{30} < 2^{31}-1$) before widening to `int64_t`; reports exact reduced `scratch_bytes()`.
+  - *Decision (D8c)*: **PASS** — `bf16_dense_mantissa_heldout` hot CPU GEMM drops from `0.1391 ms` (H7) to **`0.0769 ms`** (**1.81× faster hot BytePlane GEMM**, **`3.55×` vs Dense**, $N^*$ `33 -> 20`, `CacheB` `72,144 -> 72,016 B`); `test_byte_plane_zero_copy_constant_multi_k_h8c()` verifies exact `int64_t` parity across $K \in \{1, 7, 16, 33\}$ and extreme signed inputs (`-128`/`127`).
+
+### 7.3 Measured CPU Progression: H7 → H8 (`docs/storage-structured-eval.json`, Release, $K=16$, 100 hot calls)
+
+> **Measurement Boundary**: All timings below are **CPU-measured x86_64** end-to-end `StorageService::submit_gemm` + 3-phase `ComputeJob::step()` wall times recorded verbatim in `docs/storage-structured-eval.json`. They are **not** physical GPU measurements.
+
+| Held-Out Dataset ($256 \times 256$) | Route | Cache (B) | H8 Cold (ms) | H8 Hot (ms) | Dense Hot (ms) | H8 Hot Spd vs Dense | H8 $N^*$ | Hits |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `bf16_dense_mantissa_heldout` | `BytePlane` | 72,016 | 7.075 | **0.0769** | 0.2728 | **3.55×** | **20** | 100/100 |
+| `bf16_structured_heldout` | `ExactLowRank` | 51,904 | 7.423 | **0.0131** | 0.2772 | **21.09×** | **18** | 100/100 |
+| `int32_structured_heldout` | `SparseCSR` | 50,412 | 4.836 | **0.0138** | 0.2579 | **18.64×** | **9** | 100/100 |
+| `nn_lora_r4_out3_heldout` | `ExactLowRank` | 46,086 | 7.508 | **0.0218** | 0.4506 | **20.63×** | **14** | 100/100 |
+| `nn_pruned_98_heldout` | `SparseCSR` | 44,607 | 6.565 | **0.0078** | 0.2626 | **33.65×** | **15** | 100/100 |
+| `random_incompressible_neg` | `Dense` | 102,640 | 5.007 | 0.2618 | 0.2681 | 1.02× | N/A | 100/100 |
+
+- **4-Layer Interleaved Inference (4 layers × 100 steps = 400 calls, $K=16$, including all 4 cold prepares)**:
+  - Multi-entry LRU (`4 entries, 218,939 B`): **`33.684 ms`** (`396/396` hot hits) — **`4.21×` faster than Dense-only (`141.929 ms`)** and **`69.39×` faster than single-slot thrashing (`2,337.346 ms`)**.
+
+### 7.4 Remaining Counter-Hypotheses & Uncertainties (C8 / U8)
+- **C8 (CTA-replication bandwidth crossover on `ExactLowRank_Fused1K`)**: Because each M-tile CTA redundantly reads $V$ and $X_{\text{tile}}$ to compute $Z_{\text{smem}}$ locally without global synchronization, when $K \ge 128$ on bandwidth-constrained edge profiles (`edge_orin_class`, $1024 \times 1024$), `ExactLowRank_Fused1K` crosses below Dense Tensor Cores (`0.90×`), whereas `BytePlane` (`1.12×`) remains faster. At large $K$ on large matrices, a hybrid heuristic choosing between 1-kernel fused (small/medium $K$) and 2-kernel or Tensor-Core fallback (large $K$) is warranted.
+- **U8**: Physical CUDA compilation (`nvcc`), warp-level occupancy, shared-memory bank-conflict profiling, and hardware timing parity for `src/structured_cuda.cu` remain unverified until GPU CI or hardware access is available (Issue #1).
