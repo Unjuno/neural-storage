@@ -156,8 +156,14 @@ class StructuredDispatch {
         // Candidate 5: Exact Byte-Plane De-Interleaved (BF16/FP16/INT16/FP32/INT32 tensors)
         std::unique_ptr<BytePlaneMatrix> byteplane;
         if (opt.allow_byte_plane && rows >= 2 && cols >= 4 && ((cols % 2) == 0)) {
+            uint64_t work_bound = UINT64_MAX;
+            for (const auto& est : out.estimates_) {
+                if (est.working_bytes <= opt.max_working_bytes && est.work_units < work_bound) {
+                    work_bound = est.work_units;
+                }
+            }
             BytePlaneMatrix bp;
-            if (BytePlaneMatrix::try_encode(dense.data(), rows, cols, bp, opt.max_rank, K)) {
+            if (BytePlaneMatrix::try_encode(dense.data(), rows, cols, bp, opt.max_rank, K, work_bound)) {
                 byteplane = std::make_unique<BytePlaneMatrix>(std::move(bp));
                 const uint64_t bp_stored = byteplane->serialized_bytes();
                 const uint64_t bp_resident = byteplane->resident_bytes();

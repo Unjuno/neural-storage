@@ -66,15 +66,19 @@ public:
     BytePlaneMatrix& operator=(BytePlaneMatrix&&) noexcept = default;
 
     static bool try_encode(const uint8_t* data, uint32_t rows, uint32_t cols,
-                           BytePlaneMatrix& out, uint32_t max_rank = 8, uint64_t k_hint = 1) {
+                           BytePlaneMatrix& out, uint32_t max_rank = 8, uint64_t k_hint = 1,
+                           uint64_t work_bound = UINT64_MAX) {
         using struct_detail::checked_add64;
         using struct_detail::checked_mul64;
         if (!rows || !cols || rows < 2) return false;
         const uint64_t logical = checked_mul64(rows, cols);
         const uint64_t dense_work = checked_add64(checked_mul64(logical, k_hint), checked_mul64(rows, k_hint));
 
+        const uint64_t deinterleave_work = checked_mul64(cols, k_hint);
+        if (work_bound != UINT64_MAX && deinterleave_work > work_bound) return false;
+
         bool found = false;
-        uint64_t best_work = dense_work;
+        uint64_t best_work = std::min(dense_work, work_bound);
         uint64_t best_stored = logical;
         BytePlaneMatrix best;
 
@@ -117,6 +121,7 @@ public:
             cand.planes_.resize(stride);
 
             bool any_non_dense = false;
+            uint64_t acc_work = deinterleave_work;
             for (uint8_t s = 0; s < stride; ++s) {
                 Plane pl;
                 if (is_const[s]) {
@@ -150,7 +155,8 @@ public:
                     const uint64_t lr_work_lb = checked_add64(
                         checked_mul64(checked_add64(rows, pcols), k_hint),
                         checked_mul64(rows, k_hint));
-                    if (max_rank > 0 && (any_fast_struct || stride == 2) && pl_best_work > lr_work_lb) {
+                    if (max_rank > 0 && (any_fast_struct || stride == 2) && pl_best_work > lr_work_lb &&
+                        checked_add64(acc_work, lr_work_lb) <= best_work) {
                         ExactLowRankMatrix lr;
                         if (ExactLowRankMatrix::try_encode(raw_planes[s].data(), rows, pcols, lr, max_rank)) {
                             Plane lr_pl;
@@ -167,8 +173,11 @@ public:
                         }
                     }
                 }
+                acc_work = checked_add64(acc_work, plane_work_units(pl, rows, pcols, k_hint));
                 cand.planes_[s] = std::move(pl);
+                if (acc_work > best_work) break;
             }
+            if (acc_work > best_work) continue;
 
             if (!any_non_dense) continue;
             const uint64_t cand_work = cand.work_units(k_hint);
