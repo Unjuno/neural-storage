@@ -7,6 +7,7 @@
 #include <list>
 #include <map>
 #include <set>
+#include <unordered_map>
 
 namespace nse { namespace storage_detail {
 struct Version {
@@ -48,6 +49,7 @@ bool same_structured_options(const StructuredDispatchOptions& a,const Structured
            a.allow_dictionary==b.allow_dictionary;
 }
 struct CacheEntry {
+    uint64_t handle=0;
     bool structured=false;
     std::weak_ptr<const Version> version;
     uint64_t legacy_budget=0;
@@ -57,28 +59,59 @@ struct CacheEntry {
     uint64_t charge_bytes=0;
 };
 struct Control {
+    using CacheList=std::list<CacheEntry>;
+    using CacheIter=CacheList::iterator;
     StorageOptions options;
     std::shared_ptr<StorageArena> arena;
     std::unique_ptr<SnapshotJournal> journal;
     State state;
     uint64_t session=0;
     bool alive=true,poisoned=false;
-    std::list<CacheEntry> plan_cache; // MRU at front, LRU at back
+    CacheList plan_cache; // MRU at front, LRU at back
+    std::unordered_map<uint64_t,std::vector<CacheIter>> cache_by_handle;
     uint64_t plan_cache_bytes=0;
+    CacheIter erase_cache_iter(CacheIter it) noexcept {
+        plan_cache_bytes-=it->charge_bytes;
+        auto map_it=cache_by_handle.find(it->handle);
+        if(map_it!=cache_by_handle.end()){
+            auto& vec=map_it->second;
+            for(size_t i=0;i<vec.size();++i){
+                if(vec[i]==it){
+                    vec[i]=vec.back();
+                    vec.pop_back();
+                    break;
+                }
+            }
+            if(vec.empty())cache_by_handle.erase(map_it);
+        }
+        return plan_cache.erase(it);
+    }
     void prune_expired_cache() noexcept {
         for(auto it=plan_cache.begin();it!=plan_cache.end();){
             if(it->version.expired()){
-                plan_cache_bytes-=it->charge_bytes;
-                it=plan_cache.erase(it);
+                it=erase_cache_iter(it);
             }else{
                 ++it;
             }
         }
     }
-    void clear_cache() noexcept {plan_cache.clear();plan_cache_bytes=0;}
-    std::shared_ptr<const PreparedDispatch> lookup_legacy(const std::shared_ptr<const Version>& v,uint64_t budget) noexcept {
+    void clear_cache() noexcept {plan_cache.clear();cache_by_handle.clear();plan_cache_bytes=0;}
+    void invalidate_handle(uint64_t h) noexcept {
+        if(!options.selective_cache_invalidation){clear_cache();return;}
+        auto map_it=cache_by_handle.find(h);
+        if(map_it==cache_by_handle.end())return;
+        for(CacheIter it:map_it->second){
+            plan_cache_bytes-=it->charge_bytes;
+            plan_cache.erase(it);
+        }
+        cache_by_handle.erase(map_it);
+    }
+    std::shared_ptr<const PreparedDispatch> lookup_legacy(
+        uint64_t h,const std::shared_ptr<const Version>& v,uint64_t budget) noexcept {
         prune_expired_cache();
-        for(auto it=plan_cache.begin();it!=plan_cache.end();++it){
+        auto map_it=cache_by_handle.find(h);
+        if(map_it==cache_by_handle.end())return nullptr;
+        for(CacheIter it:map_it->second){
             if(!it->structured&&it->version.lock()==v&&it->legacy_budget==budget){
                 plan_cache.splice(plan_cache.begin(),plan_cache,it);
                 return it->legacy_plan;
@@ -87,9 +120,12 @@ struct Control {
         return nullptr;
     }
     std::shared_ptr<const StructuredDispatch> lookup_structured(
-        const std::shared_ptr<const Version>& v,const StructuredDispatchOptions& opt,uint32_t k_cols){
+        uint64_t h,const std::shared_ptr<const Version>& v,
+        const StructuredDispatchOptions& opt,uint32_t k_cols){
         prune_expired_cache();
-        for(auto it=plan_cache.begin();it!=plan_cache.end();++it){
+        auto map_it=cache_by_handle.find(h);
+        if(map_it==cache_by_handle.end())return nullptr;
+        for(CacheIter it:map_it->second){
             if(it->structured&&it->version.lock()==v&&
                same_structured_options(it->structured_options,opt)&&
                it->structured_plan->runtime_working_bytes(k_cols)<=opt.max_working_bytes){
@@ -102,21 +138,41 @@ struct Control {
     void admit_cache_entry(CacheEntry entry){
         if(!options.max_prepared_cache_bytes||entry.charge_bytes>options.max_prepared_cache_bytes)return;
         prune_expired_cache();
-        // Remove any duplicate key already present
+        // Remove any duplicate key already present for this handle
         const auto target_v=entry.version.lock();
-        for(auto it=plan_cache.begin();it!=plan_cache.end();){
-            const bool dup=(it->structured==entry.structured)&&(it->version.lock()==target_v)&&
-                (entry.structured?same_structured_options(it->structured_options,entry.structured_options)
-                                 :(it->legacy_budget==entry.legacy_budget));
-            if(dup){plan_cache_bytes-=it->charge_bytes;it=plan_cache.erase(it);}
-            else ++it;
+        auto map_it=cache_by_handle.find(entry.handle);
+        if(map_it!=cache_by_handle.end()){
+            auto& vec=map_it->second;
+            for(size_t i=0;i<vec.size();){
+                CacheIter it=vec[i];
+                const bool dup=(it->structured==entry.structured)&&(it->version.lock()==target_v)&&
+                    (entry.structured?same_structured_options(it->structured_options,entry.structured_options)
+                                     :(it->legacy_budget==entry.legacy_budget));
+                if(dup){
+                    plan_cache_bytes-=it->charge_bytes;
+                    plan_cache.erase(it);
+                    vec[i]=vec.back();
+                    vec.pop_back();
+                }else{
+                    ++i;
+                }
+            }
+            if(vec.empty())cache_by_handle.erase(map_it);
         }
         while(!plan_cache.empty()&&entry.charge_bytes>options.max_prepared_cache_bytes-plan_cache_bytes){
-            plan_cache_bytes-=plan_cache.back().charge_bytes;
-            plan_cache.pop_back();
+            (void)erase_cache_iter(std::prev(plan_cache.end()));
         }
-        plan_cache_bytes+=entry.charge_bytes;
+        const uint64_t h=entry.handle;
+        const uint64_t charge=entry.charge_bytes;
         plan_cache.push_front(std::move(entry));
+        CacheIter inserted=plan_cache.begin();
+        try{
+            cache_by_handle[h].push_back(inserted);
+        }catch(...){
+            plan_cache.erase(inserted);
+            throw;
+        }
+        plan_cache_bytes+=charge;
     }
 };
 struct Job {
@@ -250,15 +306,15 @@ State deserialize(Control& c,const std::vector<uint8_t>& bytes){
     if(r.at!=bytes.size()-4)throw std::invalid_argument("storage snapshot trailing bytes");
     return out;
 }
-void commit(Control& c,State&& next){
+void commit(Control& c,State&& next,uint64_t affected_handle){
     if(c.journal){
         const auto bytes=serialize(next);
         try{c.journal->append(bytes);}catch(...){if(c.journal->poisoned())c.poisoned=true;throw;}
     }
     c.state=std::move(next); // no allocation or fallible operation after fsync
-    // Conservative invalidation on every successful mutation. In-flight
-    // jobs own their admitted plan and version independently.
-    c.clear_cache();
+    // Selective per-handle invalidation on successful mutation (or full flush if disabled).
+    // In-flight jobs own their admitted plan and version independently.
+    c.invalidate_handle(affected_handle);
 }
 uint64_t version_number(State& state){
     if(state.next_content==UINT64_MAX)throw std::overflow_error("content version space exhausted");
@@ -301,7 +357,7 @@ StorageCapability replace(Control& c,const StorageCapability& cap,uint32_t calle
     State next=c.state;const auto id=version_number(next);
     auto image=encode_packed_image(packed,current.current->rows,current.current->cols);
     next.slots[uint32_t(cap.handle)].current=make_version(c,image,id);
-    commit(c,std::move(next));return issue(c,cap.handle,caller);
+    commit(c,std::move(next),cap.handle);return issue(c,cap.handle,caller);
 }
 } // storage_detail
 
@@ -334,7 +390,7 @@ StorageCapability StorageService::create(const PackedMatrix& packed,uint32_t row
     ++s.generation;s.live=true;s.owner=owner;s.access={{owner,{1,AllRights}}};
     const auto version=version_number(next);
     s.current=make_version(c,encode_packed_image(packed,rows,cols),version);
-    const auto h=handle(index,s);commit(c,std::move(next));return issue(c,h,owner);
+    const auto h=handle(index,s);commit(c,std::move(next),h);return issue(c,h,owner);
 }
 StorageCapability StorageService::create_bytes(const std::vector<uint8_t>& bytes,uint32_t rows,uint32_t cols,uint32_t owner){
     auto& c=healthy(control_);
@@ -404,7 +460,7 @@ StorageCapability StorageService::grant(const StorageCapability& cap,uint32_t ca
         if(found->second.epoch==UINT64_MAX)throw std::overflow_error("access epoch exhausted");
         ++found->second.epoch;
     }
-    found->second.rights=rights;commit(c,std::move(next));return issue(c,cap.handle,target);
+    found->second.rights=rights;commit(c,std::move(next),cap.handle);return issue(c,cap.handle,target);
 }
 void StorageService::revoke(const StorageCapability& cap,uint32_t caller,uint32_t target){
     auto& c=healthy(control_);const auto& old=authorize(c,cap,caller,Manage);
@@ -412,13 +468,13 @@ void StorageService::revoke(const StorageCapability& cap,uint32_t caller,uint32_
     const auto found=old.access.find(target);if(found==old.access.end())return;
     if(found->second.epoch==UINT64_MAX)throw std::overflow_error("access epoch exhausted");
     State next=c.state;auto& access=next.slots[uint32_t(cap.handle)].access.at(target);++access.epoch;access.rights=0;
-    commit(c,std::move(next));
+    commit(c,std::move(next),cap.handle);
 }
 void StorageService::erase(const StorageCapability& cap,uint32_t caller){
     auto& c=healthy(control_);(void)authorize(c,cap,caller,Manage);
     State next=c.state;auto& slot=next.slots[uint32_t(cap.handle)];
     slot.live=false;slot.owner=0;slot.current.reset();slot.access.clear();slot.retired=slot.generation==UINT32_MAX;
-    commit(c,std::move(next));
+    commit(c,std::move(next),cap.handle);
 }
 std::shared_ptr<ComputeJob> StorageService::submit(const StorageCapability& cap,uint32_t caller,const std::vector<uint8_t>& x,DispatchOptions options){
     auto& c=healthy(control_);const auto& v=authorize(c,cap,caller,Compute).current;
@@ -447,6 +503,9 @@ uint64_t StorageService::prepared_cache_charge() const{
     auto& c=healthy(control_);
     c.prune_expired_cache();
     return c.plan_cache_bytes;
+}
+uint64_t StorageService::prepared_cache_bytes() const{
+    return prepared_cache_charge();
 }
 size_t StorageService::prepared_cache_entries() const{
     auto& c=healthy(control_);
@@ -498,7 +557,7 @@ void ComputeJob::step(){
             // install a new cache entry for a no-longer-current version.
             auto& control=healthy(c);
             if(job_->structured){
-                if(auto hit=control.lookup_structured(job_->version,job_->structured_options,job_->k_cols)){
+                if(auto hit=control.lookup_structured(job_->cap.handle,job_->version,job_->structured_options,job_->k_cols)){
                     job_->structured_prepared=std::move(hit);job_->reused=true;
                 }else{
                     auto packed=job_->version->packed();
@@ -506,6 +565,7 @@ void ComputeJob::step(){
                         StructuredDispatch::prepare(packed,job_->version->rows,job_->version->cols,job_->structured_options));
                     if(resolve(control,job_->cap.handle).current==job_->version){
                         CacheEntry entry{};
+                        entry.handle=job_->cap.handle;
                         entry.structured=true;
                         entry.version=job_->version;
                         entry.structured_options=job_->structured_options;
@@ -516,7 +576,7 @@ void ComputeJob::step(){
                 }
                 job_->structured_route=job_->structured_prepared->route();
             }else{
-                if(auto hit=control.lookup_legacy(job_->version,job_->options.max_working_bytes)){
+                if(auto hit=control.lookup_legacy(job_->cap.handle,job_->version,job_->options.max_working_bytes)){
                     job_->prepared=std::move(hit);job_->reused=true;
                 }else{
                     auto packed=job_->version->packed();
@@ -524,6 +584,7 @@ void ComputeJob::step(){
                         packed,job_->version->rows,job_->version->cols,job_->options));
                     if(resolve(control,job_->cap.handle).current==job_->version){
                         CacheEntry entry{};
+                        entry.handle=job_->cap.handle;
                         entry.structured=false;
                         entry.version=job_->version;
                         entry.legacy_budget=job_->options.max_working_bytes;
