@@ -26,11 +26,11 @@ private:
             case BytePlaneCodec::Constant:
                 return (pl.const_val == 0) ? 0 : checked_add64(checked_mul64(pcols, k_cols), checked_mul64(rows, k_cols));
             case BytePlaneCodec::SparseCSR:
-                return checked_add64(checked_mul64(checked_mul64(2, pl.sparse->nnz()), k_cols), checked_mul64(rows, k_cols));
+                return checked_add64(checked_mul64(pl.sparse->nnz(), checked_add64(k_cols, 1)), checked_mul64(rows, k_cols));
             case BytePlaneCodec::ExactLowRank: {
-                const uint64_t pr = checked_mul64(checked_add64(rows, pcols), pl.lowrank->rank());
-                const uint64_t rw = checked_mul64(2, pl.lowrank->nnz_residual());
-                return checked_add64(checked_mul64(checked_add64(pr, rw), k_cols), checked_mul64(rows, k_cols));
+                const uint64_t pr = checked_mul64(checked_mul64(checked_add64(rows, pcols), pl.lowrank->rank()), k_cols);
+                const uint64_t rw = checked_mul64(pl.lowrank->nnz_residual(), checked_add64(k_cols, 1));
+                return checked_add64(checked_add64(pr, rw), checked_mul64(rows, k_cols));
             }
             case BytePlaneCodec::Dense:
                 return checked_mul64(checked_mul64(rows, pcols), k_cols);
@@ -146,8 +146,11 @@ public:
                         }
                     }
 
-                    // Candidate B: ExactLowRank (only when S==2 or another plane is already structured)
-                    if (max_rank > 0 && (any_fast_struct || stride == 2)) {
+                    // Candidate B: ExactLowRank (skip if current best plane work already beats rank-1 lower bound)
+                    const uint64_t lr_work_lb = checked_add64(
+                        checked_mul64(checked_add64(rows, pcols), k_hint),
+                        checked_mul64(rows, k_hint));
+                    if (max_rank > 0 && (any_fast_struct || stride == 2) && pl_best_work > lr_work_lb) {
                         ExactLowRankMatrix lr;
                         if (ExactLowRankMatrix::try_encode(raw_planes[s].data(), rows, pcols, lr, max_rank)) {
                             Plane lr_pl;

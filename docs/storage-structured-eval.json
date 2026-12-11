@@ -1,0 +1,28 @@
+{
+  "measurement_type": "CPU_MEASURED_SERVICE_END_TO_END",
+  "batch_cols": 16,
+  "hot_iters": 100,
+  "results": [
+    {"dataset": "bf16_dense_mantissa_heldout", "route": "BytePlane", "rows": 256, "cols": 256, "cache_bytes": 72144, "auto_cold_ms": 23.4365, "auto_hot_ms": 0.1393, "dense_cold_ms": 3.0568, "dense_hot_ms": 0.2481, "hot_speedup": 1.7812, "breakeven_calls": 188, "cache_hits": 100, "hot_calls": 100},
+    {"dataset": "bf16_structured_heldout", "route": "ExactLowRank", "rows": 256, "cols": 256, "cache_bytes": 51904, "auto_cold_ms": 72.1268, "auto_hot_ms": 0.0137, "dense_cold_ms": 3.8444, "dense_hot_ms": 0.2692, "hot_speedup": 19.6353, "breakeven_calls": 268, "cache_hits": 100, "hot_calls": 100},
+    {"dataset": "int32_structured_heldout", "route": "SparseCSR", "rows": 256, "cols": 256, "cache_bytes": 50412, "auto_cold_ms": 4.7634, "auto_hot_ms": 0.0136, "dense_cold_ms": 2.7240, "dense_hot_ms": 0.2541, "hot_speedup": 18.7408, "breakeven_calls": 9, "cache_hits": 100, "hot_calls": 100},
+    {"dataset": "nn_lora_r4_out3_heldout", "route": "ExactLowRank", "rows": 256, "cols": 256, "cache_bytes": 46086, "auto_cold_ms": 77.7131, "auto_hot_ms": 0.0219, "dense_cold_ms": 1.5353, "dense_hot_ms": 0.2547, "hot_speedup": 11.6205, "breakeven_calls": 328, "cache_hits": 100, "hot_calls": 100},
+    {"dataset": "nn_pruned_98_heldout", "route": "SparseCSR", "rows": 256, "cols": 256, "cache_bytes": 44607, "auto_cold_ms": 4.7126, "auto_hot_ms": 0.0084, "dense_cold_ms": 2.7116, "dense_hot_ms": 0.2552, "hot_speedup": 30.3436, "breakeven_calls": 9, "cache_hits": 100, "hot_calls": 100},
+    {"dataset": "random_incompressible_neg", "route": "Dense", "rows": 256, "cols": 256, "cache_bytes": 102640, "auto_cold_ms": 21.9499, "auto_hot_ms": 0.2554, "dense_cold_ms": 1.5292, "dense_hot_ms": 0.2550, "hot_speedup": 0.9986, "breakeven_calls": -1, "cache_hits": 100, "hot_calls": 100}
+  ],
+  "interleaved_lru": {
+    "layers": 4,
+    "steps": 100,
+    "total_calls": 400,
+    "lru_hits": 396,
+    "single_slot_hits": 0,
+    "lru_cache_bytes": 219067,
+    "single_slot_budget_bytes": 73168,
+    "lru_cache_entries": 4,
+    "lru_total_ms": 118.7791,
+    "single_slot_total_ms": 10137.7313,
+    "dense_total_ms": 119.7695,
+    "speedup_vs_single_slot": 85.3495,
+    "speedup_vs_dense": 1.0083
+  }
+}
