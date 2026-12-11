@@ -1,0 +1,398 @@
+#pragma once
+#include "gno_cvas.h"
+#include <cstdint>
+#include <cstring>
+#include <fstream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace nse {
+
+// ============================================================================
+// Phase A.1 / A.4 + Phase D.6: Page-Granular CVAS Delta Journal & Compaction
+// ============================================================================
+// Explicit little-endian binary log format (zero host pointers):
+//   Record header (24 B):
+//     [0..3]   magic           = 0x4A4F4E47 ("GNOJ")
+//     [4..7]   version         = 1
+//     [8..11]  record_type     = 1 (Checkpoint) | 2 (CowPageDelta)
+//     [12..15] object_tag      = caller-assigned logical object ID
+//     [16..19] content_version = immutable object content version
+//     [20..23] payload_bytes   = payload length in bytes
+//   Followed by:
+//     [payload_bytes] payload
+//     [4 B]           payload_crc32 (CRC-32 over header[0..23] || payload)
+//
+// Crash-recovery contract:
+// - A truncated or bad-CRC FINAL record is treated as an incomplete tail write
+//   (crash torn-tail) and safely ignored; recovery stops at the last verified record.
+// - A corrupted INTERIOR record (followed by additional bytes) fails closed.
+// - Every restored page is verified against its CRC-32 inside GnoCvasAdapter
+//   before any CVAS handle or PTE is published.
+
+namespace gno_journal {
+
+constexpr uint32_t kJournalMagic = 0x4A4F4E47u; // "GNOJ"
+constexpr uint32_t kJournalVersion = 1u;
+constexpr uint32_t kRecordCheckpoint = 1u;
+constexpr uint32_t kRecordCowDelta = 2u;
+constexpr uint32_t kRecordHeaderBytes = 24u;
+constexpr uint32_t kRecordTrailerBytes = 4u;
+
+namespace wire {
+
+inline void append_u8(std::vector<uint8_t>& buf, uint8_t v) { buf.push_back(v); }
+inline void append_u16(std::vector<uint8_t>& buf, uint16_t v) {
+    uint8_t b[2];
+    gno_wire::put_u16(b, v);
+    buf.insert(buf.end(), b, b + 2);
+}
+inline void append_u32(std::vector<uint8_t>& buf, uint32_t v) {
+    uint8_t b[4];
+    gno_wire::put_u32(b, v);
+    buf.insert(buf.end(), b, b + 4);
+}
+inline void append_u64(std::vector<uint8_t>& buf, uint64_t v) {
+    uint8_t b[8];
+    gno_wire::put_u64(b, v);
+    buf.insert(buf.end(), b, b + 8);
+}
+
+struct Reader {
+    const uint8_t* data;
+    size_t size;
+    size_t pos = 0;
+
+    bool read_u8(uint8_t& out) {
+        if (pos + 1u > size) return false;
+        out = data[pos++];
+        return true;
+    }
+    bool read_u16(uint16_t& out) {
+        if (pos + 2u > size) return false;
+        out = gno_wire::get_u16(data + pos);
+        pos += 2u;
+        return true;
+    }
+    bool read_u32(uint32_t& out) {
+        if (pos + 4u > size) return false;
+        out = gno_wire::get_u32(data + pos);
+        pos += 4u;
+        return true;
+    }
+    bool read_u64(uint64_t& out) {
+        if (pos + 8u > size) return false;
+        out = gno_wire::get_u64(data + pos);
+        pos += 8u;
+        return true;
+    }
+    bool read_bytes(uint8_t* dst, size_t n) {
+        if (pos + n > size) return false;
+        if (n) std::memcpy(dst, data + pos, n);
+        pos += n;
+        return true;
+    }
+};
+
+inline void append_framed_record(std::vector<uint8_t>& log, uint32_t record_type,
+                                 uint32_t object_tag, uint32_t content_version,
+                                 const std::vector<uint8_t>& payload) {
+    const size_t start = log.size();
+    append_u32(log, kJournalMagic);
+    append_u32(log, kJournalVersion);
+    append_u32(log, record_type);
+    append_u32(log, object_tag);
+    append_u32(log, content_version);
+    append_u32(log, uint32_t(payload.size()));
+    log.insert(log.end(), payload.begin(), payload.end());
+    const uint32_t crc = crc32(log.data() + start, log.size() - start);
+    append_u32(log, crc);
+}
+
+inline std::vector<uint8_t> encode_checkpoint_payload(const GnoCvasAdapter::ExportedSnapshot& snap) {
+    std::vector<uint8_t> p;
+    append_u32(p, snap.asid);
+    append_u32(p, snap.rows);
+    append_u32(p, snap.cols);
+    append_u32(p, snap.rights_mask);
+    append_u8(p, snap.hybrid_codecs_enabled ? 1u : 0u);
+    append_u32(p, uint32_t(snap.models.size()));
+    for (size_t m = 0; m < snap.models.size(); ++m) {
+        append_u8(p, snap.types[m]);
+        for (int b = 0; b < 8; ++b) {
+            for (int f = 0; f < kFeatures; ++f) {
+                append_u16(p, uint16_t(snap.models[m].w[b][f]));
+            }
+        }
+    }
+    append_u8(p, snap.lowrank_basis.valid ? 1u : 0u);
+    if (snap.lowrank_basis.valid) {
+        const auto& lr = snap.lowrank_basis;
+        append_u32(p, lr.rank);
+        append_u32(p, lr.cols);
+        append_u64(p, uint64_t(lr.denom));
+        append_u64(p, uint64_t(lr.raw_denom));
+        for (uint32_t pc : lr.pivot_cols) append_u32(p, pc);
+        for (int64_t a : lr.adj_signed) append_u64(p, uint64_t(a));
+        for (int8_t v : lr.V) append_u8(p, uint8_t(v));
+    }
+    append_u32(p, uint32_t(snap.pages.size()));
+    for (const auto& pg : snap.pages) {
+        uint8_t enc_desc[32];
+        gno_wire::encode_extent(pg.desc, enc_desc);
+        p.insert(p.end(), enc_desc, enc_desc + 32);
+        p.insert(p.end(), pg.payload.begin(), pg.payload.end());
+    }
+    return p;
+}
+
+inline bool decode_checkpoint_payload(const uint8_t* data, size_t size, uint32_t content_version,
+                                      GnoCvasAdapter::ExportedSnapshot& out) {
+    Reader r{data, size, 0};
+    out = GnoCvasAdapter::ExportedSnapshot{};
+    out.content_version = content_version;
+    uint8_t hyb = 0;
+    uint32_t nmodels = 0;
+    if (!r.read_u32(out.asid) || !r.read_u32(out.rows) || !r.read_u32(out.cols) ||
+        !r.read_u32(out.rights_mask) || !r.read_u8(hyb) || !r.read_u32(nmodels)) {
+        return false;
+    }
+    out.hybrid_codecs_enabled = (hyb != 0u);
+    if (nmodels > 64u) return false;
+    out.models.resize(nmodels);
+    out.types.resize(nmodels);
+    for (uint32_t m = 0; m < nmodels; ++m) {
+        if (!r.read_u8(out.types[m])) return false;
+        for (int b = 0; b < 8; ++b) {
+            for (int f = 0; f < kFeatures; ++f) {
+                uint16_t wv = 0;
+                if (!r.read_u16(wv)) return false;
+                out.models[m].w[b][f] = int16_t(wv);
+            }
+        }
+    }
+    uint8_t lr_valid = 0;
+    if (!r.read_u8(lr_valid)) return false;
+    if (lr_valid) {
+        auto& lr = out.lowrank_basis;
+        lr.valid = true;
+        uint64_t dn = 0, rdn = 0;
+        if (!r.read_u32(lr.rank) || !r.read_u32(lr.cols) || !r.read_u64(dn) || !r.read_u64(rdn)) {
+            return false;
+        }
+        if (lr.rank == 0u || lr.rank > 4u || lr.cols == 0u || lr.cols > kGnoPageSize) return false;
+        lr.denom = int64_t(dn);
+        lr.raw_denom = int64_t(rdn);
+        if (lr.denom <= 0) return false;
+        lr.pivot_cols.resize(lr.rank);
+        for (uint32_t i = 0; i < lr.rank; ++i) {
+            if (!r.read_u32(lr.pivot_cols[i]) || lr.pivot_cols[i] >= lr.cols) return false;
+        }
+        lr.adj_signed.resize(size_t(lr.rank) * lr.rank);
+        for (size_t i = 0; i < lr.adj_signed.size(); ++i) {
+            uint64_t av = 0;
+            if (!r.read_u64(av)) return false;
+            lr.adj_signed[i] = int64_t(av);
+        }
+        lr.V.resize(size_t(lr.rank) * lr.cols);
+        for (size_t i = 0; i < lr.V.size(); ++i) {
+            uint8_t vv = 0;
+            if (!r.read_u8(vv)) return false;
+            lr.V[i] = int8_t(vv);
+        }
+    }
+    uint32_t npages = 0;
+    if (!r.read_u32(npages) || npages > kGnoPagesPerAsid) return false;
+    out.pages.resize(npages);
+    for (uint32_t p = 0; p < npages; ++p) {
+        uint8_t enc_desc[32];
+        if (!r.read_bytes(enc_desc, 32)) return false;
+        out.pages[p].desc = gno_wire::decode_extent(enc_desc);
+        if (out.pages[p].desc.compressed_bytes > kGnoPageSize) return false;
+        out.pages[p].payload.resize(out.pages[p].desc.compressed_bytes);
+        if (!r.read_bytes(out.pages[p].payload.data(), out.pages[p].payload.size())) return false;
+    }
+    return r.pos == r.size;
+}
+
+inline std::vector<uint8_t> encode_cow_delta_payload(uint32_t page_idx,
+                                                     const GnoCvasAdapter::ExportedPage& page) {
+    std::vector<uint8_t> p;
+    append_u32(p, page_idx);
+    uint8_t enc_desc[32];
+    gno_wire::encode_extent(page.desc, enc_desc);
+    p.insert(p.end(), enc_desc, enc_desc + 32);
+    p.insert(p.end(), page.payload.begin(), page.payload.end());
+    return p;
+}
+
+inline bool decode_cow_delta_payload(const uint8_t* data, size_t size, uint32_t& out_page_idx,
+                                     GnoCvasAdapter::ExportedPage& out_page) {
+    Reader r{data, size, 0};
+    uint8_t enc_desc[32];
+    if (!r.read_u32(out_page_idx) || !r.read_bytes(enc_desc, 32)) return false;
+    out_page.desc = gno_wire::decode_extent(enc_desc);
+    if (out_page.desc.compressed_bytes > kGnoPageSize) return false;
+    out_page.payload.resize(out_page.desc.compressed_bytes);
+    if (!r.read_bytes(out_page.payload.data(), out_page.payload.size())) return false;
+    return r.pos == r.size;
+}
+
+} // namespace wire
+
+struct JournalRecoveryStats {
+    uint32_t checkpoints_replayed = 0;
+    uint32_t deltas_replayed = 0;
+    bool repaired_torn_tail = false;
+    size_t valid_bytes = 0;
+    std::unordered_map<uint32_t, GnoHandle> restored_handles;
+};
+
+class GnoDeltaJournal {
+public:
+    void clear() { log_.clear(); }
+    const std::vector<uint8_t>& bytes() const noexcept { return log_; }
+    std::vector<uint8_t>& mutable_bytes() noexcept { return log_; }
+    size_t size_bytes() const noexcept { return log_.size(); }
+
+    size_t append_checkpoint(const GnoCvasAdapter& adapter, GnoHandle h, uint32_t asid,
+                             uint32_t object_tag) {
+        const auto snap = adapter.export_snapshot(h, asid);
+        const auto payload = wire::encode_checkpoint_payload(snap);
+        const size_t before = log_.size();
+        wire::append_framed_record(log_, kRecordCheckpoint, object_tag, snap.content_version, payload);
+        return log_.size() - before;
+    }
+
+    size_t append_cow_delta(const GnoCvasAdapter& adapter, GnoHandle h, uint32_t asid,
+                            uint32_t object_tag, uint32_t page_idx) {
+        const auto page = adapter.export_page(h, asid, page_idx);
+        const uint32_t ver = adapter.object_version(h, asid);
+        const auto payload = wire::encode_cow_delta_payload(page_idx, page);
+        const size_t before = log_.size();
+        wire::append_framed_record(log_, kRecordCowDelta, object_tag, ver, payload);
+        return log_.size() - before;
+    }
+
+    // Replays checkpoint + page-granular CoW deltas into `adapter`.
+    // Tolerates a single torn/truncated final record (crash recovery); fails closed on interior corruption.
+    JournalRecoveryStats replay_into(GnoCvasAdapter& adapter) const {
+        JournalRecoveryStats stats{};
+        std::unordered_map<uint32_t, GnoCvasAdapter::ExportedSnapshot> state;
+        size_t pos = 0;
+        const size_t total = log_.size();
+
+        while (pos < total) {
+            if (pos + kRecordHeaderBytes + kRecordTrailerBytes > total) {
+                stats.repaired_torn_tail = true;
+                break;
+            }
+            const uint32_t magic = gno_wire::get_u32(log_.data() + pos + 0u);
+            const uint32_t version = gno_wire::get_u32(log_.data() + pos + 4u);
+            const uint32_t rtype = gno_wire::get_u32(log_.data() + pos + 8u);
+            const uint32_t otag = gno_wire::get_u32(log_.data() + pos + 12u);
+            const uint32_t cver = gno_wire::get_u32(log_.data() + pos + 16u);
+            const uint32_t plen = gno_wire::get_u32(log_.data() + pos + 20u);
+
+            if (magic != kJournalMagic || version != kJournalVersion) {
+                if (pos == 0u || pos + kRecordHeaderBytes + kRecordTrailerBytes < total) {
+                    throw std::runtime_error("GnoDeltaJournal: corrupted header");
+                }
+                stats.repaired_torn_tail = true;
+                break;
+            }
+            const size_t rec_total = size_t(kRecordHeaderBytes) + size_t(plen) + size_t(kRecordTrailerBytes);
+            if (pos + rec_total > total) {
+                // Truncated final record -> crash torn tail
+                stats.repaired_torn_tail = true;
+                break;
+            }
+            const uint32_t stored_crc = gno_wire::get_u32(log_.data() + pos + kRecordHeaderBytes + plen);
+            const uint32_t calc_crc = crc32(log_.data() + pos, kRecordHeaderBytes + plen);
+            const bool is_last = (pos + rec_total == total);
+            if (stored_crc != calc_crc) {
+                if (is_last && pos > 0u) {
+                    stats.repaired_torn_tail = true;
+                    break;
+                }
+                throw std::runtime_error("GnoDeltaJournal: CRC mismatch in interior record");
+            }
+
+            const uint8_t* pdata = log_.data() + pos + kRecordHeaderBytes;
+            if (rtype == kRecordCheckpoint) {
+                GnoCvasAdapter::ExportedSnapshot snap{};
+                if (!wire::decode_checkpoint_payload(pdata, plen, cver, snap)) {
+                    throw std::runtime_error("GnoDeltaJournal: malformed checkpoint payload");
+                }
+                state[otag] = std::move(snap);
+                ++stats.checkpoints_replayed;
+            } else if (rtype == kRecordCowDelta) {
+                auto it = state.find(otag);
+                if (it == state.end()) {
+                    throw std::runtime_error("GnoDeltaJournal: delta without prior checkpoint");
+                }
+                uint32_t pidx = 0;
+                GnoCvasAdapter::ExportedPage page{};
+                if (!wire::decode_cow_delta_payload(pdata, plen, pidx, page) ||
+                    pidx >= it->second.pages.size()) {
+                    throw std::runtime_error("GnoDeltaJournal: malformed delta payload");
+                }
+                if (cver <= it->second.content_version) {
+                    throw std::runtime_error("GnoDeltaJournal: non-monotonic delta version");
+                }
+                it->second.pages[pidx] = std::move(page);
+                it->second.content_version = cver;
+                ++stats.deltas_replayed;
+            } else {
+                throw std::runtime_error("GnoDeltaJournal: unknown record type");
+            }
+
+            pos += rec_total;
+            stats.valid_bytes = pos;
+        }
+
+        // Admit every recovered snapshot into the adapter (full page CRC-32 verification!)
+        for (const auto& kv : state) {
+            stats.restored_handles[kv.first] = adapter.admit_exported_snapshot(kv.second);
+        }
+        return stats;
+    }
+
+    // Compacts checkpoint + N CoW deltas into a single fresh checkpoint per object.
+    size_t compact() {
+        GnoCvasAdapter tmp_adapter(16ULL << 20);
+        const auto stats = replay_into(tmp_adapter);
+        std::vector<uint8_t> compacted;
+        for (const auto& kv : stats.restored_handles) {
+            const auto snap = tmp_adapter.export_snapshot(kv.second,
+                                                          tmp_adapter.object_asid(kv.second));
+            const auto payload = wire::encode_checkpoint_payload(snap);
+            wire::append_framed_record(compacted, kRecordCheckpoint, kv.first,
+                                       snap.content_version, payload);
+        }
+        log_ = std::move(compacted);
+        return log_.size();
+    }
+
+    void save_to_file(const std::string& path) const {
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        if (!out) throw std::runtime_error("GnoDeltaJournal: cannot open file for write");
+        if (!log_.empty()) {
+            out.write(reinterpret_cast<const char*>(log_.data()), std::streamsize(log_.size()));
+        }
+        if (!out) throw std::runtime_error("GnoDeltaJournal: write failed");
+    }
+
+    void load_from_file(const std::string& path) {
+        std::ifstream in(path, std::ios::binary);
+        if (!in) throw std::runtime_error("GnoDeltaJournal: cannot open file for read");
+        log_.assign((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    }
+
+private:
+    std::vector<uint8_t> log_;
+};
+
+} // namespace gno_journal
+} // namespace nse

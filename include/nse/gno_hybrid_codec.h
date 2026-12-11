@@ -637,5 +637,434 @@ inline bool direct_gemm_lowrank_page(const GnoLowRankBasis& basis, const uint8_t
     return true;
 }
 
+// ============================================================================
+// 5. Stride-2 Direct-Computable BytePlane Codec (kGnoCodecBytePlaneDirect)
+// Splits a <= 4 KiB page into even-byte plane (s=0) and odd-byte plane (s=1).
+// Each plane independently selects the smallest exact direct-computable mode:
+//   0 = ModeSparse:   u8 base_val + u16 nnz + nnz * (u16 idx, u8 val)
+//   1 = RleRuns:      u16 nruns + nruns * (u8 val, u8 len_minus_1)
+//   2 = PeriodicRle:  u16 period + u16 nruns + u16 nnz_exc + runs + (u16 idx, u8 actual)
+//   3 = RawPlane:     plen_s uncompressed bytes
+// Header (4 B): [0]=mode0, [1]=mode1, [2..3]=u16 LE plane0_bytes
+// Supports exact O(1)-interval direct batched GEMM via even/odd prefix sums
+// for ALL matrix shapes (both even and odd cols) with zero 4 KiB decode.
+// ============================================================================
+constexpr uint8_t kBpModeSparse = 0u;
+constexpr uint8_t kBpModeRle = 1u;
+constexpr uint8_t kBpModePeriodicRle = 2u;
+constexpr uint8_t kBpModeRaw = 3u;
+
+namespace detail {
+
+inline void encode_rle_bytes(const uint8_t* p, uint32_t n, std::vector<uint8_t>& runs_out,
+                             uint32_t& nruns_out) {
+    runs_out.clear();
+    nruns_out = 0;
+    uint32_t i = 0;
+    while (i < n) {
+        const uint8_t v = p[i];
+        uint32_t len = 1u;
+        while (i + len < n && len < 256u && p[i + len] == v) ++len;
+        runs_out.push_back(v);
+        runs_out.push_back(uint8_t(len - 1u));
+        ++nruns_out;
+        i += len;
+    }
+}
+
+inline void encode_single_plane(const uint8_t* plane, uint32_t n, uint8_t& out_mode,
+                                std::vector<uint8_t>& out_buf) {
+    // Baseline: RawPlane
+    out_mode = kBpModeRaw;
+    out_buf.assign(plane, plane + n);
+
+    // 1. ModeSparse: pick modal byte value
+    std::array<uint16_t, 256> hist{};
+    for (uint32_t i = 0; i < n; ++i) ++hist[plane[i]];
+    uint8_t mode_val = 0;
+    uint16_t mode_cnt = 0;
+    for (uint32_t v = 0; v < 256u; ++v) {
+        if (hist[v] > mode_cnt) {
+            mode_cnt = hist[v];
+            mode_val = uint8_t(v);
+        }
+    }
+    const uint32_t nnz = n - uint32_t(mode_cnt);
+    const uint32_t sparse_sz = 3u + 3u * nnz;
+    if (sparse_sz < out_buf.size()) {
+        out_mode = kBpModeSparse;
+        out_buf.resize(sparse_sz);
+        out_buf[0] = mode_val;
+        gno_wire::put_u16(out_buf.data() + 1u, uint16_t(nnz));
+        uint32_t pos = 3u;
+        for (uint32_t i = 0; i < n; ++i) {
+            if (plane[i] != mode_val) {
+                gno_wire::put_u16(out_buf.data() + pos, uint16_t(i));
+                out_buf[pos + 2u] = plane[i];
+                pos += 3u;
+            }
+        }
+    }
+
+    // 2. RleRuns
+    std::vector<uint8_t> runs;
+    uint32_t nruns = 0;
+    encode_rle_bytes(plane, n, runs, nruns);
+    const uint32_t rle_sz = 2u + uint32_t(runs.size());
+    if (rle_sz < out_buf.size()) {
+        out_mode = kBpModeRle;
+        out_buf.resize(rle_sz);
+        gno_wire::put_u16(out_buf.data(), uint16_t(nruns));
+        if (!runs.empty()) std::memcpy(out_buf.data() + 2u, runs.data(), runs.size());
+    }
+
+    // 3. PeriodicRle: test compact power-of-2 periods
+    static constexpr uint32_t kPeriods[] = {8u, 16u, 32u, 64u, 128u, 256u};
+    for (uint32_t per : kPeriods) {
+        if (per >= n) break;
+        std::vector<uint8_t> pruns;
+        uint32_t pnruns = 0;
+        encode_rle_bytes(plane, per, pruns, pnruns);
+        uint32_t exc_cnt = 0;
+        for (uint32_t i = per; i < n; ++i) {
+            if (plane[i] != plane[i % per]) ++exc_cnt;
+        }
+        const uint32_t psz = 6u + uint32_t(pruns.size()) + 3u * exc_cnt;
+        if (psz < out_buf.size()) {
+            out_mode = kBpModePeriodicRle;
+            out_buf.resize(psz);
+            gno_wire::put_u16(out_buf.data() + 0u, uint16_t(per));
+            gno_wire::put_u16(out_buf.data() + 2u, uint16_t(pnruns));
+            gno_wire::put_u16(out_buf.data() + 4u, uint16_t(exc_cnt));
+            uint32_t pos = 6u;
+            if (!pruns.empty()) {
+                std::memcpy(out_buf.data() + pos, pruns.data(), pruns.size());
+                pos += uint32_t(pruns.size());
+            }
+            for (uint32_t i = per; i < n; ++i) {
+                if (plane[i] != plane[i % per]) {
+                    gno_wire::put_u16(out_buf.data() + pos, uint16_t(i));
+                    out_buf[pos + 2u] = plane[i];
+                    pos += 3u;
+                }
+            }
+        }
+    }
+}
+
+inline bool decode_single_plane(uint8_t mode, const uint8_t* src, uint32_t src_len,
+                                uint8_t* out, uint32_t n) {
+    switch (mode) {
+        case kBpModeSparse: {
+            if (src_len < 3u) return false;
+            const uint8_t base_val = src[0];
+            const uint32_t nnz = gno_wire::get_u16(src + 1u);
+            if (src_len != 3u + 3u * nnz) return false;
+            std::memset(out, base_val, n);
+            uint32_t prev = 0;
+            for (uint32_t i = 0; i < nnz; ++i) {
+                const uint32_t idx = gno_wire::get_u16(src + 3u + 3u * i);
+                const uint8_t val = src[3u + 3u * i + 2u];
+                if (idx >= n || val == base_val || (i > 0u && idx <= prev)) return false;
+                out[idx] = val;
+                prev = idx;
+            }
+            return true;
+        }
+        case kBpModeRle: {
+            if (src_len < 2u) return false;
+            const uint32_t nruns = gno_wire::get_u16(src);
+            if (src_len != 2u + 2u * nruns) return false;
+            uint32_t op = 0;
+            for (uint32_t r = 0; r < nruns; ++r) {
+                const uint8_t val = src[2u + 2u * r];
+                const uint32_t rlen = uint32_t(src[2u + 2u * r + 1u]) + 1u;
+                if (op + rlen > n) return false;
+                std::memset(out + op, val, rlen);
+                op += rlen;
+            }
+            return op == n;
+        }
+        case kBpModePeriodicRle: {
+            if (src_len < 6u) return false;
+            const uint32_t per = gno_wire::get_u16(src + 0u);
+            const uint32_t nruns = gno_wire::get_u16(src + 2u);
+            const uint32_t nnz_exc = gno_wire::get_u16(src + 4u);
+            if (per == 0u || per > n) return false;
+            if (src_len != 6u + 2u * nruns + 3u * nnz_exc) return false;
+            uint32_t op = 0;
+            for (uint32_t r = 0; r < nruns; ++r) {
+                const uint8_t val = src[6u + 2u * r];
+                const uint32_t rlen = uint32_t(src[6u + 2u * r + 1u]) + 1u;
+                if (op + rlen > per) return false;
+                std::memset(out + op, val, rlen);
+                op += rlen;
+            }
+            if (op != per) return false;
+            for (uint32_t i = per; i < n; ++i) out[i] = out[i % per];
+            const uint32_t exc_base = 6u + 2u * nruns;
+            uint32_t prev = 0;
+            for (uint32_t e = 0; e < nnz_exc; ++e) {
+                const uint32_t idx = gno_wire::get_u16(src + exc_base + 3u * e);
+                const uint8_t val = src[exc_base + 3u * e + 2u];
+                if (idx >= n || (e > 0u && idx <= prev)) return false;
+                out[idx] = val;
+                prev = idx;
+            }
+            return true;
+        }
+        case kBpModeRaw:
+            if (src_len != n) return false;
+            std::memcpy(out, src, n);
+            return true;
+        default:
+            return false;
+    }
+}
+
+// Accumulate constant signed value `val` over plane `s` indices [t0, t1) into Y
+// using O(1) prefix-sum queries on even/odd column prefix sums (exact for even AND odd cols).
+inline void add_plane_interval(uint32_t s, uint32_t t0, uint32_t t1, int64_t val,
+                               uint64_t page_start, uint32_t cols,
+                               const int64_t* prefix_even, const int64_t* prefix_odd,
+                               uint32_t K, int64_t* Y) noexcept {
+    if (val == 0 || t0 >= t1) return;
+    const uint64_t g_lo = page_start + uint64_t(2u * t0 + s);
+    const uint64_t g_hi = page_start + uint64_t(2u * (t1 - 1u) + s) + 1u;
+    const uint32_t r0 = uint32_t(g_lo / cols);
+    const uint32_t r1 = uint32_t((g_hi - 1u) / cols);
+    const size_t pstride = size_t(cols) + 1u;
+    for (uint32_t r = r0; r <= r1; ++r) {
+        const uint64_t r_start = uint64_t(r) * cols;
+        const uint64_t seg_lo = std::max(g_lo, r_start);
+        const uint64_t seg_hi = std::min(g_hi, r_start + cols);
+        const uint32_t c0 = uint32_t(seg_lo - r_start);
+        const uint32_t c1 = uint32_t(seg_hi - r_start);
+        const uint32_t col_parity = s ^ uint32_t((r_start) & 1u);
+        const int64_t* P = (col_parity == 0u) ? prefix_even : prefix_odd;
+        int64_t* yrow = Y + size_t(r) * K;
+        for (uint32_t k = 0; k < K; ++k) {
+            const int64_t* pk = P + size_t(k) * pstride;
+            yrow[k] += val * (pk[c1] - pk[c0]);
+        }
+    }
+}
+
+inline bool direct_gemm_single_plane(uint32_t s, uint8_t mode, const uint8_t* src, uint32_t src_len,
+                                     uint32_t plen_s, uint64_t page_start, uint32_t page_len,
+                                     uint32_t cols, const int64_t* prefix_even,
+                                     const int64_t* prefix_odd, const uint8_t* X,
+                                     uint32_t K, int64_t* Y) noexcept {
+    switch (mode) {
+        case kBpModeSparse: {
+            if (src_len < 3u) return false;
+            const int64_t base_s = int64_t(signed_byte(src[0]));
+            const uint32_t nnz = gno_wire::get_u16(src + 1u);
+            if (src_len != 3u + 3u * nnz) return false;
+            if (base_s != 0) {
+                add_plane_interval(s, 0u, plen_s, base_s, page_start, cols, prefix_even, prefix_odd, K, Y);
+            }
+            for (uint32_t i = 0; i < nnz; ++i) {
+                const uint32_t idx = gno_wire::get_u16(src + 3u + 3u * i);
+                if (idx >= plen_s) return false;
+                const int64_t delta = int64_t(signed_byte(src[3u + 3u * i + 2u])) - base_s;
+                if (delta == 0) continue;
+                const uint64_t gpos = page_start + uint64_t(2u * idx + s);
+                const uint32_t r = uint32_t(gpos / cols);
+                const uint32_t c = uint32_t(gpos % cols);
+                int64_t* yrow = Y + size_t(r) * K;
+                const uint8_t* xrow = X + size_t(c) * K;
+                for (uint32_t k = 0; k < K; ++k) yrow[k] += delta * int64_t(signed_byte(xrow[k]));
+            }
+            return true;
+        }
+        case kBpModeRle: {
+            if (src_len < 2u) return false;
+            const uint32_t nruns = gno_wire::get_u16(src);
+            if (src_len != 2u + 2u * nruns) return false;
+            uint32_t t = 0;
+            for (uint32_t r = 0; r < nruns; ++r) {
+                const int64_t val = int64_t(signed_byte(src[2u + 2u * r]));
+                const uint32_t rlen = uint32_t(src[2u + 2u * r + 1u]) + 1u;
+                if (t + rlen > plen_s) return false;
+                if (val != 0) {
+                    add_plane_interval(s, t, t + rlen, val, page_start, cols, prefix_even, prefix_odd, K, Y);
+                }
+                t += rlen;
+            }
+            return t == plen_s;
+        }
+        case kBpModePeriodicRle: {
+            if (src_len < 6u) return false;
+            const uint32_t per = gno_wire::get_u16(src + 0u);
+            const uint32_t nruns = gno_wire::get_u16(src + 2u);
+            const uint32_t nnz_exc = gno_wire::get_u16(src + 4u);
+            if (per == 0u || per > plen_s || src_len != 6u + 2u * nruns + 3u * nnz_exc) return false;
+
+            // Unpack compact period template (<= 256 B) only if exceptions exist
+            std::array<uint8_t, 256> tmpl{};
+            if (nnz_exc > 0u) {
+                uint32_t op = 0;
+                for (uint32_t r = 0; r < nruns; ++r) {
+                    const uint8_t v = src[6u + 2u * r];
+                    const uint32_t rlen = uint32_t(src[6u + 2u * r + 1u]) + 1u;
+                    if (op + rlen > per) return false;
+                    std::memset(tmpl.data() + op, v, rlen);
+                    op += rlen;
+                }
+                if (op != per) return false;
+            }
+
+            // Fast path: row-aligned page where 2*per divides cols -> identical row dot product!
+            const uint32_t row_per_bytes = 2u * per;
+            if ((cols % row_per_bytes) == 0u && (page_start % cols) == 0u && (page_len % cols) == 0u) {
+                const uint32_t num_rows = page_len / cols;
+                const uint32_t first_row = uint32_t(page_start / cols);
+                const uint32_t reps_per_row = cols / row_per_bytes;
+                const size_t pstride = size_t(cols) + 1u;
+                const int64_t* P = (s == 0u) ? prefix_even : prefix_odd;
+                std::vector<int64_t> row_dot(K, 0);
+                for (uint32_t rep = 0; rep < reps_per_row; ++rep) {
+                    uint32_t t = rep * per;
+                    for (uint32_t r = 0; r < nruns; ++r) {
+                        const int64_t val = int64_t(signed_byte(src[6u + 2u * r]));
+                        const uint32_t rlen = uint32_t(src[6u + 2u * r + 1u]) + 1u;
+                        if (val != 0) {
+                            const uint32_t c0 = 2u * t + s;
+                            const uint32_t c1 = 2u * (t + rlen - 1u) + s + 1u;
+                            for (uint32_t k = 0; k < K; ++k) {
+                                const int64_t* pk = P + size_t(k) * pstride;
+                                row_dot[k] += val * (pk[c1] - pk[c0]);
+                            }
+                        }
+                        t += rlen;
+                    }
+                }
+                for (uint32_t i = 0; i < num_rows; ++i) {
+                    int64_t* yrow = Y + size_t(first_row + i) * K;
+                    for (uint32_t k = 0; k < K; ++k) yrow[k] += row_dot[k];
+                }
+            } else {
+                // General exact path for arbitrary shapes/alignments
+                for (uint32_t base = 0; base < plen_s; base += per) {
+                    uint32_t off = 0;
+                    for (uint32_t r = 0; r < nruns; ++r) {
+                        const int64_t val = int64_t(signed_byte(src[6u + 2u * r]));
+                        const uint32_t rlen = uint32_t(src[6u + 2u * r + 1u]) + 1u;
+                        const uint32_t t0 = base + off;
+                        const uint32_t t1 = std::min(plen_s, t0 + rlen);
+                        if (val != 0 && t0 < t1) {
+                            add_plane_interval(s, t0, t1, val, page_start, cols,
+                                               prefix_even, prefix_odd, K, Y);
+                        }
+                        off += rlen;
+                        if (t1 == plen_s) break;
+                    }
+                }
+            }
+
+            // Apply sparse exceptions relative to periodic template
+            const uint32_t exc_base = 6u + 2u * nruns;
+            for (uint32_t e = 0; e < nnz_exc; ++e) {
+                const uint32_t idx = gno_wire::get_u16(src + exc_base + 3u * e);
+                if (idx >= plen_s) return false;
+                const int64_t delta = int64_t(signed_byte(src[exc_base + 3u * e + 2u])) -
+                                      int64_t(signed_byte(tmpl[idx % per]));
+                if (delta == 0) continue;
+                const uint64_t gpos = page_start + uint64_t(2u * idx + s);
+                const uint32_t r = uint32_t(gpos / cols);
+                const uint32_t c = uint32_t(gpos % cols);
+                int64_t* yrow = Y + size_t(r) * K;
+                const uint8_t* xrow = X + size_t(c) * K;
+                for (uint32_t k = 0; k < K; ++k) yrow[k] += delta * int64_t(signed_byte(xrow[k]));
+            }
+            return true;
+        }
+        case kBpModeRaw: {
+            if (src_len != plen_s) return false;
+            for (uint32_t idx = 0; idx < plen_s; ++idx) {
+                const int64_t a = int64_t(signed_byte(src[idx]));
+                if (a == 0) continue;
+                const uint64_t gpos = page_start + uint64_t(2u * idx + s);
+                const uint32_t r = uint32_t(gpos / cols);
+                const uint32_t c = uint32_t(gpos % cols);
+                int64_t* yrow = Y + size_t(r) * K;
+                const uint8_t* xrow = X + size_t(c) * K;
+                for (uint32_t k = 0; k < K; ++k) yrow[k] += a * int64_t(signed_byte(xrow[k]));
+            }
+            return true;
+        }
+        default:
+            return false;
+    }
+}
+
+} // namespace detail
+
+inline bool encode_byte_plane_direct(const uint8_t* src, uint32_t len, std::vector<uint8_t>& out) {
+    out.clear();
+    if (!src || len < 4u || len > kGnoPageSize) return false;
+    const uint32_t n0 = (len + 1u) / 2u;
+    const uint32_t n1 = len / 2u;
+    std::array<uint8_t, (kGnoPageSize + 1u) / 2u> p0{}, p1{};
+    for (uint32_t i = 0; i < len; ++i) {
+        if ((i & 1u) == 0u) p0[i >> 1] = src[i];
+        else p1[i >> 1] = src[i];
+    }
+    uint8_t m0 = kBpModeRaw, m1 = kBpModeRaw;
+    std::vector<uint8_t> b0, b1;
+    detail::encode_single_plane(p0.data(), n0, m0, b0);
+    detail::encode_single_plane(p1.data(), n1, m1, b1);
+    const uint32_t total = 4u + uint32_t(b0.size()) + uint32_t(b1.size());
+    if (total >= len) return false;
+    out.resize(total);
+    out[0] = m0;
+    out[1] = m1;
+    gno_wire::put_u16(out.data() + 2u, uint16_t(b0.size()));
+    std::memcpy(out.data() + 4u, b0.data(), b0.size());
+    std::memcpy(out.data() + 4u + b0.size(), b1.data(), b1.size());
+    return true;
+}
+
+inline bool decode_byte_plane_direct(const uint8_t* src, uint32_t src_len,
+                                     uint8_t* out, uint32_t expected_len) {
+    if (!src || !out || src_len < 4u || expected_len < 4u || expected_len > kGnoPageSize) return false;
+    const uint8_t m0 = src[0];
+    const uint8_t m1 = src[1];
+    const uint32_t sz0 = gno_wire::get_u16(src + 2u);
+    if (4u + sz0 > src_len) return false;
+    const uint32_t sz1 = src_len - 4u - sz0;
+    const uint32_t n0 = (expected_len + 1u) / 2u;
+    const uint32_t n1 = expected_len / 2u;
+    std::array<uint8_t, (kGnoPageSize + 1u) / 2u> p0{}, p1{};
+    if (!detail::decode_single_plane(m0, src + 4u, sz0, p0.data(), n0)) return false;
+    if (!detail::decode_single_plane(m1, src + 4u + sz0, sz1, p1.data(), n1)) return false;
+    for (uint32_t i = 0; i < expected_len; ++i) {
+        out[i] = ((i & 1u) == 0u) ? p0[i >> 1] : p1[i >> 1];
+    }
+    return true;
+}
+
+inline bool direct_gemm_byte_plane_direct(const uint8_t* src, uint32_t src_len,
+                                          uint64_t page_start, uint32_t page_len,
+                                          uint32_t cols, const int64_t* prefix_even,
+                                          const int64_t* prefix_odd, const uint8_t* X,
+                                          uint32_t K, int64_t* Y) noexcept {
+    if (!src || src_len < 4u || page_len < 4u || page_len > kGnoPageSize) return false;
+    const uint8_t m0 = src[0];
+    const uint8_t m1 = src[1];
+    const uint32_t sz0 = gno_wire::get_u16(src + 2u);
+    if (4u + sz0 > src_len) return false;
+    const uint32_t sz1 = src_len - 4u - sz0;
+    const uint32_t n0 = (page_len + 1u) / 2u;
+    const uint32_t n1 = page_len / 2u;
+    if (!detail::direct_gemm_single_plane(0u, m0, src + 4u, sz0, n0, page_start, page_len,
+                                          cols, prefix_even, prefix_odd, X, K, Y)) {
+        return false;
+    }
+    return detail::direct_gemm_single_plane(1u, m1, src + 4u + sz0, sz1, n1, page_start, page_len,
+                                            cols, prefix_even, prefix_odd, X, K, Y);
+}
+
 } // namespace gno_hybrid
 } // namespace nse
