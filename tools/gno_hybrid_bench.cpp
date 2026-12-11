@@ -1,4 +1,4 @@
-#include "nse/gno_cvas.h"
+#include "nse/gno_delta_journal.h"
 #include "nse/train.h"
 #include <algorithm>
 #include <array>
@@ -223,6 +223,7 @@ std::string dominant_codec(const nse::GnoCvasAdapter::CodecSummary& cs) {
         {"Neural", cs.neural_pages},
         {"LowRank", cs.lowrank_pages},
         {"Sparse", cs.sparse_pages},
+        {"BytePlaneDir", cs.byte_plane_direct_pages},
         {"BytePlaneLz", cs.byte_plane_lz_pages},
         {"BlockLz", cs.block_lz_pages},
         {"Raw", cs.raw_pages}
@@ -310,7 +311,10 @@ int main(int argc, char** argv) {
             const double tlb_hit_rate = tlb_total ? double(tel_k1.tlb_hits) / double(tlb_total) : 0.0;
             const uint32_t direct_tiles_per_q = uint32_t(tel_k1.direct_tiles_executed / cs.repeat_queries);
 
-            // CoW updates + sliding compaction
+            // CoW updates + persistent delta journal + sliding compaction
+            nse::gno_journal::GnoDeltaJournal journal;
+            const size_t journal_ckpt_bytes = journal.append_checkpoint(hyb_adapter, h, 0, 1u);
+            size_t journal_delta_bytes = 0;
             std::vector<uint8_t> cur_plain = cs.plain;
             for (uint32_t u = 0; u < cs.cow_updates; ++u) {
                 const uint32_t pidx = (u * 3u) % num_pages;
@@ -320,8 +324,10 @@ int main(int argc, char** argv) {
                                          cur_plain.begin() + size_t(pidx) * nse::kPageSize + plen);
                 mod[u % plen] ^= 0x15u;
                 (void)hyb_adapter.update_page_cow(h, 0, pidx, mod);
+                journal_delta_bytes += journal.append_cow_delta(hyb_adapter, h, 0, 1u, pidx);
                 std::copy(mod.begin(), mod.end(), cur_plain.begin() + size_t(pidx) * nse::kPageSize);
             }
+            const size_t journal_compacted_bytes = journal.compact();
             (void)hyb_adapter.compact_arena();
             const double frag_after = hyb_adapter.arena_stats().external_fragmentation_ratio();
 
@@ -373,6 +379,9 @@ int main(int argc, char** argv) {
                       << ",\"cpu_hyb_k8_ms\":" << hyb_k8_ms
                       << ",\"cpu_k8_speedup\":" << (dense_k8_ms / std::max(1e-6, hyb_k8_ms))
                       << ",\"gpu_sim_16m_spd\":" << sim_16m.speedup_cvas_async_vs_raw_sync
+                      << ",\"journal_ckpt_bytes\":" << journal_ckpt_bytes
+                      << ",\"journal_delta_bytes\":" << journal_delta_bytes
+                      << ",\"journal_compacted_bytes\":" << journal_compacted_bytes
                       << "}\n";
 
             hyb_adapter.retire_object(h, 0);

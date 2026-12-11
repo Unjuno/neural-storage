@@ -179,3 +179,14 @@ python3 tools/phase_d_hybrid_eval.py ./build/nse_gno_hybrid_bench .
 ```
 
 See [Hybrid Multi-Codec CVAS report](docs/gno-hybrid-cvas.md) and [reproducible results](docs/gno-hybrid-results.json).
+
+### Direct Stride-2 `BytePlaneDirect` GEMM & Page-Granular CVAS Delta Journal (Phase A/C/D)
+
+`include/nse/gno_hybrid_codec.h` (`kGnoCodecBytePlaneDirect = 6`) adds direct zero-decode batched GEMM on stride-2 byte-plane pages (BF16/FP16) using even/odd input prefix sums, `GnoCvasAdapter` adds a zero-copy admitted raw fast path with configurable `set_verify_crc_on_compute(bool)` (default `false` for privately owned immutable arena compute; admission, CoW, and `read_range` always verify CRC-32), and `include/nse/gno_delta_journal.h` adds a crash-safe, little-endian page-granular `Checkpoint` + `CowPageDelta` journal with `compact()`.
+
+```sh
+./build/nse_gno_byteplane_journal_tests
+python3 tools/phase_d_hybrid_eval.py ./build/nse_gno_hybrid_bench .
+```
+
+See [BytePlaneDirect & CVAS Delta Journal report](docs/gno-byteplane-journal.md) and [reproducible results](docs/gno-hybrid-results.json).
