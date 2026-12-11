@@ -258,9 +258,9 @@ All 27 CTest suites (24 existing + `nse_direct_gemm_tests` + `nse_page_cow_dedup
 
 | Configuration | CMake Flags | Result | Wall Time |
 |---|---|---|---:|
-| Release | `-DCMAKE_BUILD_TYPE=Release` | **27/27 PASS** | 64.29 s |
-| Debug | `-DCMAKE_BUILD_TYPE=Debug` | **27/27 PASS** | 169.36 s |
-| Debug + ASan/UBSan | `-DCMAKE_BUILD_TYPE=Debug -fsanitize=address,undefined` | **27/27 PASS** | 420.34 s |
+| Release | `-DCMAKE_BUILD_TYPE=Release` | **27/27 PASS** | 50.02 s |
+| Debug | `-DCMAKE_BUILD_TYPE=Debug` | **27/27 PASS** | 186.88 s |
+| Debug + ASan/UBSan | `-DCMAKE_BUILD_TYPE=Debug -fsanitize=address,undefined` | **27/27 PASS** | 251.31 s |
 
 ### Reproduction Commands
 
@@ -277,3 +277,62 @@ ctest --test-dir build-asan -j 2 --output-on-failure
 # 2. Reproduce multi-dataset benchmark + GPU GEMM sensitivity simulation
 python3 tools/rd_benchmark.py ./build-rel/nse_rd_eval docs/phase-abc-results.json
 ```
+
+---
+
+## 7. Cycle 6: Cross-Page Shared Static Huffman (Phase B.6), GPU Zero-Spill Staging & `ComputeRoute::PageFused` (Phase C.5)
+
+### 7.1 Falsifiable Hypotheses (H10 & H11)
+
+#### H10 — Phase B.6 Cross-Page Shared Static Huffman + GPU Zero-Spill `BlockLzDecodeScratch`
+- **H (Falsifiable Hypothesis)**: Packing 3 × 128 B nibble-packed 11-bit Canonical Huffman length tables + 16 B magic/version/valid_mask/CRC32 header (= 400 B exact) into the existing unused `Model::w[8][25]` slot of `kBlockLzModel = 2` (zero wire-format or ABI change, 100% backward compatible with `.nse` v1–v5 and legacy all-zero `kBlockLzModel`) will reduce total stored bytes by $\ge 15\%$ on multi-page FP16/BF16 tensors and OS metadata and beat `LZ4` on real C++/Markdown files, while replacing 16 KiB per-thread stack arrays with a 12 KiB `BlockLzDecodeScratch` in `__shared__` eliminates per-thread local-memory spill in `src/compute_cuda.cu`.
+- **T (Minimal Verification)**: 11 held-out datasets in `tools/rd_benchmark.py` (`docs/phase-abc-results.json`), `test_cycle6_shared_huff_and_zero_spill` (positive roundtrip, parity with legacy `uint16_t* lut_scratch` overload, fail-closed rejection of corrupted magic/CRC, conflicting `sub_flags`, and `0xE0` without valid shared model), and full 81/81 CTest matrix (Release, Debug, Debug+ASan/UBSan).
+- **D (Decision)**: **PASS** — `tensor_fp16_64k` dropped **-26.7%** vs Cycle 5 (`6,005 → 4,399 B`, **14.90× lossless**, **8.38× smaller than Zstd -3**), `tensor_bf16_64k` dropped **-28.0%** (`4,349 → 3,130 B`, **20.94× lossless**, **3.34× smaller than Zstd -3**), `os_page_metadata_64k` dropped **-22.0%** (`5,083 → 3,965 B`, beating `DEFLATE 4K` by **47.5%**), `real_cpp_archive` dropped **-15.1%** (`12,012 → 10,196 B`, beating `LZ4` by **11.5%**), `real_doc_direct_compute` dropped **-9.2%** (`16,998 → 15,435 B`, beating `LZ4` by **14.4%**), and `nn_weights_int8_64k` / `lowrank_r4_int8_64k` / `sparse_95_int8_64k` all beat `DEFLATE 4K`. Zero regression on `random_incompressible_64k` (`65,984 B`).
+- **C (Counter-Hypothesis / Observed Trade-off)**: Independent cross-object clone deduplication (`dedup_saved_B` when `create_bytes` is called on a 1-byte-modified copy) dropped to `0 B` on `os_page_metadata_64k` and `real_doc_direct_compute` (and `163 B` on `tensor_fp16_64k`), because `train_block_lz_shared_model` samples page 0 with unquantized frequencies; a 1-byte flip in page 0 can shift a canonical code length, changing compressed bitstreams of unmodified pages. **Intra-object `PagePool` CoW (`paged_pinned_arena_B`) is unaffected** and still saves **58.4%** (`7,930 → 3,296 B`) on `os_page_metadata_64k` and **45.7%** (`30,980 → 16,812 B`) on `real_doc_direct_compute` because `write()` reuses the object's frozen `Model`. Cycle 7 target: log-quantized frequency binning / pooled `BLSH` model reuse.
+- **U (Uncertainty)**: GPU zero-spill occupancy and local-memory traffic reduction are analytical models (no physical CUDA GPU in CI); real hardware L1/SMEM bank-conflict effects remain unmeasured.
+
+#### H11 — Phase C.5 `ComputeRoute::PageFused` Zero-$O(MN)$ Streaming Batched GEMM
+- **H (Falsifiable Hypothesis)**: Adding opt-in `ComputeRoute::PageFused` (`DispatchOptions::allow_page_fused = false`, `StorageOptions::enable_page_fused_compute = false` by default for 100% legacy compatibility) with early dictionary abort during `prepare()` will execute exact signed INT8×INT8→INT64 batched GEMM ($K \ge 1$) under sub-$O(MN)$ working-set budgets with `materialized_dense() == false`, cutting matrix-resident working-set memory by $\ge 6\times$ on compressed tensors/metadata while preserving exact oracle parity.
+- **T (Minimal Verification)**: `test_cycle6_page_fused_gemm` ($256\times 256$ across $K \in \{1, 4, 16, 32\}$ + odd non-page-aligned $137\times 191, K=7$) and `tools/rd_eval --page-fused` across 5 benchmark datasets (`docs/phase-abc-results.json`, `page_fused_cpu`).
+- **D (Decision)**: **PASS** — `PageFused` cut matrix-resident working-set memory by **40.59×** on `tensor_bf16_64k` (`129,632 → 3,194 B`), **16.29×** on `os_page_metadata_64k` (`65,632 → 4,029 B`), **14.71×** on `tensor_fp16_64k` (`65,632 → 4,463 B`), **6.83×** on `sparse_95_int8_64k` (`65,632 → 9,605 B`), and **1.42×** on `nn_weights_int8_64k` (`65,632 → 46,223 B`), with 0 B dense materialization and exact INT64 oracle parity.
+- **C (Counter-Hypothesis / Trade-off)**: On CPU, `PageFused` incurs a **1.74×–2.01×** hot latency overhead (~1.0 ms for 16-page decode at $K=32$) relative to pre-expanded `Dense`/`Dictionary` when RAM is unconstrained, and `dispatch.h` currently only activates `PageFused` under tight `max_working_bytes` budgets (not purely on HBM bandwidth optimality).
+- **U (Uncertainty)**: CPU latency numbers are single-threaded host timings; GPU `page_shared_kernel` currently supports $K=1$ and writes two-pass `partials`, capping modeled GPU HBM traffic break-even at $K^* \approx 13.5$ for $N=256$ until single-pass batched GPU fusion is implemented (Cycle 7 Rank 1).
+
+### 7.2 Cycle 6 Multi-Dataset Compression Progression (Real CPU Measurements, Bytes)
+
+| Dataset | Raw | Zstd -3 | LZ4 | DEFLATE 4K | Cycle 5 NSE | **Cycle 6 NSE** | vs Cycle 5 | vs DEFLATE 4K / Zstd -3 |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `tensor_bf16_64k` | 65,536 | 10,441 | 16,794 | 9,290 | 4,349 | **3,130** | **-28.0%** | **3.34× smaller than Zstd -3** (20.94× lossless) |
+| `tensor_fp16_64k` | 65,536 | 36,871 | 46,385 | 31,435 | 6,005 | **4,399** | **-26.7%** | **8.38× smaller than Zstd -3** (14.90× lossless) |
+| `os_page_metadata_64k` | 65,536 | 3,475 | 14,305 | 7,554 | 5,083 | **3,965** | **-22.0%** | **-47.5% vs DEFLATE 4K** |
+| `real_cpp_archive` | 29,299 | 7,677 | 11,519 | 9,696 | 12,012 | **10,196** | **-15.1%** | **-11.5% vs LZ4** (+5.2% vs DEFLATE 4K) |
+| `real_doc_direct_compute` | 30,879 | 12,560 | 18,033 | 14,690 | 16,998 | **15,435** | **-9.2%** | **-14.4% vs LZ4** (+5.1% vs DEFLATE 4K) |
+| `sparse_95_int8_64k` | 65,536 | 8,062 | 14,015 | 9,683 | 10,612 | **9,541** | **-10.1%** | **-1.5% vs DEFLATE 4K** |
+| `nn_weights_int8_64k` | 65,536 | 45,179 | 65,555 | 47,148 | 47,643 | **46,159** | **-3.1%** | **-2.1% vs DEFLATE 4K** (+2.2% vs Zstd -3) |
+| `lowrank_r4_int8_64k` | 65,536 | 54,958 | 65,555 | 55,927 | 57,344 | **55,853** | **-2.6%** | **-0.1% vs DEFLATE 4K** (+1.6% vs Zstd -3) |
+| `structured_ramp_64k` | 65,536 | 280 | 541 | 5,296 | 849 | **849** | 0.0% | -84.0% vs DEFLATE 4K |
+| `mixed_1rand_15ramp_64k` | 65,536 | 4,377 | 4,638 | 9,077 | 4,945 | **4,945** | 0.0% | -45.5% vs DEFLATE 4K |
+| `random_incompressible_64k` | 65,536 | 65,549 | 65,555 | 65,792 | 65,984 | **65,984** | 0.0% | 0% regression |
+
+### 7.3 Phase C.5 `ComputeRoute::PageFused` Working-Set & Latency Benchmark (Real CPU Measurements, $256 \times 256, K=32$)
+
+| Dataset | Unconstrained Route & Matrix WB | `PageFused` Matrix WB (0 B Dense) | Matrix WB Reduction | Total WB ($+X+Y$) | CPU Hot Latency (`base → pf`) |
+|---|---|---:|---:|---:|---|
+| `tensor_bf16_64k` | `dictionary`: 129,632 B | **3,194 B** | **40.59×** (-97.5%) | 203,360 → 76,922 B (2.64×) | 1.032 → 2.046 ms |
+| `os_page_metadata_64k` | `dense`: 65,632 B | **4,029 B** | **16.29×** (-93.9%) | 139,360 → 77,757 B (1.79×) | 1.050 → 2.019 ms |
+| `tensor_fp16_64k` | `dense`: 65,632 B | **4,463 B** | **14.71×** (-93.2%) | 139,360 → 78,191 B (1.78×) | 1.204 → 2.092 ms |
+| `sparse_95_int8_64k` | `dense`: 65,632 B | **9,605 B** | **6.83×** (-85.4%) | 139,360 → 83,333 B (1.67×) | 1.050 → 2.112 ms |
+| `nn_weights_int8_64k` | `dense`: 65,632 B | **46,223 B** | **1.42×** (-29.6%) | 139,360 → 119,951 B (1.16×) | 4.064 → 2.003 ms |
+
+### 7.4 Analytical GPU Zero-Spill CTA Occupancy & Cycle 7 Candidates (Hypothetical GPU Model)
+
+> **Explicit disclaimer:** Analytical GPU figures below are derived from `src/compute_cuda.cu`, `include/nse/block_lz.h`, and `include/nse/simulate.h` under 64-bit CUDA LP64 ABI and standard Ampere/Hopper SM limits — **not** physical GPU measurements.
+
+- **Exact Static `__shared__` Budget (`src/compute_cuda.cu`, `Threads = 128`)**: `blz_scratch` (12,288 B) + `tile` (4,096 B) + `crc_parts` (512 B) + `heads[8]` (352 B) + `access` + `ok` (52 B) = **17,300 B** (17.00 KiB @ 128 B granularity) for `page_shared_kernel`/`unpack_kernel`, and **18,324 B** (18.00 KiB) for `fused_kernel`.
+- **Theoretical Active CTAs/SM**: **5 CTAs/SM** (41.7% warp occupancy) on 100 KiB SMEM/SM, **9 CTAs/SM** (56.2%) on 164 KiB SMEM/SM, and **13 CTAs/SM** (81.2% for `page_shared`) / **12 CTAs/SM** (75.0% for `fused`) on 228 KiB SMEM/SM.
+- **Local-Memory Spill Eliminated**: Removes $128 \times 16\text{ KiB} = 2.0\text{ MiB/CTA}$ of per-thread CUDA local-memory stack reservation and $\sim 24\text{--}36\text{ KiB}$ of per-page L1/HBM spill traffic (**0 B local-memory spill**).
+- **Analytical `PageFused` HBM Traffic Break-Even**: Under two-pass `partials` (`simulate_gemm`), $K^*(\rho) \approx \frac{N}{16}(0.896 - \rho)$ ($\approx 13.5$ for $N=256$). Eliminating two-pass `partials` for page-contained rows removes the $16 P_{\text{parts}} K$ round-trip, raising $K^*$ to $\infty$ whenever $\rho < 0.896$.
+- **Top 3 Ranked Cycle 7 Candidates**:
+  1. **Single-Pass Batched-$K$ `page_shared_kernel`** for page-contained rows (eliminates $16 P_{\text{parts}} K$ HBM round-trip and second kernel launch).
+  2. **Edit-Invariant Shared Huffman Training + Pooled `BLSH` Model Reuse** (restores $>85\%$ cross-object `dedup_saved_B` on `os_page_metadata_64k` and `real_doc_direct_compute` at $<1\%$ rate cost).
+  3. **Warp-Parallel Block-LZ Inverse-Transform / 3-Stream Huffman Decode & $\rho$-Aware `PageFused` Dispatch**.
