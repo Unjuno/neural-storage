@@ -212,3 +212,14 @@ python3 tools/phase_d_hybrid_eval.py ./build/nse_gno_hybrid_bench .
 ```
 
 See [Cross-ASID Page Dedup & PreparedGemmInput Reuse report](docs/gno-dedup-input-reuse.md) and [reproducible results](docs/gno-hybrid-results.json).
+
+### Lazy `PreparedGemmInput` Plane Materialization, Shared-Basis `ExactLowRank` `V * X` Cache & K-Tiled `BytePlaneDirect` GEMM (Phase C.2)
+
+`include/nse/gno_cvas.h` refactors `PreparedGemmInput` so `prepare_gemm_input` performs zero prefix-sum work upfront and lazily materializes only the prefix planes actually touched (`full` for `Neural`, stride-2 for `BytePlaneDirect`, stride-4 for `BytePlaneDirect4`, and 0 planes for `ExactLowRankPage`/`SparsePage`/`BlockLz`/`Raw`), while adding a zero-collision shared-basis `ExactLowRank` `V * X` projection cache (`lowrank_vx_cache`, keyed by `(rank, cols, denom, raw_denom, crc32(V))` + exact `V` equality) with `lowrank_vx_hits` / `lowrank_vx_misses` telemetry. `include/nse/gno_hybrid_codec.h` adds compiler-vectorizable `K = 8`-blocked inner accumulation helpers in `BytePlaneDirect` and `BytePlaneDirect4` preserving exact `int32_t`/`int64_t` parity.
+
+```sh
+./build/nse_gno_lazy_prepared_lowrank_tests
+python3 tools/phase_d_hybrid_eval.py ./build/nse_gno_hybrid_bench .
+```
+
+See [Lazy PreparedGemmInput & Shared-Basis LowRank Reuse report](docs/gno-lazy-prepared-lowrank.md) and [reproducible results](docs/gno-hybrid-results.json).
