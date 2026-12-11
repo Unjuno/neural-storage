@@ -217,12 +217,51 @@ WorkloadCase make_frequent_update_case() {
     return {"frequent_update_trace", rows, cols, 32, 5, plain, {m}, {nse::kCoordinateModel}};
 }
 
+WorkloadCase make_fp32_stride4_case() {
+    const uint32_t rows = 256, cols = 512; // 131,072 B = 32,768 FP32 elements
+    std::vector<uint8_t> plain(size_t(rows) * cols, 0);
+    std::mt19937 rng(5505);
+    for (size_t i = 0; i < plain.size(); i += 4) {
+        const uint32_t elem = uint32_t(i >> 2);
+        // Little-endian IEEE-754 FP32 tensor (TF32/quantized-style mantissa + clustered exponent/sign)
+        plain[i + 0] = ((rng() % 32) == 0) ? uint8_t(1u + (rng() % 15u)) : 0x00u; // low mantissa (sparse)
+        plain[i + 1] = uint8_t(((elem >> 2) & 0x07u) << 4);                        // mid mantissa (periodic)
+        plain[i + 2] = uint8_t(0x80u | ((elem & 0x1Fu) << 2));                     // high mantissa + exp LSB (periodic)
+        plain[i + 3] = ((rng() % 16) == 0) ? 0xBFu : 0x3Fu;                        // sign + exponent (modal)
+    }
+    nse::CoordinateTrainer ct;
+    for (size_t off = 0; off < 4 * nse::kPageSize; off += nse::kPageSize) {
+        ct.add(off, plain.data() + off, nse::kPageSize);
+    }
+    return {"nn_tensor_fp32_bytes", rows, cols, 4, 5, plain, {ct.fit()}, {nse::kCoordinateModel}};
+}
+
+WorkloadCase make_os_int32_pt_case() {
+    const uint32_t rows = 256, cols = 512; // 131,072 B = 32,768 32-bit OS PTEs
+    std::vector<uint8_t> plain(size_t(rows) * cols, 0);
+    std::mt19937 rng(6606);
+    for (size_t i = 0; i < plain.size(); i += 4) {
+        const uint32_t pte_idx = uint32_t(i >> 2);
+        // Little-endian 32-bit OS page-table / metadata entries
+        plain[i + 0] = uint8_t((pte_idx & 0x3Fu) << 2);                            // low PFN / offset (periodic 64)
+        plain[i + 1] = uint8_t(((pte_idx >> 6) & 0x03u) * 0x11u);                  // mid PFN region (RLE/periodic)
+        plain[i + 2] = ((rng() % 24) == 0) ? 0x03u : 0x01u;                        // ASID / CoW shared flags (sparse)
+        plain[i + 3] = ((rng() % 32) == 0) ? 0x83u : 0x80u;                        // Present + RO/RW protection (sparse)
+    }
+    nse::CoordinateTrainer ct;
+    for (size_t off = 0; off < 4 * nse::kPageSize; off += nse::kPageSize) {
+        ct.add(off, plain.data() + off, nse::kPageSize);
+    }
+    return {"os_int32_page_table", rows, cols, 16, 5, plain, {ct.fit()}, {nse::kCoordinateModel}};
+}
+
 std::string dominant_codec(const nse::GnoCvasAdapter::CodecSummary& cs) {
     struct Entry { const char* name; uint32_t cnt; };
     const Entry arr[] = {
         {"Neural", cs.neural_pages},
         {"LowRank", cs.lowrank_pages},
         {"Sparse", cs.sparse_pages},
+        {"BytePlaneDir4", cs.byte_plane_direct4_pages},
         {"BytePlaneDir", cs.byte_plane_direct_pages},
         {"BytePlaneLz", cs.byte_plane_lz_pages},
         {"BlockLz", cs.block_lz_pages},
@@ -253,6 +292,8 @@ int main(int argc, char** argv) {
         cases.push_back(make_structured_affine_case());
         cases.push_back(make_random_case());
         cases.push_back(make_frequent_update_case());
+        cases.push_back(make_fp32_stride4_case());
+        cases.push_back(make_os_int32_pt_case());
 
         for (const auto& cs : cases) {
             if (!dump_dir.empty()) {

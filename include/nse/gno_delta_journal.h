@@ -8,6 +8,13 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#if defined(__unix__) || defined(__APPLE__)
+#include <cerrno>
+#include <cstdio>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace nse {
 
@@ -131,7 +138,7 @@ inline std::vector<uint8_t> encode_checkpoint_payload(const GnoCvasAdapter::Expo
     for (size_t m = 0; m < snap.models.size(); ++m) {
         append_u8(p, snap.types[m]);
         for (int b = 0; b < 8; ++b) {
-            for (int f = 0; f < kFeatures; ++f) {
+            for (uint32_t f = 0; f < kFeatures; ++f) {
                 append_u16(p, uint16_t(snap.models[m].w[b][f]));
             }
         }
@@ -175,7 +182,7 @@ inline bool decode_checkpoint_payload(const uint8_t* data, size_t size, uint32_t
     for (uint32_t m = 0; m < nmodels; ++m) {
         if (!r.read_u8(out.types[m])) return false;
         for (int b = 0; b < 8; ++b) {
-            for (int f = 0; f < kFeatures; ++f) {
+            for (uint32_t f = 0; f < kFeatures; ++f) {
                 uint16_t wv = 0;
                 if (!r.read_u16(wv)) return false;
                 out.models[m].w[b][f] = int16_t(wv);
@@ -439,6 +446,260 @@ private:
 
     std::vector<uint8_t> log_;
 };
+
+#if defined(__unix__) || defined(__APPLE__)
+namespace posix_io {
+
+inline void write_all(int fd, const uint8_t* data, size_t len) {
+    size_t written = 0;
+    while (written < len) {
+        const ssize_t n = ::write(fd, data + written, len - written);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            throw std::runtime_error(std::string("FileDeltaJournal: write failed: ") + std::strerror(errno));
+        }
+        written += size_t(n);
+    }
+}
+
+inline void read_all_from_start(int fd, std::vector<uint8_t>& out) {
+    struct stat st{};
+    if (::fstat(fd, &st) != 0) {
+        throw std::runtime_error(std::string("FileDeltaJournal: fstat failed: ") + std::strerror(errno));
+    }
+    if (::lseek(fd, 0, SEEK_SET) < 0) {
+        throw std::runtime_error(std::string("FileDeltaJournal: lseek failed: ") + std::strerror(errno));
+    }
+    out.clear();
+    if (st.st_size > 0) out.reserve(size_t(st.st_size));
+    uint8_t buf[8192];
+    for (;;) {
+        const ssize_t n = ::read(fd, buf, sizeof(buf));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            throw std::runtime_error(std::string("FileDeltaJournal: read failed: ") + std::strerror(errno));
+        }
+        if (n == 0) break;
+        out.insert(out.end(), buf, buf + size_t(n));
+    }
+}
+
+inline void fsync_fd(int fd) {
+    while (::fsync(fd) != 0) {
+        if (errno == EINTR) continue;
+        throw std::runtime_error(std::string("FileDeltaJournal: fsync failed: ") + std::strerror(errno));
+    }
+}
+
+inline void ftruncate_fd(int fd, off_t length) {
+    while (::ftruncate(fd, length) != 0) {
+        if (errno == EINTR) continue;
+        throw std::runtime_error(std::string("FileDeltaJournal: ftruncate failed: ") + std::strerror(errno));
+    }
+}
+
+inline void fsync_parent_dir(const std::string& file_path) {
+    const size_t slash = file_path.find_last_of('/');
+    const std::string dir = (slash == std::string::npos)
+                                ? "."
+                                : (slash == 0u ? "/" : file_path.substr(0, slash));
+    const int dfd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY);
+    if (dfd < 0) {
+        throw std::runtime_error(std::string("FileDeltaJournal: open parent dir failed: ") + std::strerror(errno));
+    }
+    try {
+        fsync_fd(dfd);
+    } catch (...) {
+        ::close(dfd);
+        throw;
+    }
+    ::close(dfd);
+}
+
+} // namespace posix_io
+
+// ============================================================================
+// Durable POSIX File-Backed CVAS Delta Journal (FileDeltaJournal)
+// - Uses the exact same little-endian GNOJ framed wire format as GnoDeltaJournal.
+// - Every append_checkpoint / append_cow_delta executes write() + fsync().
+// - recover() replays verified records, truncates + fsyncs torn tails on disk,
+//   and fails closed (without truncation or publication) on interior corruption.
+// - compact() writes fresh checkpoints to a sibling temp file, fsyncs tmp_fd,
+//   atomically rename()s over the journal path, fsyncs the parent directory,
+//   and reopens the journal descriptor on the new inode.
+// ============================================================================
+class FileDeltaJournal {
+public:
+    FileDeltaJournal() = default;
+    ~FileDeltaJournal() { close(); }
+
+    FileDeltaJournal(const FileDeltaJournal&) = delete;
+    FileDeltaJournal& operator=(const FileDeltaJournal&) = delete;
+
+    FileDeltaJournal(FileDeltaJournal&& o) noexcept : path_(std::move(o.path_)), fd_(o.fd_) {
+        o.fd_ = -1;
+    }
+    FileDeltaJournal& operator=(FileDeltaJournal&& o) noexcept {
+        if (this != &o) {
+            close();
+            path_ = std::move(o.path_);
+            fd_ = o.fd_;
+            o.fd_ = -1;
+        }
+        return *this;
+    }
+
+    void open_or_create(const std::string& path) {
+        close();
+        const int fd = ::open(path.c_str(), O_RDWR | O_CREAT, 0644);
+        if (fd < 0) {
+            throw std::runtime_error(std::string("FileDeltaJournal: open_or_create failed: ") +
+                                     std::strerror(errno));
+        }
+        if (::lseek(fd, 0, SEEK_END) < 0) {
+            ::close(fd);
+            throw std::runtime_error(std::string("FileDeltaJournal: lseek end failed: ") +
+                                     std::strerror(errno));
+        }
+        path_ = path;
+        fd_ = fd;
+    }
+
+    void close() noexcept {
+        if (fd_ >= 0) {
+            ::close(fd_);
+            fd_ = -1;
+        }
+    }
+
+    bool is_open() const noexcept { return fd_ >= 0; }
+    const std::string& path() const noexcept { return path_; }
+
+    size_t size_bytes() const {
+        ensure_open();
+        struct stat st{};
+        if (::fstat(fd_, &st) != 0) {
+            throw std::runtime_error(std::string("FileDeltaJournal: fstat failed: ") +
+                                     std::strerror(errno));
+        }
+        return st.st_size > 0 ? size_t(st.st_size) : 0u;
+    }
+
+    size_t append_checkpoint(const GnoCvasAdapter& adapter, GnoHandle h, uint32_t asid,
+                             uint32_t object_tag) {
+        ensure_open();
+        const auto snap = adapter.export_snapshot(h, asid);
+        const auto payload = wire::encode_checkpoint_payload(snap);
+        std::vector<uint8_t> rec;
+        wire::append_framed_record(rec, kRecordCheckpoint, object_tag, snap.content_version, payload);
+        append_and_sync(rec);
+        return rec.size();
+    }
+
+    size_t append_cow_delta(const GnoCvasAdapter& adapter, GnoHandle h, uint32_t asid,
+                            uint32_t object_tag, uint32_t page_idx) {
+        ensure_open();
+        const auto page = adapter.export_page(h, asid, page_idx);
+        const uint32_t ver = adapter.object_version(h, asid);
+        const auto payload = wire::encode_cow_delta_payload(page_idx, page);
+        std::vector<uint8_t> rec;
+        wire::append_framed_record(rec, kRecordCowDelta, object_tag, ver, payload);
+        append_and_sync(rec);
+        return rec.size();
+    }
+
+    JournalRecoveryStats recover(GnoCvasAdapter& adapter) {
+        ensure_open();
+        GnoDeltaJournal mem;
+        posix_io::read_all_from_start(fd_, mem.mutable_bytes());
+        const auto stats = mem.replay_into(adapter);
+        if (stats.repaired_torn_tail) {
+            posix_io::ftruncate_fd(fd_, off_t(stats.valid_bytes));
+            posix_io::fsync_fd(fd_);
+        }
+        if (::lseek(fd_, 0, SEEK_END) < 0) {
+            throw std::runtime_error(std::string("FileDeltaJournal: lseek end failed: ") +
+                                     std::strerror(errno));
+        }
+        return stats;
+    }
+
+    size_t compact(uint64_t replay_arena_capacity = (16ULL << 20)) {
+        ensure_open();
+        GnoDeltaJournal mem;
+        posix_io::read_all_from_start(fd_, mem.mutable_bytes());
+        (void)replay_arena_capacity;
+        const size_t compacted_bytes = mem.compact();
+
+        const std::string tmp_path = path_ + ".compact.tmp";
+        const int tmp_fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (tmp_fd < 0) {
+            throw std::runtime_error(std::string("FileDeltaJournal: open temp file failed: ") +
+                                     std::strerror(errno));
+        }
+        try {
+            if (!mem.bytes().empty()) {
+                posix_io::write_all(tmp_fd, mem.bytes().data(), mem.bytes().size());
+            }
+            posix_io::fsync_fd(tmp_fd);
+        } catch (...) {
+            ::close(tmp_fd);
+            std::remove(tmp_path.c_str());
+            throw;
+        }
+        if (::close(tmp_fd) != 0) {
+            std::remove(tmp_path.c_str());
+            throw std::runtime_error(std::string("FileDeltaJournal: close temp file failed: ") +
+                                     std::strerror(errno));
+        }
+        if (::rename(tmp_path.c_str(), path_.c_str()) != 0) {
+            std::remove(tmp_path.c_str());
+            throw std::runtime_error(std::string("FileDeltaJournal: atomic rename failed: ") +
+                                     std::strerror(errno));
+        }
+        posix_io::fsync_parent_dir(path_);
+
+        // Reopen journal descriptor on the newly renamed inode
+        const int new_fd = ::open(path_.c_str(), O_RDWR, 0644);
+        if (new_fd < 0) {
+            throw std::runtime_error(std::string("FileDeltaJournal: reopen after compact failed: ") +
+                                     std::strerror(errno));
+        }
+        if (::lseek(new_fd, 0, SEEK_END) < 0) {
+            ::close(new_fd);
+            throw std::runtime_error(std::string("FileDeltaJournal: lseek end failed: ") +
+                                     std::strerror(errno));
+        }
+        ::close(fd_);
+        fd_ = new_fd;
+        return compacted_bytes;
+    }
+
+    size_t compact(const GnoCvasAdapter& adapter) {
+        const uint64_t cap = std::max<uint64_t>(16ULL << 20, adapter.arena_stats().capacity_bytes);
+        return compact(cap);
+    }
+
+private:
+    void ensure_open() const {
+        if (fd_ < 0) throw std::logic_error("FileDeltaJournal: journal is not open");
+    }
+
+    void append_and_sync(const std::vector<uint8_t>& rec) {
+        if (::lseek(fd_, 0, SEEK_END) < 0) {
+            throw std::runtime_error(std::string("FileDeltaJournal: lseek end failed: ") +
+                                     std::strerror(errno));
+        }
+        if (!rec.empty()) {
+            posix_io::write_all(fd_, rec.data(), rec.size());
+        }
+        posix_io::fsync_fd(fd_);
+    }
+
+    std::string path_;
+    int fd_ = -1;
+};
+#endif
 
 } // namespace gno_journal
 } // namespace nse
