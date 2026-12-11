@@ -2,6 +2,7 @@
 #include "nse/gno_delta_journal.h"
 #include "nse/storage.h"
 #include "nse/structured_compute.h"
+#include "nse/unified_envelope.h"
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -612,6 +613,279 @@ CodecSpeedupRow bench_storage_codec(const std::string& codec_name, const std::ve
     return row;
 }
 
+
+struct EnvelopeMetrics {
+    uint64_t commit_epochs = 2;
+    uint64_t cvas_deltas = 16;
+    uint64_t svc_mutations = 4;
+    double commit_epoch_ms = 0.0;
+    double warm_recover_ms = 0.0;
+    double compact_all_ms = 0.0;
+    double compacted_warm_recover_ms = 0.0;
+    uint64_t cvas_bytes_before = 0;
+    uint64_t cvas_bytes_after = 0;
+    uint64_t svc_bytes_before = 0;
+    uint64_t svc_bytes_after = 0;
+    uint64_t sidecar_bytes = 0;
+    uint64_t manifest_bytes = 0;
+    uint64_t total_bytes_before = 0;
+    uint64_t total_bytes_after = 0;
+    double compaction_shrink_ratio = 0.0;
+    uint64_t cvas_dedup_hits_restored = 0;
+    uint32_t warm_hot_hits = 0;
+    uint32_t warm_total_calls = 0;
+    bool sidecar_degraded = false;
+    bool parity_ok = false;
+};
+
+struct LazyLowRankReuseMetrics {
+    uint32_t tenants = 4;
+    uint32_t rows = 256;
+    uint32_t cols = 256;
+    uint32_t k_cols = 16;
+    uint32_t iters = 20;
+    uint32_t ready_mask_after_prepare = 0;
+    uint32_t ready_mask_after_lowrank = 0;
+    uint64_t lowrank_vx_hits = 0;
+    uint64_t lowrank_vx_misses = 0;
+    double prepare_ms = 0.0;
+    double shared_prep_ms = 0.0;
+    double unshared_prep_ms = 0.0;
+    double speedup = 0.0;
+    bool parity_ok = false;
+};
+
+EnvelopeMetrics bench_unified_envelope(const std::filesystem::path& tmp_dir,
+                                       const std::vector<uint8_t>& fp32_base,
+                                       uint32_t cvas_rows, uint32_t cvas_cols,
+                                       const std::array<std::vector<uint8_t>, 4>& layers,
+                                       uint32_t layer_dim, uint32_t layer_k,
+                                       uint32_t restart_steps) {
+    EnvelopeMetrics m{};
+    m.warm_total_calls = restart_steps * 4u;
+    const auto env_dir = tmp_dir / "unified_envelope_bundle";
+    std::error_code ec;
+    std::filesystem::remove_all(env_dir, ec);
+
+    nse::StorageOptions opts{};
+    opts.arena_bytes = 16ull * 1024 * 1024;
+    opts.max_logical_bytes = 16ull * 1024 * 1024;
+    opts.max_objects = 64;
+    opts.max_grants = 16;
+    opts.max_prepared_cache_bytes = 16ull * 1024 * 1024;
+    opts.selective_cache_invalidation = true;
+    opts.incremental_plan_patching = true;
+    opts.incremental_patch_max_fraction = 0.05;
+
+    const auto cvas_X = make_random_bytes(size_t(cvas_cols) * 8u, 9101);
+    const auto svc_X = make_random_bytes(size_t(layer_dim) * layer_k, 9102);
+
+    std::array<uint64_t, 4> svc_handles{};
+    std::array<std::vector<int64_t>, 4> expected_cvas_y;
+    std::array<std::vector<int64_t>, 4> expected_svc_y;
+
+    {
+        nse::UnifiedStorageEnvelope env;
+        env.open_or_create(env_dir);
+        nse::GnoCvasAdapter cvas(8ull << 20);
+        cvas.set_enable_page_dedup(true);
+        nse::StorageService svc(opts, env.service_journal_path());
+
+        std::array<nse::GnoHandle, 4> ch{};
+        for (uint32_t t = 0; t < 4; ++t) {
+            ch[t] = cvas.admit_hybrid_object(t + 1u, fp32_base, cvas_rows, cvas_cols, nse::kGnoRightsAll);
+            env.append_cvas_checkpoint(cvas, ch[t], t + 1u, t + 1u);
+        }
+        std::array<nse::StorageCapability, 4> caps{};
+        for (uint32_t i = 0; i < 4; ++i) {
+            caps[i] = svc.create(pack_raw_only(layers[i]), layer_dim, layer_dim, 1u);
+            svc_handles[i] = caps[i].handle;
+            (void)run_job(svc.submit_gemm(caps[i], 1u, svc_X, layer_k));
+        }
+
+        const auto tc1 = Clock::now();
+        const auto c1 = env.commit_epoch(cvas, svc);
+        const double commit1_ms = ms_since(tc1);
+
+        // 16 CoW deltas on CVAS + 4 incremental mutations on StorageService
+        const uint32_t num_pages = uint32_t((uint64_t(cvas_rows) * cvas_cols + nse::kGnoPageSize - 1u) /
+                                            nse::kGnoPageSize);
+        for (uint32_t d = 0; d < 4; ++d) {
+            for (uint32_t t = 0; t < 4; ++t) {
+                const uint32_t pidx = (t + d) % num_pages;
+                auto delta_pg = make_fp32_weight_tensor(nse::kGnoPageSize / cvas_cols, cvas_cols,
+                                                        9200u + d * 10u + t);
+                cvas.update_page_cow(ch[t], t + 1u, pidx, delta_pg);
+                env.append_cvas_cow_delta(cvas, ch[t], t + 1u, t + 1u, pidx);
+            }
+        }
+        for (uint32_t i = 0; i < 4; ++i) {
+            std::array<uint8_t, 4> patch = {
+                uint8_t(7 + i), uint8_t(19 + i), uint8_t(31 + i), uint8_t(43 + i)};
+            caps[i] = svc.patch_region(caps[i], 1u, uint64_t(i) * 4u, patch.data(), patch.size());
+        }
+
+        const auto tc2 = Clock::now();
+        const auto c2 = env.commit_epoch(cvas, svc);
+        const double commit2_ms = ms_since(tc2);
+        m.commit_epoch_ms = 0.5 * (commit1_ms + commit2_ms);
+        m.manifest_bytes = c2.manifest_bytes;
+        (void)c1;
+
+        auto prep = cvas.prepare_gemm_input(cvas_X, cvas_cols, 8u);
+        for (uint32_t t = 0; t < 4; ++t) {
+            cvas.submit_gemm_job_prepared(t + 1u, ch[t], prep, expected_cvas_y[t]);
+        }
+        for (uint32_t i = 0; i < 4; ++i) {
+            expected_svc_y[i] = run_job(svc.submit_gemm(caps[i], 1u, svc_X, layer_k));
+        }
+    }
+
+    // Measure uncompacted warm recovery
+    {
+        nse::UnifiedStorageEnvelope env_r;
+        env_r.open_or_create(env_dir);
+        nse::GnoCvasAdapter cvas_r(8ull << 20);
+        cvas_r.set_enable_page_dedup(true);
+        nse::StorageService svc_r(opts);
+
+        const auto tr0 = Clock::now();
+        const auto rec = env_r.recover_all(cvas_r, svc_r);
+        m.warm_recover_ms = ms_since(tr0);
+        m.sidecar_degraded = rec.sidecar_degraded;
+        m.cvas_dedup_hits_restored = cvas_r.telemetry().dedup_hits;
+
+        // Compact all atomically
+        const auto tcmp = Clock::now();
+        const auto cstats = env_r.compact_all(cvas_r, svc_r);
+        m.compact_all_ms = ms_since(tcmp);
+        m.cvas_bytes_before = cstats.cvas_bytes_before;
+        m.cvas_bytes_after = cstats.cvas_bytes_after;
+        m.svc_bytes_before = cstats.svc_bytes_before;
+        m.svc_bytes_after = cstats.svc_bytes_after;
+        m.sidecar_bytes = cstats.sidecar_bytes;
+        m.total_bytes_before = cstats.total_bytes_before;
+        m.total_bytes_after = cstats.total_bytes_after;
+        m.compaction_shrink_ratio =
+            (cstats.total_bytes_after > 0u)
+                ? (double(cstats.total_bytes_before) / double(cstats.total_bytes_after))
+                : 0.0;
+    }
+
+    // Measure compacted warm recovery + verify 100% hot hits & bit-exact parity
+    {
+        nse::UnifiedStorageEnvelope env_c;
+        env_c.open_or_create(env_dir);
+        nse::GnoCvasAdapter cvas_c(8ull << 20);
+        cvas_c.set_enable_page_dedup(true);
+        nse::StorageService svc_c(opts);
+
+        const auto tr1 = Clock::now();
+        const auto rec = env_c.recover_all(cvas_c, svc_c);
+        m.compacted_warm_recover_ms = ms_since(tr1);
+        m.sidecar_degraded = m.sidecar_degraded || rec.sidecar_degraded;
+
+        bool ok = !rec.sidecar_degraded && (rec.recovered_epoch == 3u) &&
+                  (rec.cvas_stats.restored_handles.size() == 4u);
+        auto prep = cvas_c.prepare_gemm_input(cvas_X, cvas_cols, 8u);
+        for (uint32_t t = 0; t < 4; ++t) {
+            std::vector<int64_t> y;
+            cvas_c.submit_gemm_job_prepared(t + 1u, rec.cvas_stats.restored_handles.at(t + 1u), prep, y);
+            if (y != expected_cvas_y[t]) ok = false;
+        }
+        uint32_t hits = 0;
+        for (uint32_t s = 0; s < restart_steps; ++s) {
+            for (uint32_t i = 0; i < 4; ++i) {
+                auto job = svc_c.submit_gemm(svc_c.capability(svc_handles[i], 1u), 1u, svc_X, layer_k);
+                const auto y = run_job(job);
+                if (job->reused_preparation()) ++hits;
+                if (s == 0u && y != expected_svc_y[i]) ok = false;
+            }
+        }
+        m.warm_hot_hits = hits;
+        m.parity_ok = ok && (hits == m.warm_total_calls);
+    }
+
+    return m;
+}
+
+std::vector<uint8_t> make_shared_basis_lowrank(uint32_t rows, uint32_t cols) {
+    std::vector<uint8_t> out(size_t(rows) * cols, 0);
+    for (uint32_t r = 0; r < rows; ++r) {
+        const int u1 = int(r / 16) - 4;
+        const int u2 = int(r % 4) - 2;
+        for (uint32_t c = 0; c < cols; ++c) {
+            const int v1 = int(c / 32) - 4;
+            const int v2 = int(c % 8) - 4;
+            const int val = std::max(-128, std::min(127, u1 * v1 + u2 * v2));
+            out[size_t(r) * cols + c] = uint8_t(val < 0 ? val + 256 : val);
+        }
+    }
+    return out;
+}
+
+LazyLowRankReuseMetrics bench_lazy_prepared_lowrank(uint32_t rows, uint32_t cols,
+                                                    uint32_t k_cols, uint32_t iters) {
+    LazyLowRankReuseMetrics m{};
+    m.tenants = 4;
+    m.rows = rows;
+    m.cols = cols;
+    m.k_cols = k_cols;
+    m.iters = iters;
+
+    const auto lr_base = make_shared_basis_lowrank(rows, cols);
+    const auto X = make_random_bytes(size_t(cols) * k_cols, 9302);
+    const auto oracle = dense_gemm_oracle(lr_base, rows, cols, X, k_cols);
+
+    nse::GnoCvasAdapter cvas(8ull << 20);
+    cvas.set_enable_page_dedup(true);
+    std::array<nse::GnoHandle, 8> handles{};
+    std::array<uint32_t, 8> asids{};
+    for (uint32_t i = 0; i < 8; ++i) {
+        asids[i] = (i % 4u) + 1u;
+        handles[i] = cvas.admit_hybrid_object(asids[i], lr_base, rows, cols, nse::kGnoRightsAll);
+    }
+
+    // Measure prepare_gemm_input (should perform 0 upfront prefix-sum work)
+    const auto tp0 = Clock::now();
+    auto prep = cvas.prepare_gemm_input(X, cols, k_cols);
+    m.prepare_ms = ms_since(tp0);
+    m.ready_mask_after_prepare = prep.ready_mask;
+
+    bool ok = (prep.ready_mask == 0u);
+    std::vector<int64_t> y;
+
+    // Shared PreparedGemmInput across 8 objects (4 tenants x 2 objects; 1 miss + 7 V*X hits!)
+    const auto ts0 = Clock::now();
+    for (uint32_t it = 0; it < iters; ++it) {
+        auto iter_prep = cvas.prepare_gemm_input(X, cols, k_cols);
+        for (uint32_t i = 0; i < 8; ++i) {
+            cvas.submit_gemm_job_prepared(asids[i], handles[i], iter_prep, y);
+            if (it == 0u && y != oracle) ok = false;
+        }
+        if (it == 0u) {
+            m.ready_mask_after_lowrank = iter_prep.ready_mask;
+            m.lowrank_vx_hits = iter_prep.lowrank_vx_hits;
+            m.lowrank_vx_misses = iter_prep.lowrank_vx_misses;
+        }
+    }
+    m.shared_prep_ms = ms_since(ts0) / double(iters);
+
+    // Unshared PreparedGemmInput per object (recomputes V*X 8x)
+    const auto tu0 = Clock::now();
+    for (uint32_t it = 0; it < iters; ++it) {
+        for (uint32_t i = 0; i < 8; ++i) {
+            auto single_prep = cvas.prepare_gemm_input(X, cols, k_cols);
+            cvas.submit_gemm_job_prepared(asids[i], handles[i], single_prep, y);
+        }
+    }
+    m.unshared_prep_ms = ms_since(tu0) / double(iters);
+    m.speedup = (m.shared_prep_ms > 0.0) ? (m.unshared_prep_ms / m.shared_prep_ms) : 0.0;
+    m.parity_ok = ok && (m.lowrank_vx_hits == 7u) && (m.lowrank_vx_misses == 1u) &&
+                  (m.ready_mask_after_lowrank == 0u);
+    return m;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -686,8 +960,15 @@ int main(int argc, char** argv) {
     codec_rows.push_back(bench_storage_codec("ExactLowRank", layers[1], layer_dim, layer_dim, layer_k, codec_iters));
     codec_rows.push_back(bench_storage_codec("SparseCSR", layers[2], layer_dim, layer_dim, layer_k, codec_iters));
 
+    // 6. Unified Crash-Consistent Storage Envelope (Commit, Warm Recovery, Atomic Compaction)
+    const auto envelope = bench_unified_envelope(tmp_dir, fp32_base, cvas_rows, cvas_cols,
+                                                 layers, layer_dim, layer_k, restart_steps);
+
+    // 7. Folded PR #26: Lazy PreparedGemmInput + Shared-Basis ExactLowRank V*X Cache
+    const auto lazy_lr = bench_lazy_prepared_lowrank(layer_dim, layer_dim, layer_k, codec_iters);
+
     // Verify all parity flags
-    if (!wa.recovery_parity_ok || !restart.parity_ok) {
+    if (!wa.recovery_parity_ok || !restart.parity_ok || !envelope.parity_ok || !lazy_lr.parity_ok) {
         std::cerr << "Unified benchmark parity check FAILED!\n";
         return 1;
     }
@@ -749,6 +1030,30 @@ int main(int argc, char** argv) {
                   << " ms  dense=" << std::setw(6) << r.dense_ms
                   << " ms  speedup=" << std::setprecision(2) << r.speedup << "x\n";
     }
+
+    std::cout << "\n[6] UnifiedStorageEnvelope (Single Atomic Manifest + Cross-Store Compaction):\n";
+    std::cout << "  commit=" << std::setprecision(3) << envelope.commit_epoch_ms
+              << " ms  warm_recover=" << envelope.warm_recover_ms
+              << " ms  compact=" << envelope.compact_all_ms
+              << " ms  compacted_recover=" << envelope.compacted_warm_recover_ms << " ms\n"
+              << "  envelope_bytes: " << envelope.total_bytes_before << " B -> "
+              << envelope.total_bytes_after << " B (" << std::setprecision(2)
+              << envelope.compaction_shrink_ratio << "x shrink; cvas "
+              << envelope.cvas_bytes_before << "->" << envelope.cvas_bytes_after
+              << " B, svc " << envelope.svc_bytes_before << "->" << envelope.svc_bytes_after
+              << " B, sidecar=" << envelope.sidecar_bytes << " B, manifest="
+              << envelope.manifest_bytes << " B)\n"
+              << "  restored_cvas_dedup_hits=" << envelope.cvas_dedup_hits_restored
+              << "  warm_hits=" << envelope.warm_hot_hits << "/" << envelope.warm_total_calls << "\n";
+
+    std::cout << "\n[7] Lazy PreparedGemmInput + Shared-Basis ExactLowRank V*X Cache (4 Tenants):\n";
+    std::cout << "  prepare_ms=" << std::setprecision(4) << lazy_lr.prepare_ms
+              << " ms  ready_mask(prep/lowrank)=" << lazy_lr.ready_mask_after_prepare
+              << "/" << lazy_lr.ready_mask_after_lowrank
+              << "  vx_hits/misses=" << lazy_lr.lowrank_vx_hits << "/" << lazy_lr.lowrank_vx_misses
+              << "  shared=" << lazy_lr.shared_prep_ms
+              << " ms vs unshared=" << lazy_lr.unshared_prep_ms
+              << " ms (" << std::setprecision(2) << lazy_lr.speedup << "x)\n";
 
     // Optional JSON output
     if (!json_path.empty()) {
@@ -844,7 +1149,47 @@ int main(int argc, char** argv) {
                << ", \"parity_ok\": " << (r.parity_ok ? "true" : "false") << "}"
                << (i + 1 < codec_rows.size() ? "," : "") << "\n";
         }
-        jf << "  ]\n";
+        jf << "  ],\n";
+
+        jf << "  \"unified_storage_envelope\": {\n"
+           << "    \"commit_epochs\": " << envelope.commit_epochs << ",\n"
+           << "    \"cvas_deltas\": " << envelope.cvas_deltas << ",\n"
+           << "    \"svc_mutations\": " << envelope.svc_mutations << ",\n"
+           << "    \"commit_epoch_ms\": " << std::setprecision(4) << envelope.commit_epoch_ms << ",\n"
+           << "    \"warm_recover_ms\": " << envelope.warm_recover_ms << ",\n"
+           << "    \"compact_all_ms\": " << envelope.compact_all_ms << ",\n"
+           << "    \"compacted_warm_recover_ms\": " << envelope.compacted_warm_recover_ms << ",\n"
+           << "    \"cvas_bytes_before\": " << envelope.cvas_bytes_before << ",\n"
+           << "    \"cvas_bytes_after\": " << envelope.cvas_bytes_after << ",\n"
+           << "    \"svc_bytes_before\": " << envelope.svc_bytes_before << ",\n"
+           << "    \"svc_bytes_after\": " << envelope.svc_bytes_after << ",\n"
+           << "    \"sidecar_bytes\": " << envelope.sidecar_bytes << ",\n"
+           << "    \"manifest_bytes\": " << envelope.manifest_bytes << ",\n"
+           << "    \"total_bytes_before\": " << envelope.total_bytes_before << ",\n"
+           << "    \"total_bytes_after\": " << envelope.total_bytes_after << ",\n"
+           << "    \"compaction_shrink_ratio\": " << envelope.compaction_shrink_ratio << ",\n"
+           << "    \"cvas_dedup_hits_restored\": " << envelope.cvas_dedup_hits_restored << ",\n"
+           << "    \"warm_hot_hits\": " << envelope.warm_hot_hits << ",\n"
+           << "    \"warm_total_calls\": " << envelope.warm_total_calls << ",\n"
+           << "    \"sidecar_degraded\": " << (envelope.sidecar_degraded ? "true" : "false") << ",\n"
+           << "    \"parity_ok\": " << (envelope.parity_ok ? "true" : "false") << "\n"
+           << "  },\n";
+
+        jf << "  \"lazy_prepared_lowrank_reuse\": {\n"
+           << "    \"tenants\": " << lazy_lr.tenants << ",\n"
+           << "    \"rows\": " << lazy_lr.rows << ",\n"
+           << "    \"cols\": " << lazy_lr.cols << ",\n"
+           << "    \"k_cols\": " << lazy_lr.k_cols << ",\n"
+           << "    \"ready_mask_after_prepare\": " << lazy_lr.ready_mask_after_prepare << ",\n"
+           << "    \"ready_mask_after_lowrank\": " << lazy_lr.ready_mask_after_lowrank << ",\n"
+           << "    \"lowrank_vx_hits\": " << lazy_lr.lowrank_vx_hits << ",\n"
+           << "    \"lowrank_vx_misses\": " << lazy_lr.lowrank_vx_misses << ",\n"
+           << "    \"prepare_ms\": " << std::setprecision(4) << lazy_lr.prepare_ms << ",\n"
+           << "    \"shared_prep_ms\": " << lazy_lr.shared_prep_ms << ",\n"
+           << "    \"unshared_prep_ms\": " << lazy_lr.unshared_prep_ms << ",\n"
+           << "    \"speedup\": " << lazy_lr.speedup << ",\n"
+           << "    \"parity_ok\": " << (lazy_lr.parity_ok ? "true" : "false") << "\n"
+           << "  }\n";
         jf << "}\n";
     }
 
