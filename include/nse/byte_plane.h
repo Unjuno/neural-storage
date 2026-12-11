@@ -364,7 +364,7 @@ public:
                 if (!lr->try_patch_entries(pds, size_t(plane_elems / 4))) return false;
                 Plane cand;
                 cand.codec = BytePlaneCodec::ExactLowRank;
-                cand.lowrank = std::make_unique<ExactLowRankMatrix>(std::move(lr));
+                cand.lowrank = std::move(lr);
                 new_work = struct_detail::checked_add64(new_work, plane_work_units(cand, rows_, pcols, k_hint));
                 staged[s] = std::move(cand);
                 has_staged[s] = true;
