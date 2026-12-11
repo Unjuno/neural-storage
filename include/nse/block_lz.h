@@ -130,15 +130,17 @@ NSE_BLZ_HD inline uint32_t bit_reverse(uint32_t code, uint32_t len) {
     return r;
 }
 
-// Length-limited (<= 11 bits) Canonical Huffman encoder for byte streams <= 4096 B.
-// Returns encoded size (<= cap) on success, or 0 if it cannot fit in cap or < 2 symbols.
-inline uint32_t huff_compress_stream(const uint8_t* src, uint32_t n, uint8_t* dst, uint32_t cap) {
-    if (n < 16u || cap < 8u) return 0;
-    uint32_t freq[256] = {};
-    for (uint32_t i = 0; i < n; ++i) ++freq[src[i]];
+constexpr uint32_t kSharedHuffMagic = 0x48534C42u; // "BLSH" little-endian
+constexpr uint8_t kSharedHuffVersion = 1u;
+
+inline bool huff_build_lengths(const uint32_t freq[256], uint8_t len[256], uint32_t& used_out) {
     uint32_t used = 0;
-    for (uint32_t s = 0; s < 256u; ++s) if (freq[s]) ++used;
-    if (used < 2u) return 0;
+    for (uint32_t s = 0; s < 256u; ++s) {
+        len[s] = 0;
+        if (freq[s]) ++used;
+    }
+    used_out = used;
+    if (used < 2u) return false;
 
     uint32_t weight[512];
     int16_t parent[512];
@@ -179,7 +181,6 @@ inline uint32_t huff_compress_stream(const uint8_t* src, uint32_t n, uint8_t* ds
         --remaining;
     }
 
-    uint8_t len[256] = {};
     uint32_t kraft = 0;
     for (uint32_t s = 0; s < 256u; ++s) {
         if (sym_node[s] == 0xFFFFu) continue;
@@ -200,7 +201,7 @@ inline uint32_t huff_compress_stream(const uint8_t* src, uint32_t n, uint8_t* ds
             if (best_s < 0 || len[s] > len[best_s] || (len[s] == len[best_s] && freq[s] < freq[best_s]))
                 best_s = int(s);
         }
-        if (best_s < 0) return 0;
+        if (best_s < 0) return false;
         kraft -= (1u << (kHuffMaxBits - len[best_s] - 1u));
         ++len[best_s];
     }
@@ -212,13 +213,21 @@ inline uint32_t huff_compress_stream(const uint8_t* src, uint32_t n, uint8_t* ds
             if (kraft + add > kHuffLutSize) continue;
             if (best_s < 0 || freq[s] > freq[best_s]) best_s = int(s);
         }
-        if (best_s < 0) return 0;
+        if (best_s < 0) return false;
         kraft += (1u << (kHuffMaxBits - len[best_s]));
         --len[best_s];
     }
+    return kraft == kHuffLutSize;
+}
 
+inline uint32_t huff_compress_with_lengths(const uint8_t* src, uint32_t n, uint8_t* dst, uint32_t cap,
+                                           const uint8_t len[256]) {
+    if (!n || !cap) return 0;
     uint32_t bl_count[kHuffMaxBits + 1u] = {};
-    for (uint32_t s = 0; s < 256u; ++s) if (len[s]) ++bl_count[len[s]];
+    for (uint32_t s = 0; s < 256u; ++s) {
+        if (len[s] > kHuffMaxBits) return 0;
+        if (len[s]) ++bl_count[len[s]];
+    }
     uint32_t next_code[kHuffMaxBits + 1u] = {};
     uint32_t code_val = 0;
     for (uint32_t b = 1u; b <= kHuffMaxBits; ++b) {
@@ -226,33 +235,19 @@ inline uint32_t huff_compress_stream(const uint8_t* src, uint32_t n, uint8_t* ds
         next_code[b] = code_val;
     }
     uint16_t rev_code[256] = {};
-    uint64_t total_bits = 0;
     for (uint32_t s = 0; s < 256u; ++s) {
-        if (!len[s]) continue;
-        rev_code[s] = uint16_t(bit_reverse(next_code[len[s]]++, len[s]));
-        total_bits += uint64_t(freq[s]) * len[s];
+        if (len[s]) rev_code[s] = uint16_t(bit_reverse(next_code[len[s]]++, len[s]));
     }
-
-    const bool sparse = (used <= 63u);
-    const uint32_t hdr_bytes = sparse ? (2u + 2u * used) : 129u;
+    uint64_t total_bits = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint8_t l = len[src[i]];
+        if (!l) return 0;
+        total_bits += l;
+    }
     const uint32_t body_bytes = uint32_t((total_bits + 7u) / 8u);
-    if (hdr_bytes + body_bytes > cap) return 0;
+    if (!body_bytes || body_bytes > cap) return 0;
 
     uint32_t out_pos = 0;
-    if (sparse) {
-        dst[out_pos++] = 1u;
-        dst[out_pos++] = uint8_t(used);
-        for (uint32_t s = 0; s < 256u; ++s) {
-            if (!len[s]) continue;
-            dst[out_pos++] = uint8_t(s);
-            dst[out_pos++] = len[s];
-        }
-    } else {
-        dst[out_pos++] = 0u;
-        for (uint32_t s = 0; s < 256u; s += 2u)
-            dst[out_pos++] = uint8_t((len[s] & 0x0Fu) | ((len[s + 1u] & 0x0Fu) << 4));
-    }
-
     uint64_t bitbuf = 0;
     uint32_t bits = 0;
     for (uint32_t i = 0; i < n; ++i) {
@@ -269,34 +264,42 @@ inline uint32_t huff_compress_stream(const uint8_t* src, uint32_t n, uint8_t* ds
     return out_pos;
 }
 
-NSE_BLZ_HD inline bool huff_decompress_stream_lut(const uint8_t* src, uint32_t src_size, uint8_t* dst,
-                                                  uint32_t out_len, uint16_t* lut) {
-    if (!src_size || !out_len || out_len > kPageSize || !lut) return false;
+// Length-limited (<= 11 bits) Canonical Huffman encoder for byte streams <= 4096 B.
+// Returns encoded size (<= cap) on success, or 0 if it cannot fit in cap or < 2 symbols.
+inline uint32_t huff_compress_stream(const uint8_t* src, uint32_t n, uint8_t* dst, uint32_t cap) {
+    if (n < 16u || cap < 8u) return 0;
+    uint32_t freq[256] = {};
+    for (uint32_t i = 0; i < n; ++i) ++freq[src[i]];
     uint8_t len[256];
-    for (uint32_t s = 0; s < 256u; ++s) len[s] = 0;
-    uint32_t pos = 0;
-    const uint8_t mode = src[pos++];
-    if (mode == 0u) {
-        if (src_size - pos < 128u) return false;
-        for (uint32_t s = 0; s < 256u; s += 2u) {
-            const uint8_t b = src[pos++];
-            len[s] = uint8_t(b & 0x0Fu);
-            len[s + 1u] = uint8_t(b >> 4);
-        }
-    } else if (mode == 1u) {
-        if (pos >= src_size) return false;
-        const uint32_t count = src[pos++];
-        if (count < 2u || count > 63u || src_size - pos < 2u * count) return false;
-        for (uint32_t i = 0; i < count; ++i) {
-            const uint8_t sym = src[pos++];
-            const uint8_t l = src[pos++];
-            if (!l || l > kHuffMaxBits || len[sym]) return false;
-            len[sym] = l;
+    uint32_t used = 0;
+    if (!huff_build_lengths(freq, len, used)) return 0;
+
+    const bool sparse = (used <= 63u);
+    const uint32_t hdr_bytes = sparse ? (2u + 2u * used) : 129u;
+    if (hdr_bytes >= cap) return 0;
+    const uint32_t body_bytes = huff_compress_with_lengths(src, n, dst + hdr_bytes, cap - hdr_bytes, len);
+    if (!body_bytes) return 0;
+
+    uint32_t out_pos = 0;
+    if (sparse) {
+        dst[out_pos++] = 1u;
+        dst[out_pos++] = uint8_t(used);
+        for (uint32_t s = 0; s < 256u; ++s) {
+            if (!len[s]) continue;
+            dst[out_pos++] = uint8_t(s);
+            dst[out_pos++] = len[s];
         }
     } else {
-        return false;
+        dst[out_pos++] = 0u;
+        for (uint32_t s = 0; s < 256u; s += 2u)
+            dst[out_pos++] = uint8_t((len[s] & 0x0Fu) | ((len[s + 1u] & 0x0Fu) << 4));
     }
+    return hdr_bytes + body_bytes;
+}
 
+NSE_BLZ_HD inline bool huff_decompress_with_lengths(const uint8_t* src, uint32_t src_size, uint8_t* dst,
+                                                    uint32_t out_len, const uint8_t len[256], uint16_t* lut) {
+    if (!src_size || !out_len || out_len > kPageSize || !lut) return false;
     uint32_t bl_count[kHuffMaxBits + 1u];
     for (uint32_t b = 0; b <= kHuffMaxBits; ++b) bl_count[b] = 0;
     uint32_t kraft = 0;
@@ -328,6 +331,7 @@ NSE_BLZ_HD inline bool huff_decompress_stream_lut(const uint8_t* src, uint32_t s
         for (uint32_t idx = rev; idx < kHuffLutSize; idx += step) lut[idx] = entry;
     }
 
+    uint32_t pos = 0;
     uint64_t bitbuf = 0;
     uint32_t bits = 0;
     for (uint32_t i = 0; i < out_len; ++i) {
@@ -345,11 +349,120 @@ NSE_BLZ_HD inline bool huff_decompress_stream_lut(const uint8_t* src, uint32_t s
     return pos == src_size && bits < 8u && bitbuf == 0u;
 }
 
+NSE_BLZ_HD inline bool huff_decompress_stream_lut(const uint8_t* src, uint32_t src_size, uint8_t* dst,
+                                                  uint32_t out_len, uint16_t* lut) {
+    if (!src_size || !out_len || out_len > kPageSize || !lut) return false;
+    uint8_t len[256];
+    for (uint32_t s = 0; s < 256u; ++s) len[s] = 0;
+    uint32_t pos = 0;
+    const uint8_t mode = src[pos++];
+    if (mode == 0u) {
+        if (src_size - pos < 128u) return false;
+        for (uint32_t s = 0; s < 256u; s += 2u) {
+            const uint8_t b = src[pos++];
+            len[s] = uint8_t(b & 0x0Fu);
+            len[s + 1u] = uint8_t(b >> 4);
+        }
+    } else if (mode == 1u) {
+        if (pos >= src_size) return false;
+        const uint32_t count = src[pos++];
+        if (count < 2u || count > 63u || src_size - pos < 2u * count) return false;
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint8_t sym = src[pos++];
+            const uint8_t l = src[pos++];
+            if (!l || l > kHuffMaxBits || len[sym]) return false;
+            len[sym] = l;
+        }
+    } else {
+        return false;
+    }
+    return huff_decompress_with_lengths(src + pos, src_size - pos, dst, out_len, len, lut);
+}
+
 NSE_BLZ_HD inline bool huff_decompress_stream(const uint8_t* src, uint32_t src_size, uint8_t* dst,
                                               uint32_t out_len, uint16_t* lut_scratch = nullptr) {
     if (lut_scratch) return huff_decompress_stream_lut(src, src_size, dst, out_len, lut_scratch);
     uint16_t local_lut[kHuffLutSize];
     return huff_decompress_stream_lut(src, src_size, dst, out_len, local_lut);
+}
+
+// Endian-safe serialization of 400-byte Cross-Page Shared Static Huffman Model into Model::w[8][25].
+// Layout (400 B exact):
+//   [0..3]   magic   = 0x48534C42 ("BLSH")
+//   [4]      version = 1
+//   [5]      valid_mask (bit 0 = lit/direct, bit 1 = seq, bit 2 = off_lo)
+//   [6..7]   reserved = 0
+//   [8..11]  crc32 of bytes [16..399]
+//   [12..15] reserved = 0
+//   [16..143]  table 0 (lit/direct): 256 x 4-bit code lengths (128 B)
+//   [144..271] table 1 (seq):        256 x 4-bit code lengths (128 B)
+//   [272..399] table 2 (off_lo):     256 x 4-bit code lengths (128 B)
+NSE_BLZ_HD inline void model_to_bytes_le(const Model& m, uint8_t raw[kModelBytes]) {
+    uint32_t idx = 0;
+    for (uint32_t b = 0; b < kBits; ++b) {
+        for (uint32_t k = 0; k < kFeatures; ++k) {
+            const uint16_t u = uint16_t(m.w[b][k]);
+            raw[idx++] = uint8_t(u & 0xFFu);
+            raw[idx++] = uint8_t((u >> 8) & 0xFFu);
+        }
+    }
+}
+inline void bytes_le_to_model(const uint8_t raw[kModelBytes], Model& m) {
+    uint32_t idx = 0;
+    for (uint32_t b = 0; b < kBits; ++b) {
+        for (uint32_t k = 0; k < kFeatures; ++k) {
+            const uint16_t u = uint16_t(raw[idx]) | (uint16_t(raw[idx + 1u]) << 8);
+            m.w[b][k] = int16_t(u);
+            idx += 2u;
+        }
+    }
+}
+inline Model pack_shared_huff_model(uint8_t valid_mask, const uint8_t len0[256],
+                                    const uint8_t len1[256], const uint8_t len2[256]) {
+    Model out{};
+    if (!(valid_mask & 0x07u)) return out;
+    uint8_t raw[kModelBytes] = {};
+    const uint8_t* tables[3] = {len0, len1, len2};
+    for (uint32_t t = 0; t < 3u; ++t) {
+        if (!(valid_mask & (1u << t))) continue;
+        const uint32_t base = 16u + t * 128u;
+        for (uint32_t s = 0; s < 256u; s += 2u) {
+            raw[base + (s >> 1)] = uint8_t((tables[t][s] & 0x0Fu) | ((tables[t][s + 1u] & 0x0Fu) << 4));
+        }
+    }
+    const uint32_t table_crc = crc32(raw + 16u, 384u);
+    raw[0] = uint8_t(kSharedHuffMagic & 0xFFu);
+    raw[1] = uint8_t((kSharedHuffMagic >> 8) & 0xFFu);
+    raw[2] = uint8_t((kSharedHuffMagic >> 16) & 0xFFu);
+    raw[3] = uint8_t((kSharedHuffMagic >> 24) & 0xFFu);
+    raw[4] = kSharedHuffVersion;
+    raw[5] = uint8_t(valid_mask & 0x07u);
+    raw[8] = uint8_t(table_crc & 0xFFu);
+    raw[9] = uint8_t((table_crc >> 8) & 0xFFu);
+    raw[10] = uint8_t((table_crc >> 16) & 0xFFu);
+    raw[11] = uint8_t((table_crc >> 24) & 0xFFu);
+    bytes_le_to_model(raw, out);
+    return out;
+}
+NSE_BLZ_HD inline bool unpack_shared_huff_table(const Model* m, uint8_t stream_idx, uint8_t len[256]) {
+    if (!m || stream_idx >= 3u) return false;
+    uint8_t raw[kModelBytes];
+    model_to_bytes_le(*m, raw);
+    const uint32_t magic = uint32_t(raw[0]) | (uint32_t(raw[1]) << 8) |
+                           (uint32_t(raw[2]) << 16) | (uint32_t(raw[3]) << 24);
+    if (magic != kSharedHuffMagic || raw[4] != kSharedHuffVersion) return false;
+    if ((raw[5] & ~uint8_t(0x07u)) != 0u || !(raw[5] & (1u << stream_idx))) return false;
+    if (raw[6] || raw[7] || raw[12] || raw[13] || raw[14] || raw[15]) return false;
+    const uint32_t stored_crc = uint32_t(raw[8]) | (uint32_t(raw[9]) << 8) |
+                                (uint32_t(raw[10]) << 16) | (uint32_t(raw[11]) << 24);
+    if (crc32(raw + 16u, 384u) != stored_crc) return false;
+    const uint32_t base = 16u + uint32_t(stream_idx) * 128u;
+    for (uint32_t s = 0; s < 256u; s += 2u) {
+        const uint8_t b = raw[base + (s >> 1)];
+        len[s] = uint8_t(b & 0x0Fu);
+        len[s + 1u] = uint8_t(b >> 4);
+    }
+    return true;
 }
 
 inline uint32_t hash4(const uint8_t* p) {
@@ -726,19 +839,36 @@ NSE_BLZ_HD inline bool lz_decompress_split3(const uint8_t* lit, uint32_t lit_siz
 }
 } // namespace block_lz_detail
 
+// Caller-provided 12 KiB decode scratch (4 KiB LUT + 8 KiB proven staging pool).
+// Eliminates the 16 KiB per-thread stack spill on GPU (__shared__ placement) and
+// amortizes stack/scratch setup across pages in PageFused GEMM on CPU.
+struct BlockLzDecodeScratch {
+    uint16_t huff_lut[block_lz_detail::kHuffLutSize];
+    uint8_t stage[2u * kPageSize];
+};
+static_assert(sizeof(BlockLzDecodeScratch) == 12288u, "12 KiB decode scratch layout");
+
 // Encodes a 1..4096 byte page using the smallest of:
-//   (a) Direct 11-bit Canonical Huffman on Identity and Delta/Shuffle-Delta transforms,
+//   (a) Direct 11-bit Canonical Huffman (per-page or shared Model table 0) on Identity/Delta transforms,
 //   (b) 9 bijective transforms + lazy LZ77,
 //   (c) 9 bijective transforms + lazy LZ77 + unified 11-bit Canonical Huffman,
 //   (d) 9 bijective transforms + 3-stream split lazy LZ77 (min_match=3, independent
-//       Literal / Sequence+OffHi / OffLo 11-bit Canonical Huffman tables).
+//       Literal / Sequence+OffHi / OffLo per-page or shared Model Canonical Huffman tables).
 // Guarantees encoded size < n when mode == kNeural, otherwise falls back to kRaw.
-inline PageMeta encode_block_lz(const uint8_t* in, uint32_t n, uint8_t* out) {
+inline PageMeta encode_block_lz(const uint8_t* in, uint32_t n, uint8_t* out,
+                                const Model* shared_model = nullptr) {
     PageMeta meta{n, kRaw, crc32(in, n)};
     if (n <= 2u) {
         raw_copy(in, out, n, meta);
         return meta;
     }
+    uint8_t shared_len[3][256] = {};
+    bool has_shared[3] = {false, false, false};
+    if (shared_model) {
+        for (uint8_t s = 0; s < 3u; ++s)
+            has_shared[s] = block_lz_detail::unpack_shared_huff_table(shared_model, s, shared_len[s]);
+    }
+
     uint8_t transformed[kPageSize];
     uint8_t lz_buf[kPageSize];
     uint8_t huff_buf[kPageSize];
@@ -748,6 +878,7 @@ inline PageMeta encode_block_lz(const uint8_t* in, uint32_t n, uint8_t* out) {
     uint8_t lit_hbuf[kPageSize];
     uint8_t seq_hbuf[kPageSize];
     uint8_t off_hbuf[kPageSize];
+    uint8_t alt_hbuf[kPageSize];
     uint32_t best_size = n;
 
     for (uint8_t tid = 0; tid < kBlockTransformCount; ++tid) {
@@ -760,7 +891,7 @@ inline PageMeta encode_block_lz(const uint8_t* in, uint32_t n, uint8_t* out) {
             block_lz_detail::apply_transform(tid, in, transformed, n);
             src = transformed;
         }
-        // 1) Direct Canonical Huffman on raw/delta-transformed bytes (excels on INT8 weights / smooth tensors).
+        // 1) Direct Canonical Huffman (per-page or shared Table 0) on raw/delta-transformed bytes.
         if (n >= 16u && best_size > 2u &&
             (tid == kBlockTransformIdentity || tid >= kBlockTransformDelta1)) {
             const uint32_t hsz = block_lz_detail::huff_compress_stream(src, n, huff_buf, best_size - 2u);
@@ -768,6 +899,14 @@ inline PageMeta encode_block_lz(const uint8_t* in, uint32_t n, uint8_t* out) {
                 out[0] = uint8_t(kBlockFlagHuffman | kBlockFlagNoLz | tid);
                 for (uint32_t i = 0; i < hsz; ++i) out[1u + i] = huff_buf[i];
                 best_size = hsz + 1u;
+            }
+            if (has_shared[0] && best_size > 2u) {
+                const uint32_t shsz = block_lz_detail::huff_compress_with_lengths(src, n, huff_buf, best_size - 2u, shared_len[0]);
+                if (shsz && shsz + 1u < best_size) {
+                    out[0] = uint8_t(kBlockFlagHuffman | kBlockFlagNoLz | kBlockFlagSplitLz | tid);
+                    for (uint32_t i = 0; i < shsz; ++i) out[1u + i] = huff_buf[i];
+                    best_size = shsz + 1u;
+                }
             }
         }
         // 2) Unified LZ77 and LZ77 + Canonical Huffman.
@@ -789,43 +928,74 @@ inline PageMeta encode_block_lz(const uint8_t* in, uint32_t n, uint8_t* out) {
                 }
             }
         }
-        // 3) 3-stream split LZ77 (min_match=3) + independent Literal / Sequence+OffHi / OffLo Huffman.
+        // 3) 3-stream split LZ77 (min_match=3) + per-page OR shared Model Canonical Huffman.
         uint32_t lit_len = 0, seq_len = 0, off_len = 0;
         if (n >= 64u && best_size > 13u &&
-            block_lz_detail::lz_compress_split3(src, n, lit_buf, lit_len, seq_buf, seq_len, off_buf, off_len)) {
+            block_lz_detail::lz_compress_split3(src, n, lit_buf, lit_len, seq_buf, seq_len, off_buf, off_len) &&
+            lit_len + seq_len + off_len <= 2u * kPageSize) {
             uint8_t sub_flags = 0x04u;
             const uint8_t* lit_src = lit_buf;
             uint32_t lit_csz = lit_len;
             if (lit_len >= 16u) {
                 const uint32_t lh = block_lz_detail::huff_compress_stream(lit_buf, lit_len, lit_hbuf, lit_len - 1u);
-                if (lh && lh < lit_len) {
+                if (lh && lh < lit_csz) {
                     sub_flags |= 0x01u;
                     lit_src = lit_hbuf;
                     lit_csz = lh;
                 }
             }
+            if (lit_len >= 1u && has_shared[0] && lit_csz > 1u) {
+                const uint32_t lsh = block_lz_detail::huff_compress_with_lengths(lit_buf, lit_len, alt_hbuf, lit_csz - 1u, shared_len[0]);
+                if (lsh && lsh < lit_csz) {
+                    sub_flags = uint8_t((sub_flags & ~uint8_t(0x01u)) | 0x10u);
+                    for (uint32_t i = 0; i < lsh; ++i) lit_hbuf[i] = alt_hbuf[i];
+                    lit_src = lit_hbuf;
+                    lit_csz = lsh;
+                }
+            }
+
             const uint8_t* seq_src = seq_buf;
             uint32_t seq_csz = seq_len;
             if (seq_len >= 16u) {
                 const uint32_t sh = block_lz_detail::huff_compress_stream(seq_buf, seq_len, seq_hbuf, seq_len - 1u);
-                if (sh && sh < seq_len) {
+                if (sh && sh < seq_csz) {
                     sub_flags |= 0x02u;
                     seq_src = seq_hbuf;
                     seq_csz = sh;
                 }
             }
+            if (seq_len >= 1u && has_shared[1] && seq_csz > 1u) {
+                const uint32_t ssh = block_lz_detail::huff_compress_with_lengths(seq_buf, seq_len, alt_hbuf, seq_csz - 1u, shared_len[1]);
+                if (ssh && ssh < seq_csz) {
+                    sub_flags = uint8_t((sub_flags & ~uint8_t(0x02u)) | 0x20u);
+                    for (uint32_t i = 0; i < ssh; ++i) seq_hbuf[i] = alt_hbuf[i];
+                    seq_src = seq_hbuf;
+                    seq_csz = ssh;
+                }
+            }
+
             const uint8_t* off_src = off_buf;
             uint32_t off_csz = off_len;
             if (off_len >= 16u) {
                 const uint32_t oh = block_lz_detail::huff_compress_stream(off_buf, off_len, off_hbuf, off_len - 1u);
-                if (oh && oh < off_len) {
+                if (oh && oh < off_csz) {
                     sub_flags |= 0x08u;
                     off_src = off_hbuf;
                     off_csz = oh;
                 }
             }
+            if (off_len >= 1u && has_shared[2] && off_csz > 1u) {
+                const uint32_t osh = block_lz_detail::huff_compress_with_lengths(off_buf, off_len, alt_hbuf, off_csz - 1u, shared_len[2]);
+                if (osh && osh < off_csz) {
+                    sub_flags = uint8_t((sub_flags & ~uint8_t(0x08u)) | 0x40u);
+                    for (uint32_t i = 0; i < osh; ++i) off_hbuf[i] = alt_hbuf[i];
+                    off_src = off_hbuf;
+                    off_csz = osh;
+                }
+            }
+
             const uint32_t total = 12u + lit_csz + seq_csz + off_csz;
-            if ((sub_flags & 0x0Bu) && total < best_size) {
+            if ((sub_flags & 0x7Bu) && total < best_size) {
                 out[0] = uint8_t(kBlockFlagHuffman | kBlockFlagSplitLz | tid);
                 out[1] = sub_flags;
                 out[2] = uint8_t(lit_len & 0xFFu);
@@ -854,14 +1024,70 @@ inline PageMeta encode_block_lz(const uint8_t* in, uint32_t n, uint8_t* out) {
     return meta;
 }
 
-inline uint32_t score_block_lz(const uint8_t* in, uint32_t n) {
-    uint8_t out[kPageSize];
-    return encode_block_lz(in, n, out).size;
+// Trains a 400-byte Cross-Page Shared Static Huffman Model across up to 16 sampled pages.
+// Populates Model::w[8][25] with 3 nibble-packed 11-bit canonical tables (lit/direct, seq, off_lo).
+// Returns an all-zero Model if fewer than 2 pages exist.
+inline Model train_block_lz_shared_model(const uint8_t* data, uint64_t logical_bytes) {
+    Model empty{};
+    if (!data || logical_bytes <= kPageSize) return empty;
+    const uint64_t page_count = logical_bytes / kPageSize + (logical_bytes % kPageSize != 0u);
+    if (page_count < 2u) return empty;
+
+    uint32_t freq_lit[256] = {};
+    uint32_t freq_seq[256] = {};
+    uint32_t freq_off[256] = {};
+    uint8_t coded[kPageSize];
+    uint8_t transformed[kPageSize];
+    uint8_t lit_buf[kPageSize];
+    uint8_t seq_buf[kPageSize];
+    uint8_t off_buf[kPageSize];
+
+    const uint64_t max_samples = 16u;
+    const uint64_t samples = page_count < max_samples ? page_count : max_samples;
+    for (uint64_t si = 0; si < samples; ++si) {
+        const uint64_t p = (samples == page_count) ? si : ((si * page_count) / samples);
+        const uint64_t at = p * kPageSize;
+        const uint32_t n = uint32_t((logical_bytes - at) < kPageSize ? (logical_bytes - at) : kPageSize);
+        if (n < 64u) continue;
+        const PageMeta m = encode_block_lz(data + at, n, coded, nullptr);
+        if (m.mode != kNeural) continue;
+        const uint8_t hdr = coded[0];
+        const uint8_t tid = uint8_t(hdr & kBlockTransformMask);
+        const uint8_t* src = data + at;
+        if (tid != kBlockTransformIdentity) {
+            block_lz_detail::apply_transform(tid, data + at, transformed, n);
+            src = transformed;
+        }
+        if ((hdr & kBlockFlagNoLz) != 0u) {
+            for (uint32_t i = 0; i < n; ++i) ++freq_lit[src[i]];
+        } else {
+            uint32_t ll = 0, sl = 0, ol = 0;
+            if (block_lz_detail::lz_compress_split3(src, n, lit_buf, ll, seq_buf, sl, off_buf, ol)) {
+                for (uint32_t i = 0; i < ll; ++i) ++freq_lit[lit_buf[i]];
+                for (uint32_t i = 0; i < sl; ++i) ++freq_seq[seq_buf[i]];
+                for (uint32_t i = 0; i < ol; ++i) ++freq_off[off_buf[i]];
+            }
+        }
+    }
+
+    uint8_t len0[256] = {}, len1[256] = {}, len2[256] = {};
+    uint32_t u0 = 0, u1 = 0, u2 = 0;
+    uint8_t valid_mask = 0;
+    if (block_lz_detail::huff_build_lengths(freq_lit, len0, u0)) valid_mask |= 0x01u;
+    if (block_lz_detail::huff_build_lengths(freq_seq, len1, u1)) valid_mask |= 0x02u;
+    if (block_lz_detail::huff_build_lengths(freq_off, len2, u2)) valid_mask |= 0x04u;
+    return block_lz_detail::pack_shared_huff_model(valid_mask, len0, len1, len2);
 }
 
-NSE_BLZ_HD inline bool decode_block_lz_body(const uint8_t* in, PageMeta meta, uint8_t* out, uint32_t n,
-                                            uint16_t* lut_scratch = nullptr) {
-    if (!n || n > kPageSize || !out || meta.size > n || (meta.size && !in)) return false;
+inline uint32_t score_block_lz(const uint8_t* in, uint32_t n, const Model* shared_model = nullptr) {
+    uint8_t out[kPageSize];
+    return encode_block_lz(in, n, out, shared_model).size;
+}
+
+NSE_BLZ_HD inline bool decode_block_lz_body_scratch(const uint8_t* in, PageMeta meta, uint8_t* out, uint32_t n,
+                                                    uint16_t* lut_scratch, uint8_t* stage_8k,
+                                                    const Model* shared_model = nullptr) {
+    if (!n || n > kPageSize || !out || !lut_scratch || !stage_8k || meta.size > n || (meta.size && !in)) return false;
     if (meta.mode == kRaw) {
         if (meta.size != n) return false;
         for (uint32_t i = 0; i < n; ++i) out[i] = in[i];
@@ -873,23 +1099,33 @@ NSE_BLZ_HD inline bool decode_block_lz_body(const uint8_t* in, PageMeta meta, ui
     const bool no_lz = (hdr & kBlockFlagNoLz) != 0u;
     const bool split_lz = (hdr & kBlockFlagSplitLz) != 0u;
     const uint8_t tid = uint8_t(hdr & kBlockTransformMask);
-    if (tid >= kBlockTransformCount || (!use_huff && (no_lz || split_lz)) || (no_lz && split_lz)) return false;
+    if (tid >= kBlockTransformCount || (!use_huff && (no_lz || split_lz))) return false;
 
     if (!use_huff) {
         if (tid == kBlockTransformIdentity)
             return block_lz_detail::lz_decompress_stream(in + 1, meta.size - 1u, out, n);
-        uint8_t tmp[kPageSize];
-        if (!block_lz_detail::lz_decompress_stream(in + 1, meta.size - 1u, tmp, n)) return false;
-        block_lz_detail::invert_transform(tid, tmp, out, n);
+        if (!block_lz_detail::lz_decompress_stream(in + 1, meta.size - 1u, stage_8k, n)) return false;
+        block_lz_detail::invert_transform(tid, stage_8k, out, n);
+        return true;
+    }
+
+    if (no_lz && split_lz) {
+        // Shared-model Direct Canonical Huffman (0 B per-page header, Table 0).
+        uint8_t slen[256];
+        if (!block_lz_detail::unpack_shared_huff_table(shared_model, 0u, slen)) return false;
+        if (tid == kBlockTransformIdentity)
+            return block_lz_detail::huff_decompress_with_lengths(in + 1, meta.size - 1u, out, n, slen, lut_scratch);
+        if (!block_lz_detail::huff_decompress_with_lengths(in + 1, meta.size - 1u, stage_8k, n, slen, lut_scratch))
+            return false;
+        block_lz_detail::invert_transform(tid, stage_8k, out, n);
         return true;
     }
 
     if (no_lz) {
         if (tid == kBlockTransformIdentity)
-            return block_lz_detail::huff_decompress_stream(in + 1, meta.size - 1u, out, n, lut_scratch);
-        uint8_t tmp[kPageSize];
-        if (!block_lz_detail::huff_decompress_stream(in + 1, meta.size - 1u, tmp, n, lut_scratch)) return false;
-        block_lz_detail::invert_transform(tid, tmp, out, n);
+            return block_lz_detail::huff_decompress_stream_lut(in + 1, meta.size - 1u, out, n, lut_scratch);
+        if (!block_lz_detail::huff_decompress_stream_lut(in + 1, meta.size - 1u, stage_8k, n, lut_scratch)) return false;
+        block_lz_detail::invert_transform(tid, stage_8k, out, n);
         return true;
     }
 
@@ -898,58 +1134,85 @@ NSE_BLZ_HD inline bool decode_block_lz_body(const uint8_t* in, PageMeta meta, ui
         const uint8_t sub_flags = in[1];
         if ((sub_flags & 0x04u) != 0u) {
             // 3-stream split mode (min_match = 3): lit + seq(tok,ext,off_hi) + off_lo
-            if (meta.size < 13u || (sub_flags & ~uint8_t(0x0Fu)) != 0u || (sub_flags & 0x0Bu) == 0u) return false;
+            if (meta.size < 13u || (sub_flags & 0x80u) != 0u || (sub_flags & 0x7Bu) == 0u) return false;
             const bool lit_huff = (sub_flags & 0x01u) != 0u;
             const bool seq_huff = (sub_flags & 0x02u) != 0u;
             const bool off_huff = (sub_flags & 0x08u) != 0u;
+            const bool lit_shuf = (sub_flags & 0x10u) != 0u;
+            const bool seq_shuf = (sub_flags & 0x20u) != 0u;
+            const bool off_shuf = (sub_flags & 0x40u) != 0u;
+            if ((lit_huff && lit_shuf) || (seq_huff && seq_shuf) || (off_huff && off_shuf)) return false;
+
             const uint32_t lit_ulen = uint32_t(in[2]) | (uint32_t(in[3]) << 8);
             const uint32_t lit_clen = uint32_t(in[4]) | (uint32_t(in[5]) << 8);
             const uint32_t seq_ulen = uint32_t(in[6]) | (uint32_t(in[7]) << 8);
             const uint32_t seq_clen = uint32_t(in[8]) | (uint32_t(in[9]) << 8);
             const uint32_t off_ulen = uint32_t(in[10]) | (uint32_t(in[11]) << 8);
             if (lit_ulen > n || !seq_ulen || seq_ulen > n || off_ulen > n) return false;
+            if (lit_ulen + seq_ulen + off_ulen > 2u * kPageSize) return false;
             if (lit_clen > meta.size - 12u || seq_clen > meta.size - 12u - lit_clen) return false;
             const uint32_t off_clen = meta.size - 12u - lit_clen - seq_clen;
 
-            uint8_t lit_tmp[kPageSize];
+            uint8_t* lit_tmp = stage_8k;
+            uint8_t* seq_tmp = stage_8k + lit_ulen;
+            uint8_t* off_tmp = seq_tmp + seq_ulen;
+
             const uint8_t* lit_ptr = in + 12u;
             if (lit_huff) {
                 if (!lit_ulen || !lit_clen) return false;
-                if (!block_lz_detail::huff_decompress_stream(lit_ptr, lit_clen, lit_tmp, lit_ulen, lut_scratch))
+                if (!block_lz_detail::huff_decompress_stream_lut(lit_ptr, lit_clen, lit_tmp, lit_ulen, lut_scratch))
+                    return false;
+                lit_ptr = lit_tmp;
+            } else if (lit_shuf) {
+                uint8_t slen[256];
+                if (!lit_ulen || !lit_clen || !block_lz_detail::unpack_shared_huff_table(shared_model, 0u, slen))
+                    return false;
+                if (!block_lz_detail::huff_decompress_with_lengths(lit_ptr, lit_clen, lit_tmp, lit_ulen, slen, lut_scratch))
                     return false;
                 lit_ptr = lit_tmp;
             } else if (lit_clen != lit_ulen) {
                 return false;
             }
 
-            uint8_t seq_tmp[kPageSize];
             const uint8_t* seq_ptr = in + 12u + lit_clen;
             if (seq_huff) {
                 if (!seq_clen) return false;
-                if (!block_lz_detail::huff_decompress_stream(seq_ptr, seq_clen, seq_tmp, seq_ulen, lut_scratch))
+                if (!block_lz_detail::huff_decompress_stream_lut(seq_ptr, seq_clen, seq_tmp, seq_ulen, lut_scratch))
+                    return false;
+                seq_ptr = seq_tmp;
+            } else if (seq_shuf) {
+                uint8_t slen[256];
+                if (!seq_clen || !block_lz_detail::unpack_shared_huff_table(shared_model, 1u, slen)) return false;
+                if (!block_lz_detail::huff_decompress_with_lengths(seq_ptr, seq_clen, seq_tmp, seq_ulen, slen, lut_scratch))
                     return false;
                 seq_ptr = seq_tmp;
             } else if (seq_clen != seq_ulen) {
                 return false;
             }
 
-            uint8_t off_tmp[kPageSize];
             const uint8_t* off_ptr = in + 12u + lit_clen + seq_clen;
             if (off_huff) {
                 if (!off_ulen || !off_clen) return false;
-                if (!block_lz_detail::huff_decompress_stream(off_ptr, off_clen, off_tmp, off_ulen, lut_scratch))
+                if (!block_lz_detail::huff_decompress_stream_lut(off_ptr, off_clen, off_tmp, off_ulen, lut_scratch))
+                    return false;
+                off_ptr = off_tmp;
+            } else if (off_shuf) {
+                uint8_t slen[256];
+                if (!off_ulen || !off_clen || !block_lz_detail::unpack_shared_huff_table(shared_model, 2u, slen))
+                    return false;
+                if (!block_lz_detail::huff_decompress_with_lengths(off_ptr, off_clen, off_tmp, off_ulen, slen, lut_scratch))
                     return false;
                 off_ptr = off_tmp;
             } else if (off_clen != off_ulen) {
                 return false;
             }
 
-            if (tid == kBlockTransformIdentity)
-                return block_lz_detail::lz_decompress_split3(lit_ptr, lit_ulen, seq_ptr, seq_ulen, off_ptr, off_ulen, out, n);
-            uint8_t xf_tmp[kPageSize];
-            if (!block_lz_detail::lz_decompress_split3(lit_ptr, lit_ulen, seq_ptr, seq_ulen, off_ptr, off_ulen, xf_tmp, n))
+            if (!block_lz_detail::lz_decompress_split3(lit_ptr, lit_ulen, seq_ptr, seq_ulen, off_ptr, off_ulen, out, n))
                 return false;
-            block_lz_detail::invert_transform(tid, xf_tmp, out, n);
+            if (tid != kBlockTransformIdentity) {
+                for (uint32_t i = 0; i < n; ++i) stage_8k[i] = out[i];
+                block_lz_detail::invert_transform(tid, stage_8k, out, n);
+            }
             return true;
         }
         // Legacy 2-stream split mode (Cycle 4A backward compatibility).
@@ -964,51 +1227,73 @@ NSE_BLZ_HD inline bool decode_block_lz_body(const uint8_t* in, PageMeta meta, ui
         const uint32_t seq_clen = meta.size - 8u - lit_clen;
         if (!seq_clen) return false;
 
-        uint8_t lit_tmp[kPageSize];
+        uint8_t* lit_tmp = stage_8k;
+        uint8_t* seq_tmp = stage_8k + lit_ulen;
         const uint8_t* lit_ptr = in + 8u;
         if (lit_huff) {
             if (!lit_ulen || !lit_clen) return false;
-            if (!block_lz_detail::huff_decompress_stream(in + 8u, lit_clen, lit_tmp, lit_ulen, lut_scratch))
+            if (!block_lz_detail::huff_decompress_stream_lut(in + 8u, lit_clen, lit_tmp, lit_ulen, lut_scratch))
                 return false;
             lit_ptr = lit_tmp;
-        } else {
-            if (lit_clen != lit_ulen) return false;
+        } else if (lit_clen != lit_ulen) {
+            return false;
         }
 
-        uint8_t seq_tmp[kPageSize];
         const uint8_t* seq_ptr = in + 8u + lit_clen;
         if (seq_huff) {
-            if (!block_lz_detail::huff_decompress_stream(seq_ptr, seq_clen, seq_tmp, seq_ulen, lut_scratch))
+            if (!block_lz_detail::huff_decompress_stream_lut(seq_ptr, seq_clen, seq_tmp, seq_ulen, lut_scratch))
                 return false;
             seq_ptr = seq_tmp;
-        } else {
-            if (seq_clen != seq_ulen) return false;
+        } else if (seq_clen != seq_ulen) {
+            return false;
         }
 
-        if (tid == kBlockTransformIdentity)
-            return block_lz_detail::lz_decompress_split(lit_ptr, lit_ulen, seq_ptr, seq_ulen, out, n);
-        uint8_t xf_tmp[kPageSize];
-        if (!block_lz_detail::lz_decompress_split(lit_ptr, lit_ulen, seq_ptr, seq_ulen, xf_tmp, n)) return false;
-        block_lz_detail::invert_transform(tid, xf_tmp, out, n);
+        if (!block_lz_detail::lz_decompress_split(lit_ptr, lit_ulen, seq_ptr, seq_ulen, out, n)) return false;
+        if (tid != kBlockTransformIdentity) {
+            for (uint32_t i = 0; i < n; ++i) stage_8k[i] = out[i];
+            block_lz_detail::invert_transform(tid, stage_8k, out, n);
+        }
         return true;
     }
 
     if (meta.size < 4u) return false;
     const uint32_t lz_len = uint32_t(in[1]) | (uint32_t(in[2]) << 8);
     if (!lz_len || lz_len >= n) return false;
-    uint8_t lz_tmp[kPageSize];
-    if (!block_lz_detail::huff_decompress_stream(in + 3, meta.size - 3u, lz_tmp, lz_len, lut_scratch)) return false;
-    if (tid == kBlockTransformIdentity)
-        return block_lz_detail::lz_decompress_stream(lz_tmp, lz_len, out, n);
-    uint8_t xf_tmp[kPageSize];
-    if (!block_lz_detail::lz_decompress_stream(lz_tmp, lz_len, xf_tmp, n)) return false;
-    block_lz_detail::invert_transform(tid, xf_tmp, out, n);
+    if (!block_lz_detail::huff_decompress_stream_lut(in + 3, meta.size - 3u, stage_8k, lz_len, lut_scratch))
+        return false;
+    if (!block_lz_detail::lz_decompress_stream(stage_8k, lz_len, out, n)) return false;
+    if (tid != kBlockTransformIdentity) {
+        for (uint32_t i = 0; i < n; ++i) stage_8k[i] = out[i];
+        block_lz_detail::invert_transform(tid, stage_8k, out, n);
+    }
     return true;
 }
 
+NSE_BLZ_HD inline bool decode_block_lz_body(const uint8_t* in, PageMeta meta, uint8_t* out, uint32_t n,
+                                            BlockLzDecodeScratch* scratch, const Model* shared_model = nullptr) {
+    if (scratch)
+        return decode_block_lz_body_scratch(in, meta, out, n, scratch->huff_lut, scratch->stage, shared_model);
+    BlockLzDecodeScratch local_scratch;
+    return decode_block_lz_body_scratch(in, meta, out, n, local_scratch.huff_lut, local_scratch.stage, shared_model);
+}
+
+NSE_BLZ_HD inline bool decode_block_lz_body(const uint8_t* in, PageMeta meta, uint8_t* out, uint32_t n,
+                                            uint16_t* lut_scratch = nullptr, const Model* shared_model = nullptr) {
+    uint8_t local_stage[2u * kPageSize];
+    if (lut_scratch)
+        return decode_block_lz_body_scratch(in, meta, out, n, lut_scratch, local_stage, shared_model);
+    uint16_t local_lut[block_lz_detail::kHuffLutSize];
+    return decode_block_lz_body_scratch(in, meta, out, n, local_lut, local_stage, shared_model);
+}
+
 NSE_BLZ_HD inline bool decode_block_lz(const uint8_t* in, PageMeta meta, uint8_t* out, uint32_t n,
-                                       uint16_t* lut_scratch = nullptr) {
-    return decode_block_lz_body(in, meta, out, n, lut_scratch) && crc32(out, n) == meta.crc;
+                                       BlockLzDecodeScratch* scratch, const Model* shared_model = nullptr) {
+    return decode_block_lz_body(in, meta, out, n, scratch, shared_model) && crc32(out, n) == meta.crc;
+}
+
+NSE_BLZ_HD inline bool decode_block_lz(const uint8_t* in, PageMeta meta, uint8_t* out, uint32_t n,
+                                       uint16_t* lut_scratch = nullptr, const Model* shared_model = nullptr) {
+    return decode_block_lz_body(in, meta, out, n, lut_scratch, shared_model) && crc32(out, n) == meta.crc;
 }
 } // namespace nse
 #undef NSE_BLZ_HD

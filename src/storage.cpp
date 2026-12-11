@@ -102,7 +102,8 @@ struct Control {
     std::shared_ptr<const PreparedDispatch> cached_plan;
     uint64_t cached_budget=0;
     uint32_t cached_batch=0;
-    void clear_cache() noexcept {cached_version.reset();cached_plan.reset();cached_budget=0;cached_batch=0;}
+    bool cached_allow_page_fused=false;
+    void clear_cache() noexcept {cached_version.reset();cached_plan.reset();cached_budget=0;cached_batch=0;cached_allow_page_fused=false;}
 };
 struct Job {
     std::weak_ptr<Control> control;
@@ -115,6 +116,7 @@ struct Job {
     std::vector<int64_t> staged,result;
     JobStatus status=JobStatus::Queued;
     ComputeRoute route=ComputeRoute::Dense;
+    uint64_t working_bytes=0;
     bool has_route=false,reused=false;
     std::string error;
     void release() noexcept {version.reset();prepared.reset();std::vector<uint8_t>().swap(input);std::vector<int64_t>().swap(staged);}
@@ -354,7 +356,7 @@ PackedMatrix encode_bytes(const std::vector<uint8_t>& bytes,uint32_t rows,uint32
     }
     // 3) Page-local Transform + fast LZ77 block codec (zero training cost,
     // handles text, docs, OS metadata, FP16/BF16/INT8 tensors).
-    candidates.push_back({Model{},kBlockLzModel});
+    candidates.push_back({page_count>=2?train_block_lz_shared_model(bytes.data(),bytes.size()):Model{},kBlockLzModel});
     // 4) Optional integer neural entropy (rANS) model trained on up to 4 leading pages.
     if(enable_entropy){
         Model entropy{};
@@ -376,7 +378,7 @@ PackedMatrix encode_bytes(const std::vector<uint8_t>& bytes,uint32_t rows,uint32
             if(candidates[m].type==kCoordinateModel)
                 sizes[size_t(p)][m+1]=score_coordinate(candidates[m].model,at,bytes.data()+at,n);
             else if(candidates[m].type==kBlockLzModel)
-                sizes[size_t(p)][m+1]=score_block_lz(bytes.data()+at,n);
+                sizes[size_t(p)][m+1]=score_block_lz(bytes.data()+at,n,&candidates[m].model);
             else
                 sizes[size_t(p)][m+1]=score_page(candidates[m].model,bytes.data()+at,n);
         }
@@ -422,7 +424,7 @@ PackedMatrix encode_bytes(const std::vector<uint8_t>& bytes,uint32_t rows,uint32
             const auto meta=chosen.types[m]==kCoordinateModel
                 ?encode_coordinate(chosen.models[m],at,src,n,coded)
                 :(chosen.types[m]==kBlockLzModel
-                    ?encode_block_lz(src,n,coded)
+                    ?encode_block_lz(src,n,coded,&chosen.models[m])
                     :encode_page(chosen.models[m],src,n,coded));
             const bool is_direct=(chosen.types[m]==kCoordinateModel)&&(meta.mode==kNeural);
             const uint64_t c_pm=codec_page_cost(meta.size,n,is_direct,bonus_permille);
@@ -555,7 +557,7 @@ StorageCapability StorageService::write(const StorageCapability& cap,uint32_t ca
                     const auto candidate=version.metadata.types[model]==kCoordinateModel?
                         encode_coordinate(version.metadata.models[model],a.address,plain,a.length,coded):
                         (version.metadata.types[model]==kBlockLzModel?
-                            encode_block_lz(plain,a.length,coded):
+                            encode_block_lz(plain,a.length,coded,&version.metadata.models[model]):
                             encode_page(version.metadata.models[model],plain,a.length,coded));
                     const bool is_direct=(version.metadata.types[model]==kCoordinateModel)&&(candidate.mode==kNeural);
                     const uint64_t c_pm=codec_page_cost(candidate.size,a.length,is_direct,eff_bonus);
@@ -593,7 +595,7 @@ StorageCapability StorageService::write(const StorageCapability& cap,uint32_t ca
                 const auto candidate=view.types[model]==kCoordinateModel?
                     encode_coordinate(view.models[model],a.address,plain,a.length,coded):
                     (view.types[model]==kBlockLzModel?
-                        encode_block_lz(plain,a.length,coded):
+                        encode_block_lz(plain,a.length,coded,&view.models[model]):
                         encode_page(view.models[model],plain,a.length,coded));
                 const bool is_direct=(view.types[model]==kCoordinateModel)&&(candidate.mode==kNeural);
                 const uint64_t c_pm=codec_page_cost(candidate.size,a.length,is_direct,eff_bonus);
@@ -661,6 +663,7 @@ std::shared_ptr<ComputeJob> StorageService::submit_gemm(const StorageCapability&
     auto& c=healthy(control_);const auto& v=authorize(c,cap,caller,Compute).current;
     if(!batch_cols||x.size()!=uint64_t(v->cols)*batch_cols)throw std::invalid_argument("compute input shape mismatch");
     options.batch_cols=batch_cols;
+    if(c.options.enable_page_fused_compute)options.allow_page_fused=true;
     auto& st=c.state.slots[uint32_t(cap.handle)].stats;
     ++st.compute_jobs;st.compute_cols+=batch_cols;
     auto job=std::make_shared<Job>();job->control=control_;job->version=v;job->cap=cap;
@@ -706,6 +709,7 @@ uint64_t ComputeJob::content_version() const noexcept{return job_->cap.content_v
 bool ComputeJob::reused_preparation() const noexcept{return job_->reused;}
 uint32_t ComputeJob::batch_cols() const noexcept{return job_->batch_cols;}
 ComputeRoute ComputeJob::route() const{if(!job_->has_route)throw std::logic_error("job not prepared");return job_->route;}
+uint64_t ComputeJob::working_bytes() const{if(!job_->has_route)throw std::logic_error("job not prepared");return job_->working_bytes;}
 const std::vector<int64_t>& ComputeJob::result() const{
     if(status()!=JobStatus::Completed)throw std::logic_error("job output is not published");
     return job_->result;
@@ -723,7 +727,8 @@ void ComputeJob::step(){
             auto& control=healthy(c);
             if(control.cached_plan&&control.cached_version.lock()==job_->version&&
                control.cached_budget==job_->options.max_working_bytes&&
-               control.cached_batch==job_->options.batch_cols){
+               control.cached_batch==job_->options.batch_cols&&
+               control.cached_allow_page_fused==job_->options.allow_page_fused){
                 job_->prepared=control.cached_plan;job_->reused=true;
             }else{
                 auto packed=job_->version->packed();
@@ -735,10 +740,11 @@ void ComputeJob::step(){
                     control.cached_version=job_->version;
                     control.cached_budget=job_->options.max_working_bytes;
                     control.cached_batch=job_->options.batch_cols;
+                    control.cached_allow_page_fused=job_->options.allow_page_fused;
                     control.cached_plan=job_->prepared;
                 }
             }
-            job_->route=job_->prepared->route();job_->has_route=true;job_->status=JobStatus::Prepared;
+            job_->route=job_->prepared->route();job_->working_bytes=job_->prepared->working_bytes();job_->has_route=true;job_->status=JobStatus::Prepared;
         }else if(status()==JobStatus::Prepared){
             job_->staged=job_->batch_cols==1
                 ?job_->prepared->matvec(job_->input)
