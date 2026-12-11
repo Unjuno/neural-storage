@@ -159,17 +159,51 @@ void run_gpu_sim_sensitivity(){
         }
     }
 }
+void run_pareto_sweep(const std::string& path,const std::vector<uint8_t>& bytes,uint32_t rows,uint32_t cols){
+    const uint32_t K=32;
+    std::mt19937_64 rng(0x51a7c0de12345678ull);
+    std::vector<uint8_t> X(size_t(cols)*K);
+    for(auto& b:X)b=uint8_t(rng());
+    for(uint32_t lam:{0u,100u,250u,500u}){
+        nse::StorageOptions opt{};
+        opt.arena_bytes=32ull*1024*1024;
+        opt.max_logical_bytes=16ull*1024*1024;
+        opt.max_prepared_cache_bytes=16ull*1024*1024;
+        opt.direct_compute_bonus_permille=lam;
+        nse::StorageService svc(opt);
+        const auto cap=svc.create_bytes(bytes,rows,cols,1);
+        const auto info=svc.info(cap,1);
+        auto j1=svc.submit_gemm(cap,1,X,K);while(!j1->terminal())j1->step();
+        const auto route=(j1->route()==nse::ComputeRoute::Direct?"direct":(j1->route()==nse::ComputeRoute::Dictionary?"dictionary":"dense"));
+        const auto t0=std::chrono::steady_clock::now();
+        auto j2=svc.submit_gemm(cap,1,X,K);while(!j2->terminal())j2->step();
+        const double hot_ms=ms_since(t0);
+        std::cout<<"PARETO_B5 file="<<path<<" lambda_permille="<<lam
+                 <<" stored_B="<<info.stored_bytes<<" route="<<route
+                 <<" K="<<K<<" hot_ms="<<std::fixed<<std::setprecision(4)<<hot_ms
+                 <<" hot_ms_per_col="<<(hot_ms/double(K))<<"\n";
+    }
+}
 }
 
 int main(int argc,char** argv){
     try{
-        if(argc!=3){
+        if(argc!=3&&!(argc==4&&std::string(argv[1])=="--pareto")){
             std::cerr<<"usage: nse_rd_eval FILE ROWS_OR_AUTO\n"
                      <<"   or: nse_rd_eval --sim 0\n";
             return 2;
         }
         if(std::string(argv[1])=="--sim"){
             run_gpu_sim_sensitivity();
+            return 0;
+        }
+        if(argc==4&&std::string(argv[1])=="--pareto"){
+            const std::string path=argv[2];
+            const auto bytes=read_file(path);
+            const uint32_t cols=uint32_t(std::stoul(argv[3]));
+            const uint32_t eff_cols=(cols&&bytes.size()%cols==0)?cols:uint32_t(bytes.size());
+            const uint32_t rows=uint32_t(bytes.size()/eff_cols);
+            run_pareto_sweep(path,bytes,rows,eff_cols);
             return 0;
         }
         const std::string path=argv[1];

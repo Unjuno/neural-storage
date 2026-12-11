@@ -23,6 +23,10 @@ struct StorageInfo {
     uint32_t rows,cols,owner,reserved;
 };
 static_assert(sizeof(StorageInfo)==56,"storage info ABI");
+struct StorageStats {
+    uint64_t read_ops=0,write_ops=0,compute_jobs=0,compute_cols=0;
+};
+static_assert(sizeof(StorageStats)==32,"storage stats ABI");
 struct StorageOptions {
     uint64_t arena_bytes=64ull*1024*1024;
     uint64_t max_logical_bytes=64ull*1024*1024;
@@ -40,6 +44,20 @@ struct StorageOptions {
     // Default false avoids paying ~35 ms CPU training and 26x read-latency overhead
     // when entropy coding yields marginal (<15%) savings on unstructured text/random data.
     bool enable_entropy_codec=false;
+    // Phase B.5 compute-aware Pareto codec weight (per-mille of logical page
+    // bytes, 0..1000). Default 0 minimizes exact stored bytes. Positive values
+    // add (lambda/1000)*page_len cost to non-direct codecs so compute-heavy
+    // matrices retain direct-computable Coordinate pages unless another codec
+    // saves more than lambda/1000 of the page size.
+    uint32_t direct_compute_bonus_permille=0;
+    // Adaptive Phase B.5 auto-promotion during optimize()/write(): when an
+    // object's observed cumulative compute_cols reaches this threshold
+    // (default 0 = disabled), optimize() and write() apply at least
+    // adaptive_compute_bonus_permille (0..1000) so compute-hot objects
+    // self-promote to direct-computable Coordinate pages while cold/read-only
+    // objects remain storage-minimal.
+    uint64_t adaptive_compute_col_threshold=0;
+    uint32_t adaptive_compute_bonus_permille=250;
 };
 enum class JobStatus { Queued, Prepared, Computed, Completed, Cancelled, Failed };
 namespace storage_detail { struct Control;struct Job; }
@@ -87,6 +105,7 @@ public:
     StorageCapability capability(uint64_t handle,uint32_t caller_asid) const;
     std::vector<StorageCapability> list(uint32_t caller_asid) const;
     StorageInfo info(const StorageCapability&,uint32_t caller_asid) const;
+    StorageStats object_stats(const StorageCapability&,uint32_t caller_asid) const;
     std::vector<uint8_t> read(const StorageCapability&,uint32_t caller_asid,uint64_t offset,uint64_t length) const;
     // Copy-on-write: changed pages are re-encoded using the existing model bank.
     // Old jobs pin their admitted version; new readers must obtain the new cap.

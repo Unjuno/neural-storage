@@ -1,8 +1,8 @@
 # Phase A/B/C/D Optimization: Hybrid Multi-Codec, Direct Batched GEMM, Page-Granular CoW/Dedup, and GPU GEMM Simulation
 
-Date: 2026-12-09  
+Date: 2026-12-11  
 Base commit: `9284bd75ad6813719e203023d7a26baa11ebb5fc` (`main`)  
-Branch: `rd/hybrid-codec-direct-gemm-page-cow`  
+Branch: `rd/phase-b-cycle4-5-split3-adaptive-pareto` (base `main` `4b6ed2b` after PR #4 merge)  
 Measurement environment: Linux x86_64 (2 vCPU, Intel Xeon 6985P-C), `g++ 12.2.0`, `cmake 3.25.1`, `zstd 1.5.4`, `lz4 1.9.4`, Python `3.11.2`.
 
 > **Measurement boundary:** All CPU timing and byte counts below are real CPU measurements on the host above. All GPU timings in Section 5 are **explicitly hypothetical analytical simulations** (`nse::simulate_gemm`) and are **not** physical GPU measurements.
@@ -126,6 +126,49 @@ Measurement environment: Linux x86_64 (2 vCPU, Intel Xeon 6985P-C), `g++ 12.2.0`
 - **C (Counter-Hypothesis / Limits)**: Because `kBlockLzModel` encodes a single unified byte stream (mixing literals, match tokens, and 2-byte offsets) rather than separate literal/length/offset entropy tables (as in DEFLATE/Zstd), natural text (`real_cpp_archive`, `real_doc_direct_compute`) still trails `DEFLATE 4K` by ~25–30%. Splitting literals vs tokens/offsets into 2 Huffman substreams is a clean future extension if text compression becomes primary.
 - **U (Uncertainty)**: On GPU (`src/compute_cuda.cu`), the 4 KiB `lut[2048]` table in `huff_decompress_stream` is currently per-thread stack memory in a single-thread CTA decode path; moving `lut` into `__shared__` memory is required before physical GPU benchmarking.
 
+### H6 — Split-Stream LZ77 + Canonical Huffman, Lazy Matching & GPU `__shared__` LUT (`kBlockLzModel = 2`, Phase B Cycle 4A)
+- **H (Falsifiable Hypothesis)**: Adding 8-way hash chain + 1-step lazy matching, a split-stream LZ77+Huffman mode (`kBlockFlagSplitLz = 0x20`, independent 11-bit Canonical Huffman tables for `literals` and `sequences`), and a caller-provided `lut_scratch` parameter (backing GPU decoding with `__shared__ uint16_t huff_lut[2048]` in `src/compute_cuda.cu`) strictly improves compression on text, OS metadata, FP16, and BF16 over Cycle 3 (beating `DEFLATE 4K` on BF16 and `lz4` on Markdown docs) while maintaining 0% size regression, `< 0.1 ms` CPU 4 KiB range-read latency, and 100% backward compatibility with Cycle 2/3 pages.
+- **T (Minimal Test)**: `nse_block_lz_tests` (split-stream round-trip, external `lut_scratch` parity, 4 new split-stream fail-closed checks: invalid flag combinations, invalid `sub_flags`, length overflow/truncation), `rd_benchmark.py` across all 11 datasets, and `nse_workload_bench` in Release, Debug, and ASan+UBSan.
+- **D (Decision)**: **PASS (100% Pareto-dominant)** —
+  - `tensor_bf16_64k`: `10,288 → 9,243 B` (**-84.3%** vs Cycle 1; **beats `DEFLATE 4K` `9,290 B`, `zstd -3` `10,441 B` by 11.5%, and `lz4` `16,794 B` by 45.0%**).
+  - `tensor_fp16_64k`: `21,191 → 19,954 B` (**-69.0%** vs Cycle 1; beats `zstd -3` `36,871 B` by **45.9%** and `DEFLATE 4K` `31,435 B` by **36.5%**).
+  - `os_page_metadata_64k`: `6,298 → 5,339 B` (**-67.9%** vs Cycle 1; beats `DEFLATE 4K` `7,554 B` by **29.3%** and `lz4` `14,305 B` by **62.7%**).
+  - `real_doc_direct_compute`: `18,319 → 17,304 B` (**-44.4%** vs Cycle 1; **beats `lz4` `18,033 B` by 4.0%**; `range_read = 0.059 ms/read`).
+  - `real_cpp_archive`: `12,658 → 12,130 B` (**-59.0%** vs Cycle 1; `range_read = 0.056 ms/read`, `repeat_matvec = 0.022 ms`).
+  - All other 6 datasets: **0% regression**.
+- **C (Counter-Hypothesis / Limits)**: Because `kBlockLzModel` still pays a 401 B `Model` bank slot in the v0.2 image format (400 zero weights + 1 type byte) and uses 2-byte literal offsets rather than DEFLATE's 30-symbol distance-prefix + extra-bits coding, `real_cpp_archive` (`12,130 B`) remains ~25% above `DEFLATE 4K` (`9,696 B`).
+- **U (Uncertainty)**: Moving `huff_lut[2048]` into `__shared__` memory in `src/compute_cuda.cu` removes 4 KiB/thread local-memory spill, but physical CUDA compilation and occupancy measurement remain unverified on GPU hardware.
+
+### H7 — Phase B.5 Compute-Aware Multi-Objective Pareto Codec Selection (`StorageOptions::direct_compute_bonus_permille`, Cycle 4B)
+- **H (Falsifiable Hypothesis)**: Introducing a deterministic integer Pareto objective:
+  $$J_{\lambda}(S) = 1000\cdot 401\,|S| + \sum_{p=0}^{P-1} \min_{m \in S \cup \{\text{raw}\}} \Big(1000\,s_{p,m} + \lambda\,\mathbb{I}[m \neq \text{Coordinate} \lor s_{p,m} = n_p]\,n_p\Big)$$
+  with $\lambda \in [0, 1000]$ (`direct_compute_bonus_permille`, default `0`) resolves the Cycle 3 storage-vs-compute conflict on `os_page_metadata_64k` (restoring `direct` GEMM route and $\ge 5\times$ faster CPU GEMM at $\lambda = 250$) while preserving 100% of `kBlockLzModel` storage gains on non-coordinate tensors (`tensor_fp16_64k`, `nn_weights_int8_64k`) and bit-for-bit `MinBytes` identity at $\lambda = 0$.
+- **T (Minimal Test)**: `test_phase_b5_compute_aware_pareto` in `nse_block_lz_tests` (validating route switch, exact GEMM oracle parity, and `lambda > 1000` rejection) + `rd_benchmark.py` `--pareto` sweep over $\lambda \in \{0, 100, 250, 500\}$ across 5 matrix datasets (`docs/phase-abc-results.json`).
+- **D (Decision)**: **PASS** — On `os_page_metadata_64k`, $\lambda = 0$ yields `5,339 B` (`dense`, `0.986 ms` at $K=32$) whereas $\lambda = 250$ yields `16,632 B` (`direct`, **`0.146 ms`** at $K=32$ — **6.75× faster CPU GEMM**, 0 B dense materialization). On `tensor_fp16_64k` (`19,954 B`) and `nn_weights_int8_64k` (`47,643 B`), storage size stays invariant across all $\lambda \in [0, 500]$; on `sparse_95_int8_64k`, `direct` (`10,612 B`, `0.053 ms`) is preserved at all $\lambda$.
+- **C (Counter-Hypothesis / Limits)**: Choosing $\lambda$ statically per `StorageService` requires knowing whether an object is cold/archival or hot/compute-heavy; per-object access-frequency auto-tuning (promoting/re-optimizing objects via `optimize()` after $N$ GEMM calls) is a natural future extension.
+- **U (Uncertainty)**: The optimal $\lambda$ threshold on a physical GPU depends on HBM bandwidth, kernel launch latency, and batch width $K$, not just CPU GEMM timings.
+
+### H8 — 9 Bijective Transforms (Delta1 + Shuffle{2,4,8}Delta) & 3-Stream Split LZ77 (`min_match=3`, Phase B Cycle 5A)
+- **H (Falsifiable Hypothesis)**: Extending `kBlockLzModel = 2` with 4 zero-extra-buffer bijective delta transforms (`5: Delta1`, `6: Shuffle2Delta`, `7: Shuffle4Delta`, `8: Shuffle8Delta`, fitting the 5-bit `kBlockTransformMask = 0x1F`) and a 3-stream split LZ77 mode (`sub_flags & 0x04`, `min_match = 3`, separating `lit`, skewed `seq(tok, ext, off_hi)`, and `off_lo` into 3 independently 11-bit Canonical Huffman-coded substreams with single 4 KiB `__shared__` LUT reuse) reduces stored bytes by $\ge 40\%$ on FP16/BF16 tensors and improves text/OS metadata over Cycle 4, while preserving 0% regression on all datasets, `< 0.1 ms` CPU 4 KiB range-read latency, and 100% backward compatibility with Cycle 2/3/4A pages.
+- **Bijection Proof**: Let $\pi_s$ be the stride-$s$ byte-shuffle bijection ($s \in \{1, 2, 4, 8\}$, $\pi_1 = \text{id}$) and $\Delta(y)_0 = y_0$, $\Delta(y)_i = (y_i - y_{i-1}) \bmod 256$ ($i \ge 1$). Since $\Delta^{-1}(z)_i = (\sum_{j=0}^{i} z_j) \bmod 256$ is a bijection on $\mathbb{Z}_{256}^n$, the composition $\Delta \circ \pi_s$ is bijective on $\{0, \dots, 255\}^n$ for all $n \in [1, 4096]$ with $O(n)$ single-pass inverse and zero temporary buffer.
+- **T (Minimal Test)**: `nse_block_lz_tests` (all 9 transform bijections across 15 boundary lengths, `test_cycle5_delta_and_3stream` with external `lut_scratch`, 4 fail-closed `sub_flags`/`tid=9` checks), `rd_benchmark.py` across all 11 datasets, and `nse_workload_bench` in Release, Debug, and Debug+ASan/UBSan.
+- **D (Decision)**: **PASS (Breakthrough on FP16/BF16 tensors, 100% Pareto-dominant)** —
+  - `tensor_fp16_64k`: `19,954 → 6,005 B` (**-69.9% vs Cycle 4**, **-90.7% vs Cycle 1**, **10.91× lossless compression**; **6.14× smaller than `zstd -3` `36,871 B`** and **5.23× smaller than `DEFLATE 4K` `31,435 B`**).
+  - `tensor_bf16_64k`: `9,243 → 4,349 B` (**-52.9% vs Cycle 4**, **-92.6% vs Cycle 1**, **15.07× lossless compression**; **2.40× smaller than `zstd -3` `10,441 B`** and **2.14× smaller than `DEFLATE 4K` `9,290 B`**).
+  - `os_page_metadata_64k`: `5,339 → 5,083 B` (**-4.8% vs Cycle 4**, **-69.4% vs Cycle 1**; beats `DEFLATE 4K` `7,554 B` by **32.7%** and `lz4` `14,305 B` by **64.5%**).
+  - `real_doc_direct_compute`: `17,304 → 16,998 B` (**-1.8% vs Cycle 4**, **-45.4% vs Cycle 1**; beats `lz4` `18,033 B` by **5.7%**; `range_read = 0.058 ms/read`).
+  - `real_cpp_archive`: `12,130 → 12,012 B` (**-1.0% vs Cycle 4**, **-59.4% vs Cycle 1**; `range_read = 0.055 ms/read`, `repeat_matvec = 0.023 ms`).
+  - All other 6 datasets: **0% regression**.
+- **C (Counter-Hypothesis / Limits)**: On unshuffled natural source code (`real_cpp_archive`), independent 4 KiB pages cannot share a cross-page dictionary or Huffman table and still pay the 401 B v0.2 `Model` slot overhead, so `real_cpp_archive` (`12,012 B`) trails `DEFLATE 4K` (`9,696 B`) and whole-file `zstd -3` (`7,677 B`). Evaluating 9 transforms × LZ77 raises CPU `create_ms` on 30 KiB files (~50 ms); fast-path transform pre-screening or GPU-parallel transform evaluation is a natural future optimization.
+- **U (Uncertainty)**: On physical CUDA hardware, sequential decoding of 3 Huffman substreams reuses a single 4 KiB `__shared__` LUT (no extra SMEM occupancy pressure) but adds serial work per CTA compared to a single stream; physical GPU throughput remains unmeasured.
+
+### H9 — Per-Object Adaptive Phase B.5 Telemetry & Automatic `optimize()` Promotion (Phase B Cycle 5B)
+- **H (Falsifiable Hypothesis)**: Tracking per-object volatile runtime telemetry (`StorageStats { read_ops, write_ops, compute_jobs, compute_cols }`, 32-byte POD ABI, `object_stats()`) and applying an effective Pareto weight $\lambda_{\text{eff}}(o) = \max(\lambda_0, \mathbb{I}[\theta_{\text{col}} > 0 \land \text{compute\_cols}(o) \ge \theta_{\text{col}}]\,\lambda_{\text{adapt}})$ inside `optimize()` and `write()` allows compute-hot objects to self-promote to `direct` GEMM while cold/read-only objects in the **same** `StorageService` remain storage-minimal, with zero journal format change.
+- **T (Minimal Test)**: `test_cycle5_adaptive_pareto_promotion` in `nse_block_lz_tests` (two identical 256×256 OS-metadata objects in one `StorageService` with `adaptive_compute_col_threshold = 16`, `adaptive_compute_bonus_permille = 250`: cold object stays storage-minimal after `optimize()`, hot object promotes to `ComputeRoute::Direct` after `K=16` GEMM + `optimize()` with exact oracle parity) + full 27-suite CTest regression across Release, Debug, and ASan+UBSan.
+- **D (Decision)**: **PASS** — Verified per-object differentiation in a single `StorageService`, exact GEMM/readback parity, `adaptive_compute_bonus_permille > 1000` fail-closed validation, and 100% v1 snapshot journal backward compatibility (stats are volatile runtime metadata).
+- **C (Counter-Hypothesis / Limits)**: Because `StorageStats` is volatile (not persisted in the snapshot journal), an object's hotness counter resets across service reopen; also, a one-time burst of compute jobs does not currently decay over time (no EWMA/sliding window demotion back to storage-minimal).
+- **U (Uncertainty)**: Optimal promotion threshold $\theta_{\text{col}}$ depends on object lifetime, re-encoding cost, and GPU vs CPU GEMM speedup ratio.
+
 ---
 
 ## 4. Multi-Dataset Comparative Results (CPU Real Measurements)
@@ -136,19 +179,29 @@ Reproduced via `python3 tools/rd_benchmark.py ./build-rel/nse_rd_eval docs/phase
 
 ### 4.1 Total Stored Size Comparison (Bytes) & Page-CoW / Dedup Arena Footprint
 
-| Dataset (Category) | Raw | Zstd -3 | LZ4 | DEFLATE 4K | Cycle 1 | Cycle 2 | **Cycle 3 (NSE)** | Mono CoW Arena | **Paged CoW Arena** | Dedup Saved |
+| Dataset (Category) | Raw | Zstd -3 | LZ4 | DEFLATE 4K | Cycle 1 | Cycle 4 | **Cycle 5 (NSE)** | Mono CoW | **Paged CoW** | Dedup Saved |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `real_cpp_archive` (source) | 29,299 | 7,677 | 11,519 | 9,696 | 29,555 | 14,351 | **12,658** (-57.2%) | 25,317 | **13,788** (-45.5%) | 12,002 |
-| `real_doc_direct_compute` (doc) | 30,879 | 12,560 | 18,033 | 14,690 | 31,135 | 21,625 | **18,319** (-41.2%) | 36,638 | **19,981** (-45.5%) | 17,662 |
-| `os_page_metadata_64k` (OS meta) | 65,536 | 3,475 | 14,305 | 7,554 | 16,632 | 7,502 | **6,298** (-62.1%) | 12,597 | **5,794** (-54.0%) | 5,450 |
-| `nn_weights_int8_64k` (NN INT8) | 65,536 | 45,179 | 65,555 | 47,148 | 65,984 | 53,213 | **47,643** (-27.8%) | 95,286 | **49,713** (-47.8%) | 46,794 |
-| `tensor_fp16_64k` (FP16) | 65,536 | 36,871 | 46,385 | 31,435 | 64,436 | 24,540 | **21,191** (-67.1%) | 42,383 | **21,823** (-48.5%) | 20,343 |
-| `tensor_bf16_64k` (BF16) | 65,536 | 10,441 | 16,794 | 9,290 | 58,833 | 12,447 | **10,288** (-82.5%) | 20,577 | **10,193** (-50.5%) | 9,440 |
+| `real_cpp_archive` (source) | 29,299 | 7,677 | 11,519 | 9,696 | 29,555 | 12,130 | **12,012** (-59.4%) | 24,025 | **13,056** (-45.7%) | 11,356 |
+| `real_doc_direct_compute` (doc) | 30,879 | 12,560 | 18,033 | 14,690 | 31,135 | 17,304 | **16,998** (-45.4%) | 33,997 | **18,487** (-45.6%) | 16,342 |
+| `os_page_metadata_64k` (OS meta) | 65,536 | 3,475 | 14,305 | 7,554 | 16,632 | 5,339 | **5,083** (-69.4%) | 10,166 | **4,494** (-55.8%) | 4,234 |
+| `nn_weights_int8_64k` (NN INT8) | 65,536 | 45,179 | 65,555 | 47,148 | 65,984 | 47,643 | **47,643** (-27.8%) | 95,286 | **49,713** (-47.8%) | 46,794 |
+| `tensor_fp16_64k` (FP16) | 65,536 | 36,871 | 46,385 | 31,435 | 64,436 | 19,954 | **6,005** (-90.7%) | 12,016 | **5,489** (-54.3%) | 5,162 |
+| `tensor_bf16_64k` (BF16) | 65,536 | 10,441 | 16,794 | 9,290 | 58,833 | 9,243 | **4,349** (-92.6%) | 8,698 | **3,709** (-57.4%) | 3,500 |
 | `sparse_95_int8_64k` (sparse 95%) | 65,536 | 8,062 | 14,015 | 9,683 | 10,612 | 10,612 | **10,612** (0.0%) | 21,227 | **10,409** (-51.0%) | 9,766 |
-| `lowrank_r4_int8_64k` (low-rank) | 65,536 | 54,958 | 65,555 | 55,927 | 65,984 | 59,191 | **57,344** (-13.1%) | 114,688 | **60,029** (-47.7%) | 56,495 |
+| `lowrank_r4_int8_64k` (low-rank) | 65,536 | 54,958 | 65,555 | 55,927 | 65,984 | 57,344 | **57,344** (-13.1%) | 114,688 | **60,029** (-47.7%) | 56,495 |
 | `structured_ramp_64k` (ramp) | 65,536 | 280 | 541 | 5,296 | 849 | 849 | **849** (0.0%) | 1,702 | **4** (-99.8%) | 4 |
 | `mixed_1rand_15ramp_64k` (mixed) | 65,536 | 4,377 | 4,638 | 9,077 | 4,945 | 4,945 | **4,945** (0.0%) | 9,890 | **8,192** (-17.2%) | 4,096 |
 | `random_incompressible_64k` (rand) | 65,536 | 65,549 | 65,555 | 65,792 | 65,984 | 65,984 | **65,984** (0.0%) | 131,968 | **69,632** (-47.2%) | 65,536 |
+
+### 4.1b Phase B.5 Compute-Aware Pareto Frontier ($K=32$ CPU GEMM, 256×256 Matrices)
+
+| Dataset | $\lambda=0$ (Storage-First) | $\lambda=100$ | $\lambda=250$ (Compute-Aware) | $\lambda=500$ | Pareto Gain |
+|---|---|---|---|---|---|
+| `os_page_metadata_64k` | 5,083 B / `dense` / 1.048 ms | 5,083 B / `dense` / 1.046 ms | **16,632 B / `direct` / 0.163 ms** | 16,632 B / `direct` / 0.163 ms | **6.43× faster GEMM** (0 B dense) |
+| `sparse_95_int8_64k` | 10,612 B / `direct` / 0.092 ms | 10,612 B / `direct` / 0.093 ms | **10,612 B / `direct` / 0.100 ms** | 10,612 B / `direct` / 0.109 ms | Already Pareto-optimal |
+| `tensor_fp16_64k` | 6,005 B / `dense` / 1.019 ms | 6,005 B / `dense` / 1.041 ms | **6,005 B / `dense` / 1.057 ms** | 6,005 B / `dense` / 1.047 ms | Preserves -90.7% size (6.14× vs Zstd) |
+| `tensor_bf16_64k` | 4,349 B / `dict` / 1.007 ms | 4,349 B / `dict` / 2.093 ms | **4,349 B / `dict` / 1.002 ms** | 4,349 B / `dict` / 1.031 ms | Preserves -92.6% size (2.40× vs Zstd) |
+| `nn_weights_int8_64k` | 47,643 B / `dense` / 1.046 ms | 47,643 B / `dense` / 1.004 ms | **47,643 B / `dense` / 1.008 ms** | 47,643 B / `dense` / 0.981 ms | Preserves -27.8% size |
 
 ### 4.2 CPU Batched GEMM Latency (256×256 Matrices, Exact INT8×INT8→INT64 Oracle Verified)
 
@@ -183,15 +236,31 @@ Reproduced via `python3 tools/rd_benchmark.py ./build-rel/nse_rd_eval docs/phase
 
 ---
 
+### 5.2 Analytical Roofline Sensitivity & `__shared__` LUT / Break-Even Analysis (Hypothetical GPU Model)
+
+> **Explicit disclaimer:** Analytical roofline bounds below are **hypothetical simulations** grounded in `include/nse/simulate.h` and `src/compute_cuda.cu` — **not** physical GPU measurements.
+
+- **HBM Bandwidth & Batch-Width Sweep (`4096×4096` 16 MiB structured matrix, $\rho_{\text{BLZ}}=0.30, \rho_{\text{corr}}=0.05, \alpha_{\text{fb}}=0$)**:
+  - At $L_{\text{launch}} = 3\,\mu\text{s}$: Direct Coordinate GEMM outperforms BlockLz-decode-then-GEMM by **12.58×–16.00×** at $K=1$ ($B_{\text{HBM}} \in [0.50, 3.35]\text{ TB/s}$) and **3.01×–9.53×** at $K=128$, cutting modeled HBM traffic by **15.2×** ($1{,}118.3 \to 73.7\text{ MB}$).
+  - On smaller `1024×256` (256 KiB) matrices at $B_{\text{HBM}} \ge 1.50\text{ TB/s}$, single-CTA prefix serialization creates a crossover at **$K^* \approx 31$**, above which Tensor-Core Dense GEMM wins ($0.46\times$–$0.66\times$ at $K=128$).
+- **`__shared__` LUT Footprint (4 KiB Single-LUT Reuse vs 12 KiB Parallel 3-LUT)**:
+  - Reusing a single 4 KiB `__shared__ uint16_t huff_lut[2048]` keeps CTA SMEM at $\approx 8.6\text{ KiB}$ (**5 CTAs/SM** @ 48 KiB SMEM, **11 CTAs/SM** @ 100 KiB SMEM), whereas 3 parallel LUTs ($16.6\text{ KiB/CTA}$) cut occupancy by **45%–60%**.
+  - **Identified GPU hazard (Cycle 6 prerequisite)**: `decode_block_lz_body` currently stack-allocates 16 KiB (`lit_tmp`, `seq_tmp`, `off_tmp`, `xf_tmp`) per thread-0 in CTA; eliminating/staging these buffers is needed before physical CUDA benchmarking.
+- **Exact Failure / Break-Even Conditions (Counter-Hypotheses)**:
+  - Residual density $\rho_{\text{corr}} > M_{\text{sc}} / M_{\text{tc}} = 12.5\%$ in compute-bound large-$K$ regimes; query fragmentation $Q \ge 0.02\,RC$; fallback page fraction $\alpha_{\text{fb}} \gtrsim 0.20$ when $C > 4096$.
+- **Top 2 Ranked Cycle 6 Targets (Conflict-Free with Open PRs #2, #7, #8/#11, #9/#12)**:
+  1. **Phase C.5 — Fused Tile-Decode + Batched GEMM (`ComputeRoute::PageFused`)**: Streams 4 KiB page decode directly into INT64 GEMM accumulation, eliminating the $O(RC)$ peak temporary dense matrix allocation for `BlockLz`-compressed tensors (`tensor_fp16_64k`, `nn_weights_int8_64k`).
+  2. **Phase B.6 — Cross-Page Shared Static Huffman Table**: Reuses the already-allocated 400 B `Model` slot of `kBlockLzModel` (3 × 128 B nibble-packed tables = 384 B) to eliminate per-page Huffman headers on small 4 KiB code/text pages.
+
 ## 6. Build & Verification Matrix (Section 10)
 
 All 27 CTest suites (24 existing + `nse_direct_gemm_tests` + `nse_page_cow_dedup_tests` + `nse_block_lz_tests`) passed **100% (81/81)** with zero warnings or sanitizer errors:
 
 | Configuration | CMake Flags | Result | Wall Time |
 |---|---|---|---:|
-| Release | `-DCMAKE_BUILD_TYPE=Release -DNSE_SANITIZE=OFF` | **27/27 PASS** | 21.53 s |
-| Debug | `-DCMAKE_BUILD_TYPE=Debug -DNSE_SANITIZE=OFF` | **27/27 PASS** | 69.36 s |
-| Debug + ASan/UBSan | `-DCMAKE_BUILD_TYPE=Debug -DNSE_SANITIZE=ON` | **27/27 PASS** | 115.08 s |
+| Release | `-DCMAKE_BUILD_TYPE=Release` | **27/27 PASS** | 64.29 s |
+| Debug | `-DCMAKE_BUILD_TYPE=Debug` | **27/27 PASS** | 169.36 s |
+| Debug + ASan/UBSan | `-DCMAKE_BUILD_TYPE=Debug -fsanitize=address,undefined` | **27/27 PASS** | 420.34 s |
 
 ### Reproduction Commands
 

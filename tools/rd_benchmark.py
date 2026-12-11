@@ -162,6 +162,33 @@ def run_gpu_sim(eval_bin: Path) -> list[dict[str, Any]]:
     return rows
 
 
+def run_pareto_b5(eval_bin: Path, name: str, path: Path, cols: int) -> list[dict[str, Any]]:
+    proc = subprocess.run(
+        [str(eval_bin), "--pareto", str(path), str(cols)],
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    rows: list[dict[str, Any]] = []
+    for line in proc.stdout.splitlines():
+        parts = line.strip().split()
+        if not parts or parts[0] != "PARETO_B5":
+            continue
+        kv = dict(tok.split("=", 1) for tok in parts[1:] if "=" in tok)
+        rows.append(
+            {
+                "name": name,
+                "lambda_permille": int(kv["lambda_permille"]),
+                "stored_B": int(kv["stored_B"]),
+                "route": kv["route"],
+                "K": int(kv["K"]),
+                "hot_ms": float(kv["hot_ms"]),
+                "hot_ms_per_col": float(kv["hot_ms_per_col"]),
+            }
+        )
+    return rows
+
+
 def build_eval_datasets(repo_root: Path, tmp_dir: Path) -> list[tuple[str, str, Path, int]]:
     # Evaluation seed strictly distinct from any dev/test seeds.
     rng = np.random.default_rng(20261209)
@@ -246,6 +273,7 @@ def main() -> int:
             "note": "CPU measurements are real; gpu_sim_hypothetical entries are analytical simulations, NOT physical GPU measurements.",
         },
         "datasets": [],
+        "pareto_b5_cpu": [],
         "gpu_sim_hypothetical": [],
     }
 
@@ -287,6 +315,14 @@ def main() -> int:
                 f"cow_paged={rec['nse_default']['paged_pinned_arena_B']:6d} "
                 f"dedup_saved={rec['nse_default']['dedup_saved_B']:6d}"
             )
+            if name in {"os_page_metadata_64k", "tensor_fp16_64k", "tensor_bf16_64k", "sparse_95_int8_64k", "nn_weights_int8_64k"}:
+                prows = run_pareto_b5(eval_bin, name, path, cols)
+                results["pareto_b5_cpu"].extend(prows)
+                summary = " | ".join(
+                    f"lam={r['lambda_permille']}: {r['stored_B']}B/{r['route']}/{r['hot_ms']:.3f}ms"
+                    for r in prows
+                )
+                print(f"  [PARETO_B5] {name}: {summary}")
 
     results["gpu_sim_hypothetical"] = run_gpu_sim(eval_bin)
     out_json.parent.mkdir(parents=True, exist_ok=True)
