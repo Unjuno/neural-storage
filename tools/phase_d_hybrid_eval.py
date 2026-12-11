@@ -3,7 +3,7 @@
 
 Compares PR #9 baseline CVAS against Hybrid Multi-Codec CVAS (Neural + BlockLz +
 BytePlaneLz + SparsePage + ExactLowRankPage) and external baselines (Dfl4K, zstd -3, lz4 -1)
-across all 10 workloads, including CPU Batched GEMM (K=1, K=8) and hypothetical 16 MiB GPU sim.
+across all 12 workloads, including CPU Batched GEMM (K=1, K=8) and hypothetical 16 MiB GPU sim.
 """
 
 import json
@@ -63,7 +63,7 @@ def main() -> int:
 
     hdr = (
         f"{'Workload':<24} {'RawB':>7} {'PR9_B':>7} {'HybB':>7} {'Dfl4K':>7} {'Zstd':>7} "
-        f"{'Codec':<11} {'CPU_K1':>7} {'CPU_K8':>7} {'GPU16M':>8}"
+        f"{'Codec':<13} {'CPU_K1':>7} {'CPU_K8':>7} {'GPU16M':>8}"
     )
     print(hdr)
     print("-" * len(hdr))
@@ -71,7 +71,7 @@ def main() -> int:
         z_s = str(r["zstd_stream_bytes"]) if r["zstd_stream_bytes"] is not None else "n/a"
         print(
             f"{r['name']:<24} {r['raw_bytes']:>7} {r['pr9_arena_bytes']:>7} {r['hybrid_total_bytes']:>7} "
-            f"{r['deflate_4k_bytes']:>7} {z_s:>7} {r['dominant_codec']:<11} "
+            f"{r['deflate_4k_bytes']:>7} {z_s:>7} {r['dominant_codec']:<13} "
             f"{r['cpu_k1_speedup']:>6.2f}x {r['cpu_k8_speedup']:>6.2f}x {r['gpu_sim_16m_spd']:>7.2f}x"
         )
     return 0

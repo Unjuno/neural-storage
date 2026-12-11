@@ -51,6 +51,8 @@ constexpr uint8_t kGnoCodecBlockLz = 2u;
 constexpr uint8_t kGnoCodecBytePlaneLz = 3u;
 constexpr uint8_t kGnoCodecSparsePage = 4u;
 constexpr uint8_t kGnoCodecLowRankPage = 5u;
+constexpr uint8_t kGnoCodecBytePlaneDirect = 6u;
+constexpr uint8_t kGnoCodecBytePlaneDirect4 = 7u;
 
 // Tensor element type / layout constants
 constexpr uint16_t kGnoElemInt8 = 1u;
@@ -107,7 +109,7 @@ struct GnoExtentDesc {
     uint32_t content_version;  // Immutable content version this extent belongs to
     uint32_t flags;            // kGnoExtent* bitmask
     uint16_t model_slot;       // 0 = raw/non-neural, 1..N = 1-based model index
-    uint8_t codec_mode;        // kGnoCodec* (0=Raw, 1=Neural, 2=BlockLz, 3=BytePlaneLz, 4=SparsePage, 5=LowRankPage)
+    uint8_t codec_mode;        // kGnoCodec* (0..7)
     uint8_t model_type;        // 0 = kEntropyModel, 1 = kCoordinateModel (when codec_mode == kGnoCodecNeural)
 };
 static_assert(sizeof(GnoExtentDesc) == 32, "GnoExtentDesc ABI size");

@@ -1,4 +1,4 @@
-#include "nse/gno_cvas.h"
+#include "nse/gno_delta_journal.h"
 #include "nse/train.h"
 #include <algorithm>
 #include <array>
@@ -217,12 +217,52 @@ WorkloadCase make_frequent_update_case() {
     return {"frequent_update_trace", rows, cols, 32, 5, plain, {m}, {nse::kCoordinateModel}};
 }
 
+WorkloadCase make_fp32_stride4_case() {
+    const uint32_t rows = 256, cols = 512; // 131,072 B = 32,768 FP32 elements
+    std::vector<uint8_t> plain(size_t(rows) * cols, 0);
+    std::mt19937 rng(5505);
+    for (size_t i = 0; i < plain.size(); i += 4) {
+        const uint32_t elem = uint32_t(i >> 2);
+        // Little-endian IEEE-754 FP32 tensor (TF32/quantized-style mantissa + clustered exponent/sign)
+        plain[i + 0] = ((rng() % 32) == 0) ? uint8_t(1u + (rng() % 15u)) : 0x00u; // low mantissa (sparse)
+        plain[i + 1] = uint8_t(((elem >> 2) & 0x07u) << 4);                        // mid mantissa (periodic)
+        plain[i + 2] = uint8_t(0x80u | ((elem & 0x1Fu) << 2));                     // high mantissa + exp LSB (periodic)
+        plain[i + 3] = ((rng() % 16) == 0) ? 0xBFu : 0x3Fu;                        // sign + exponent (modal)
+    }
+    nse::CoordinateTrainer ct;
+    for (size_t off = 0; off < 4 * nse::kPageSize; off += nse::kPageSize) {
+        ct.add(off, plain.data() + off, nse::kPageSize);
+    }
+    return {"nn_tensor_fp32_bytes", rows, cols, 4, 5, plain, {ct.fit()}, {nse::kCoordinateModel}};
+}
+
+WorkloadCase make_os_int32_pt_case() {
+    const uint32_t rows = 256, cols = 512; // 131,072 B = 32,768 32-bit OS PTEs
+    std::vector<uint8_t> plain(size_t(rows) * cols, 0);
+    std::mt19937 rng(6606);
+    for (size_t i = 0; i < plain.size(); i += 4) {
+        const uint32_t pte_idx = uint32_t(i >> 2);
+        // Little-endian 32-bit OS page-table / metadata entries
+        plain[i + 0] = uint8_t((pte_idx & 0x3Fu) << 2);                            // low PFN / offset (periodic 64)
+        plain[i + 1] = uint8_t(((pte_idx >> 6) & 0x03u) * 0x11u);                  // mid PFN region (RLE/periodic)
+        plain[i + 2] = ((rng() % 24) == 0) ? 0x03u : 0x01u;                        // ASID / CoW shared flags (sparse)
+        plain[i + 3] = ((rng() % 32) == 0) ? 0x83u : 0x80u;                        // Present + RO/RW protection (sparse)
+    }
+    nse::CoordinateTrainer ct;
+    for (size_t off = 0; off < 4 * nse::kPageSize; off += nse::kPageSize) {
+        ct.add(off, plain.data() + off, nse::kPageSize);
+    }
+    return {"os_int32_page_table", rows, cols, 16, 5, plain, {ct.fit()}, {nse::kCoordinateModel}};
+}
+
 std::string dominant_codec(const nse::GnoCvasAdapter::CodecSummary& cs) {
     struct Entry { const char* name; uint32_t cnt; };
     const Entry arr[] = {
         {"Neural", cs.neural_pages},
         {"LowRank", cs.lowrank_pages},
         {"Sparse", cs.sparse_pages},
+        {"BytePlaneDir4", cs.byte_plane_direct4_pages},
+        {"BytePlaneDir", cs.byte_plane_direct_pages},
         {"BytePlaneLz", cs.byte_plane_lz_pages},
         {"BlockLz", cs.block_lz_pages},
         {"Raw", cs.raw_pages}
@@ -252,6 +292,8 @@ int main(int argc, char** argv) {
         cases.push_back(make_structured_affine_case());
         cases.push_back(make_random_case());
         cases.push_back(make_frequent_update_case());
+        cases.push_back(make_fp32_stride4_case());
+        cases.push_back(make_os_int32_pt_case());
 
         for (const auto& cs : cases) {
             if (!dump_dir.empty()) {
@@ -310,7 +352,10 @@ int main(int argc, char** argv) {
             const double tlb_hit_rate = tlb_total ? double(tel_k1.tlb_hits) / double(tlb_total) : 0.0;
             const uint32_t direct_tiles_per_q = uint32_t(tel_k1.direct_tiles_executed / cs.repeat_queries);
 
-            // CoW updates + sliding compaction
+            // CoW updates + persistent delta journal + sliding compaction
+            nse::gno_journal::GnoDeltaJournal journal;
+            const size_t journal_ckpt_bytes = journal.append_checkpoint(hyb_adapter, h, 0, 1u);
+            size_t journal_delta_bytes = 0;
             std::vector<uint8_t> cur_plain = cs.plain;
             for (uint32_t u = 0; u < cs.cow_updates; ++u) {
                 const uint32_t pidx = (u * 3u) % num_pages;
@@ -320,8 +365,10 @@ int main(int argc, char** argv) {
                                          cur_plain.begin() + size_t(pidx) * nse::kPageSize + plen);
                 mod[u % plen] ^= 0x15u;
                 (void)hyb_adapter.update_page_cow(h, 0, pidx, mod);
+                journal_delta_bytes += journal.append_cow_delta(hyb_adapter, h, 0, 1u, pidx);
                 std::copy(mod.begin(), mod.end(), cur_plain.begin() + size_t(pidx) * nse::kPageSize);
             }
+            const size_t journal_compacted_bytes = journal.compact();
             (void)hyb_adapter.compact_arena();
             const double frag_after = hyb_adapter.arena_stats().external_fragmentation_ratio();
 
@@ -373,6 +420,9 @@ int main(int argc, char** argv) {
                       << ",\"cpu_hyb_k8_ms\":" << hyb_k8_ms
                       << ",\"cpu_k8_speedup\":" << (dense_k8_ms / std::max(1e-6, hyb_k8_ms))
                       << ",\"gpu_sim_16m_spd\":" << sim_16m.speedup_cvas_async_vs_raw_sync
+                      << ",\"journal_ckpt_bytes\":" << journal_ckpt_bytes
+                      << ",\"journal_delta_bytes\":" << journal_delta_bytes
+                      << ",\"journal_compacted_bytes\":" << journal_compacted_bytes
                       << "}\n";
 
             hyb_adapter.retire_object(h, 0);

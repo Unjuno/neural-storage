@@ -179,3 +179,25 @@ python3 tools/phase_d_hybrid_eval.py ./build/nse_gno_hybrid_bench .
 ```
 
 See [Hybrid Multi-Codec CVAS report](docs/gno-hybrid-cvas.md) and [reproducible results](docs/gno-hybrid-results.json).
+
+### Direct Stride-2 `BytePlaneDirect` GEMM & Page-Granular CVAS Delta Journal (Phase A/C/D)
+
+`include/nse/gno_hybrid_codec.h` (`kGnoCodecBytePlaneDirect = 6`) adds direct zero-decode batched GEMM on stride-2 byte-plane pages (BF16/FP16) using even/odd input prefix sums, `GnoCvasAdapter` adds a zero-copy admitted raw fast path with configurable `set_verify_crc_on_compute(bool)` (default `false` for privately owned immutable arena compute; admission, CoW, and `read_range` always verify CRC-32), and `include/nse/gno_delta_journal.h` adds a crash-safe, little-endian page-granular `Checkpoint` + `CowPageDelta` journal with `compact()`.
+
+```sh
+./build/nse_gno_byteplane_journal_tests
+python3 tools/phase_d_hybrid_eval.py ./build/nse_gno_hybrid_bench .
+```
+
+See [BytePlaneDirect & CVAS Delta Journal report](docs/gno-byteplane-journal.md) and [reproducible results](docs/gno-hybrid-results.json).
+
+### Stride-4 `BytePlaneDirect4` GEMM, Fused Streaming `BlockLz` GEMM, and POSIX `FileDeltaJournal` (Phase A/C/D)
+
+`include/nse/gno_hybrid_codec.h` (`kGnoCodecBytePlaneDirect4 = 7`) extends direct zero-decode batched GEMM to 4-byte-stride payloads (FP32/INT32 tensors and OS 32-bit page tables) via mod-4 column prefix sums (`cols % 4 == 0, 1, 2, 3`), adds row-flushed single-pass fused streaming `BlockLz` decode-and-accumulate GEMM (`fused_gemm_block_lz`), and `include/nse/gno_delta_journal.h` adds a real POSIX file-backed durable journal (`FileDeltaJournal`) with `write()`+`fsync()`, on-disk torn-tail `ftruncate()` recovery, fail-closed interior corruption detection, and atomic `compact()` (`fsync` temp file + `rename` + parent-directory `fsync`).
+
+```sh
+./build/nse_gno_stride4_posix_journal_tests
+python3 tools/phase_d_hybrid_eval.py ./build/nse_gno_hybrid_bench .
+```
+
+See [Stride-4 BytePlaneDirect4, Fused BlockLz & POSIX FileDeltaJournal report](docs/gno-stride4-fused-journal.md) and [12-workload reproducible results](docs/gno-hybrid-results.json).

@@ -37,6 +37,9 @@ struct GnoTelemetry {
     uint64_t direct_neural_tiles = 0;
     uint64_t direct_sparse_tiles = 0;
     uint64_t direct_lowrank_tiles = 0;
+    uint64_t direct_byteplane_tiles = 0;
+    uint64_t direct_byteplane4_tiles = 0;
+    uint64_t fused_blocklz_tiles = 0;
     uint64_t fallback_tiles_executed = 0;
     uint64_t jobs_submitted = 0;
     uint64_t jobs_completed = 0;
@@ -306,6 +309,8 @@ public:
         uint32_t neural_pages = 0;
         uint32_t block_lz_pages = 0;
         uint32_t byte_plane_lz_pages = 0;
+        uint32_t byte_plane_direct_pages = 0;
+        uint32_t byte_plane_direct4_pages = 0;
         uint32_t sparse_pages = 0;
         uint32_t lowrank_pages = 0;
         uint64_t arena_payload_bytes = 0;
@@ -328,6 +333,8 @@ public:
                 case kGnoCodecNeural: ++cs.neural_pages; break;
                 case kGnoCodecBlockLz: ++cs.block_lz_pages; break;
                 case kGnoCodecBytePlaneLz: ++cs.byte_plane_lz_pages; break;
+                case kGnoCodecBytePlaneDirect: ++cs.byte_plane_direct_pages; break;
+                case kGnoCodecBytePlaneDirect4: ++cs.byte_plane_direct4_pages; break;
                 case kGnoCodecSparsePage: ++cs.sparse_pages; break;
                 case kGnoCodecLowRankPage: ++cs.lowrank_pages; break;
                 default: break;
@@ -440,6 +447,16 @@ public:
                 }
             }
 
+            // 3b. 2-byte stride BytePlaneDirect (direct batched GEMM for BF16/FP16)
+            if (gno_hybrid::encode_byte_plane_direct(src, plen, tmp)) {
+                consider(tmp.data(), uint32_t(tmp.size()), kGnoCodecBytePlaneDirect, 0u, 0u, true, nullptr);
+            }
+
+            // 3c. 4-byte stride BytePlaneDirect4 (direct batched GEMM for FP32/INT32/OS PTEs)
+            if (gno_hybrid::encode_byte_plane_direct4(src, plen, tmp)) {
+                consider(tmp.data(), uint32_t(tmp.size()), kGnoCodecBytePlaneDirect4, 0u, 0u, true, nullptr);
+            }
+
             // 4. 2-byte stride BytePlaneLz (BF16/FP16)
             if (gno_hybrid::encode_byte_plane_lz(src, plen, tmp)) {
                 consider(tmp.data(), uint32_t(tmp.size()), kGnoCodecBytePlaneLz, 0u, 0u, false, nullptr);
@@ -506,6 +523,14 @@ public:
                     break;
                 case kGnoCodecBytePlaneLz:
                     ok = gno_hybrid::decode_byte_plane_lz(ptr, uint32_t(cp.payload.size()), verify_buf.data(), plen) &&
+                         (std::memcmp(verify_buf.data(), plain.data() + p_addr, plen) == 0);
+                    break;
+                case kGnoCodecBytePlaneDirect:
+                    ok = gno_hybrid::decode_byte_plane_direct(ptr, uint32_t(cp.payload.size()), verify_buf.data(), plen) &&
+                         (std::memcmp(verify_buf.data(), plain.data() + p_addr, plen) == 0);
+                    break;
+                case kGnoCodecBytePlaneDirect4:
+                    ok = gno_hybrid::decode_byte_plane_direct4(ptr, uint32_t(cp.payload.size()), verify_buf.data(), plen) &&
                          (std::memcmp(verify_buf.data(), plain.data() + p_addr, plen) == 0);
                     break;
                 case kGnoCodecSparsePage:
@@ -758,6 +783,12 @@ public:
             gno_hybrid::encode_lowrank_page(old_ver->lowrank_basis, new_page_bytes.data(), expected_len, htmp)) {
             consider_hybrid(htmp, kGnoCodecLowRankPage, true);
         }
+        if (gno_hybrid::encode_byte_plane_direct(new_page_bytes.data(), expected_len, htmp)) {
+            consider_hybrid(htmp, kGnoCodecBytePlaneDirect, true);
+        }
+        if (gno_hybrid::encode_byte_plane_direct4(new_page_bytes.data(), expected_len, htmp)) {
+            consider_hybrid(htmp, kGnoCodecBytePlaneDirect4, true);
+        }
         if (gno_hybrid::encode_byte_plane_lz(new_page_bytes.data(), expected_len, htmp)) {
             consider_hybrid(htmp, kGnoCodecBytePlaneLz, false);
         }
@@ -943,6 +974,8 @@ public:
         // Precompute input prefix sums ONLY if any page uses BitProgram direct evaluation
         bool need_prefix = false;
         bool need_lr_proj = false;
+        bool need_bp_prefix = false;
+        bool need_bp4_prefix = false;
         for (uint64_t eid : ver->page_extent_ids) {
             const auto& rec = extents_.at(eid);
             if (rec.has_bit_program && rec.desc.codec_mode == kGnoCodecNeural &&
@@ -950,6 +983,10 @@ public:
                 need_prefix = true;
             } else if (rec.desc.codec_mode == kGnoCodecLowRankPage) {
                 need_lr_proj = true;
+            } else if (rec.desc.codec_mode == kGnoCodecBytePlaneDirect) {
+                need_bp_prefix = true;
+            } else if (rec.desc.codec_mode == kGnoCodecBytePlaneDirect4) {
+                need_bp4_prefix = true;
             }
         }
         if (need_prefix) {
@@ -976,6 +1013,39 @@ public:
                     const uint8_t* xrow = X.data() + size_t(c) * batch_cols;
                     for (uint32_t k = 0; k < batch_cols; ++k) {
                         pt[k] += vc * int64_t(signed_byte(xrow[k]));
+                    }
+                }
+            }
+        }
+        if (need_bp_prefix) {
+            const size_t stride = size_t(ver->cols) + 1u;
+            job.prefix_x_even.assign(size_t(batch_cols) * stride, 0);
+            job.prefix_x_odd.assign(size_t(batch_cols) * stride, 0);
+            for (uint32_t c = 0; c < ver->cols; ++c) {
+                const uint8_t* xrow = X.data() + size_t(c) * batch_cols;
+                const bool is_even = ((c & 1u) == 0u);
+                for (uint32_t k = 0; k < batch_cols; ++k) {
+                    const int64_t xv = int64_t(signed_byte(xrow[k]));
+                    const size_t base = size_t(k) * stride;
+                    job.prefix_x_even[base + c + 1u] = job.prefix_x_even[base + c] + (is_even ? xv : 0);
+                    job.prefix_x_odd[base + c + 1u] = job.prefix_x_odd[base + c] + (is_even ? 0 : xv);
+                }
+            }
+        }
+        if (need_bp4_prefix) {
+            const size_t stride = size_t(ver->cols) + 1u;
+            for (uint32_t lane = 0; lane < 4u; ++lane) {
+                job.prefix_x_mod4[lane].assign(size_t(batch_cols) * stride, 0);
+            }
+            for (uint32_t c = 0; c < ver->cols; ++c) {
+                const uint8_t* xrow = X.data() + size_t(c) * batch_cols;
+                const uint32_t clane = c & 3u;
+                for (uint32_t k = 0; k < batch_cols; ++k) {
+                    const int64_t xv = int64_t(signed_byte(xrow[k]));
+                    const size_t base = size_t(k) * stride;
+                    for (uint32_t lane = 0; lane < 4u; ++lane) {
+                        job.prefix_x_mod4[lane][base + c + 1u] =
+                            job.prefix_x_mod4[lane][base + c] + (lane == clane ? xv : 0);
                     }
                 }
             }
@@ -1168,6 +1238,195 @@ public:
         return resolve_live_slot(h, asid, kGnoRightsNone).current_version->content_version;
     }
     uint32_t live_extent_count() const noexcept { return uint32_t(extents_.size()); }
+    void set_verify_crc_on_compute(bool enable) noexcept { verify_crc_on_compute_ = enable; }
+    bool verify_crc_on_compute() const noexcept { return verify_crc_on_compute_; }
+    uint32_t object_asid(GnoHandle h) const {
+        if (!h.is_valid() || h.slot() >= kGnoMaxObjects) throw std::invalid_argument("invalid handle");
+        const auto& slot = slots_[h.slot()];
+        if (!slot.occupied || slot.retiring || slot.retired_forever || slot.generation != h.generation())
+            throw std::runtime_error("stale handle");
+        return slot.owner_asid;
+    }
+
+    struct ExportedPage {
+        GnoExtentDesc desc{};
+        std::vector<uint8_t> payload;
+    };
+    struct ExportedSnapshot {
+        uint32_t asid = 0;
+        uint32_t rows = 0;
+        uint32_t cols = 0;
+        uint32_t rights_mask = 0;
+        uint32_t content_version = 1;
+        bool hybrid_codecs_enabled = false;
+        std::vector<Model> models;
+        std::vector<uint8_t> types;
+        gno_hybrid::GnoLowRankBasis lowrank_basis;
+        std::vector<ExportedPage> pages;
+    };
+
+    ExportedPage export_page(GnoHandle h, uint32_t asid, uint32_t page_idx) const {
+        const auto& slot = resolve_live_slot(h, asid, kGnoRightsRead);
+        const auto& ver = *slot.current_version;
+        if (page_idx >= ver.page_extent_ids.size()) throw std::out_of_range("page_idx out of range");
+        const auto& rec = extents_.at(ver.page_extent_ids[page_idx]);
+        ExportedPage ep{};
+        ep.desc = rec.desc;
+        if (rec.has_arena_extent && rec.desc.compressed_bytes > 0u) {
+            const uint8_t* ptr = arena_.data(rec.arena_extent);
+            ep.payload.assign(ptr, ptr + rec.desc.compressed_bytes);
+        }
+        return ep;
+    }
+
+    ExportedSnapshot export_snapshot(GnoHandle h, uint32_t asid) const {
+        const auto& slot = resolve_live_slot(h, asid, kGnoRightsRead);
+        const auto& ver = *slot.current_version;
+        ExportedSnapshot snap{};
+        snap.asid = asid;
+        snap.rows = ver.rows;
+        snap.cols = ver.cols;
+        snap.rights_mask = slot.rights_mask;
+        snap.content_version = ver.content_version;
+        snap.hybrid_codecs_enabled = slot.hybrid_codecs_enabled;
+        snap.models = ver.models;
+        snap.types = ver.types;
+        snap.lowrank_basis = ver.lowrank_basis;
+        snap.pages.reserve(ver.page_extent_ids.size());
+        for (uint32_t p = 0; p < ver.page_extent_ids.size(); ++p) {
+            snap.pages.push_back(export_page(h, asid, p));
+        }
+        return snap;
+    }
+
+    GnoHandle admit_exported_snapshot(const ExportedSnapshot& snap,
+                                      uint32_t requested_base_vpn = UINT32_MAX) {
+        if (snap.asid >= kGnoMaxAsids || !snap.rows || !snap.cols)
+            throw std::invalid_argument("invalid snapshot metadata");
+        const uint64_t logical_bytes = uint64_t(snap.rows) * uint64_t(snap.cols);
+        const uint32_t num_pages = uint32_t((logical_bytes + kGnoPageSize - 1u) / kGnoPageSize);
+        if (snap.pages.size() != num_pages || snap.models.size() != snap.types.size())
+            throw std::invalid_argument("snapshot page/model mismatch");
+
+        uint32_t slot_idx = UINT32_MAX;
+        for (uint32_t i = 0; i < kGnoMaxObjects; ++i) {
+            if (!slots_[i].occupied && !slots_[i].retired_forever && slots_[i].versions.empty()) {
+                slot_idx = i;
+                break;
+            }
+        }
+        if (slot_idx == UINT32_MAX) throw std::runtime_error("object slot table exhausted");
+        const uint32_t base_vpn = find_free_vpn_range(snap.asid, num_pages, requested_base_vpn);
+        if (base_vpn == UINT32_MAX) throw std::runtime_error("ASID virtual address space exhausted");
+
+        // Verify every page's decode + CRC-32 before arena allocation
+        std::array<uint8_t, kGnoPageSize> scratch{};
+        std::vector<BitProgram> progs(num_pages);
+        std::vector<bool> has_bp(num_pages, false);
+        for (uint32_t p = 0; p < num_pages; ++p) {
+            const auto& pg = snap.pages[p];
+            const uint32_t plen = page_byte_len(logical_bytes, p);
+            const uint64_t p_addr = uint64_t(p) * kGnoPageSize;
+            if (pg.desc.logical_bytes != plen || pg.payload.size() != pg.desc.compressed_bytes)
+                throw std::runtime_error("snapshot page length mismatch");
+            const uint8_t* ptr = pg.payload.empty() ? nullptr : pg.payload.data();
+            bool ok = false;
+            switch (pg.desc.codec_mode) {
+                case kGnoCodecRaw:
+                    ok = (pg.payload.size() == plen) && (crc32(ptr, plen) == pg.desc.crc32);
+                    break;
+                case kGnoCodecNeural: {
+                    if (!pg.desc.model_slot || pg.desc.model_slot > snap.models.size()) break;
+                    const PageMeta meta{pg.desc.compressed_bytes, kNeural, pg.desc.crc32};
+                    const uint32_t mi = pg.desc.model_slot - 1u;
+                    if (pg.desc.model_type == kCoordinateModel) {
+                        ok = decode_coordinate(snap.models[mi], p_addr, ptr, meta, scratch.data(), plen);
+                        if (ok && compile_bit_program(snap.models[mi], p_addr, progs[p])) has_bp[p] = true;
+                    } else {
+                        ok = decode_page(snap.models[mi], ptr, meta, scratch.data(), plen);
+                    }
+                    break;
+                }
+                case kGnoCodecBlockLz:
+                    ok = gno_hybrid::decode_block_lz(ptr, pg.desc.compressed_bytes, scratch.data(), plen) &&
+                         (crc32(scratch.data(), plen) == pg.desc.crc32);
+                    break;
+                case kGnoCodecBytePlaneLz:
+                    ok = gno_hybrid::decode_byte_plane_lz(ptr, pg.desc.compressed_bytes, scratch.data(), plen) &&
+                         (crc32(scratch.data(), plen) == pg.desc.crc32);
+                    break;
+                case kGnoCodecSparsePage:
+                    ok = gno_hybrid::decode_sparse_page(ptr, pg.desc.compressed_bytes, scratch.data(), plen) &&
+                         (crc32(scratch.data(), plen) == pg.desc.crc32);
+                    break;
+                case kGnoCodecLowRankPage:
+                    ok = gno_hybrid::decode_lowrank_page(snap.lowrank_basis, ptr, pg.desc.compressed_bytes,
+                                                         scratch.data(), plen) &&
+                         (crc32(scratch.data(), plen) == pg.desc.crc32);
+                    break;
+                case kGnoCodecBytePlaneDirect:
+                    ok = gno_hybrid::decode_byte_plane_direct(ptr, pg.desc.compressed_bytes, scratch.data(), plen) &&
+                         (crc32(scratch.data(), plen) == pg.desc.crc32);
+                    break;
+                case kGnoCodecBytePlaneDirect4:
+                    ok = gno_hybrid::decode_byte_plane_direct4(ptr, pg.desc.compressed_bytes, scratch.data(), plen) &&
+                         (crc32(scratch.data(), plen) == pg.desc.crc32);
+                    break;
+                default:
+                    ok = false;
+                    break;
+            }
+            if (!ok) {
+                ++telemetry_.crc_rejections;
+                throw std::runtime_error("snapshot restore CRC/codec verification failed");
+            }
+        }
+
+        std::vector<uint64_t> allocated_ids;
+        allocated_ids.reserve(num_pages);
+        try {
+            for (uint32_t p = 0; p < num_pages; ++p) {
+                const auto& pg = snap.pages[p];
+                const uint8_t* ptr = pg.payload.empty() ? nullptr : pg.payload.data();
+                const uint64_t eid = alloc_extent_record(
+                    ptr, pg.desc.compressed_bytes, pg.desc.logical_bytes, pg.desc.crc32,
+                    pg.desc.content_version, pg.desc.flags & ~kGnoExtentCowShared,
+                    pg.desc.model_slot, pg.desc.codec_mode, pg.desc.model_type, has_bp[p], progs[p]);
+                allocated_ids.push_back(eid);
+            }
+        } catch (...) {
+            for (uint64_t eid : allocated_ids) release_extent_ref(eid);
+            throw;
+        }
+
+        auto ver = std::make_shared<VersionSnapshot>();
+        ver->content_version = snap.content_version;
+        ver->rows = snap.rows;
+        ver->cols = snap.cols;
+        ver->logical_bytes = logical_bytes;
+        ver->models = snap.models;
+        ver->types = snap.types;
+        ver->lowrank_basis = snap.lowrank_basis;
+        ver->page_extent_ids = std::move(allocated_ids);
+        ver->pin_count = 0u;
+
+        auto& slot = slots_[slot_idx];
+        slot.occupied = true;
+        slot.retiring = false;
+        slot.hybrid_codecs_enabled = snap.hybrid_codecs_enabled;
+        slot.owner_asid = snap.asid;
+        slot.rights_mask = snap.rights_mask;
+        slot.base_vpn = base_vpn;
+        slot.num_pages = num_pages;
+        slot.current_version = ver;
+        slot.versions.push_back(ver);
+
+        const uint32_t cur_epoch = asid_epochs_[snap.asid];
+        for (uint32_t p = 0; p < num_pages; ++p) {
+            map_pte(snap.asid, base_vpn + p, ver->page_extent_ids[p], cur_epoch, snap.rights_mask);
+        }
+        return GnoHandle::make(slot.generation, slot_idx);
+    }
 
 private:
     struct ExtentRecord {
@@ -1215,6 +1474,9 @@ private:
         std::shared_ptr<VersionSnapshot> version;
         std::vector<uint8_t> x;
         std::vector<int64_t> prefix_x;
+        std::vector<int64_t> prefix_x_even;
+        std::vector<int64_t> prefix_x_odd;
+        std::array<std::vector<int64_t>, 4> prefix_x_mod4;
         std::vector<int64_t> lowrank_proj;
         std::vector<int64_t> partial_y;
     };
@@ -1360,7 +1622,7 @@ private:
     }
 
     bool decode_extent_checked(uint64_t eid, const VersionSnapshot& ver,
-                               uint64_t page_addr, uint8_t* out) const {
+                               uint64_t page_addr, uint8_t* out, bool verify_crc = true) const {
         const auto& rec = extents_.at(eid);
         const uint8_t* ptr = rec.has_arena_extent ? arena_.data(rec.arena_extent) : nullptr;
         const uint32_t len = rec.desc.logical_bytes;
@@ -1368,7 +1630,7 @@ private:
             case kGnoCodecRaw: {
                 if (len != rec.desc.compressed_bytes || !ptr) return false;
                 std::memcpy(out, ptr, len);
-                return crc32(out, len) == rec.desc.crc32;
+                return !verify_crc || (crc32(out, len) == rec.desc.crc32);
             }
             case kGnoCodecNeural: {
                 if (!rec.desc.model_slot || rec.desc.model_slot > ver.models.size()) return false;
@@ -1381,17 +1643,23 @@ private:
             }
             case kGnoCodecBlockLz:
                 return gno_hybrid::decode_block_lz(ptr, rec.desc.compressed_bytes, out, len) &&
-                       (crc32(out, len) == rec.desc.crc32);
+                       (!verify_crc || (crc32(out, len) == rec.desc.crc32));
             case kGnoCodecBytePlaneLz:
                 return gno_hybrid::decode_byte_plane_lz(ptr, rec.desc.compressed_bytes, out, len) &&
-                       (crc32(out, len) == rec.desc.crc32);
+                       (!verify_crc || (crc32(out, len) == rec.desc.crc32));
             case kGnoCodecSparsePage:
                 return gno_hybrid::decode_sparse_page(ptr, rec.desc.compressed_bytes, out, len) &&
-                       (crc32(out, len) == rec.desc.crc32);
+                       (!verify_crc || (crc32(out, len) == rec.desc.crc32));
             case kGnoCodecLowRankPage:
                 return gno_hybrid::decode_lowrank_page(ver.lowrank_basis, ptr, rec.desc.compressed_bytes,
                                                        out, len) &&
-                       (crc32(out, len) == rec.desc.crc32);
+                       (!verify_crc || (crc32(out, len) == rec.desc.crc32));
+            case kGnoCodecBytePlaneDirect:
+                return gno_hybrid::decode_byte_plane_direct(ptr, rec.desc.compressed_bytes, out, len) &&
+                       (!verify_crc || (crc32(out, len) == rec.desc.crc32));
+            case kGnoCodecBytePlaneDirect4:
+                return gno_hybrid::decode_byte_plane_direct4(ptr, rec.desc.compressed_bytes, out, len) &&
+                       (!verify_crc || (crc32(out, len) == rec.desc.crc32));
             default:
                 return false;
         }
@@ -1532,11 +1800,73 @@ private:
             return true;
         }
 
-        // Route 4: Checked page-decode fallback (Raw, BlockLz, BytePlaneLz, Entropy, nonlinear)
-        std::array<uint8_t, kGnoPageSize> page_buf{};
-        if (!decode_extent_checked(eid, ver, p_start, page_buf.data())) {
-            ++telemetry_.crc_rejections;
-            return false;
+        // Route 3b: Direct Stride-2 BytePlaneDirect GEMM (zero 4 KiB decode)
+        if (rec.desc.codec_mode == kGnoCodecBytePlaneDirect && rec.has_arena_extent &&
+            !job.prefix_x_even.empty()) {
+            const bool ok = gno_hybrid::direct_gemm_byte_plane_direct(
+                arena_.data(rec.arena_extent), rec.desc.compressed_bytes,
+                p_start, rec.desc.logical_bytes, ver.cols,
+                job.prefix_x_even.data(), job.prefix_x_odd.data(),
+                job.x.data(), K, job.partial_y.data());
+            if (!ok) {
+                ++telemetry_.crc_rejections;
+                return false;
+            }
+            ++telemetry_.direct_tiles_executed;
+            ++telemetry_.direct_byteplane_tiles;
+            return true;
+        }
+
+        // Route 3c: Direct Stride-4 BytePlaneDirect4 GEMM (zero 4 KiB decode)
+        if (rec.desc.codec_mode == kGnoCodecBytePlaneDirect4 && rec.has_arena_extent &&
+            !job.prefix_x_mod4[0].empty()) {
+            const int64_t* const p4[4] = {
+                job.prefix_x_mod4[0].data(),
+                job.prefix_x_mod4[1].data(),
+                job.prefix_x_mod4[2].data(),
+                job.prefix_x_mod4[3].data(),
+            };
+            const bool ok = gno_hybrid::direct_gemm_byte_plane_direct4(
+                arena_.data(rec.arena_extent), rec.desc.compressed_bytes,
+                p_start, rec.desc.logical_bytes, ver.cols,
+                p4, job.x.data(), K, job.partial_y.data());
+            if (!ok) {
+                ++telemetry_.crc_rejections;
+                return false;
+            }
+            ++telemetry_.direct_tiles_executed;
+            ++telemetry_.direct_byteplane4_tiles;
+            return true;
+        }
+
+        // Route 3d: Fused single-pass streaming BlockLz decode-and-accumulate GEMM
+        if (rec.desc.codec_mode == kGnoCodecBlockLz && rec.has_arena_extent) {
+            const bool ok = gno_hybrid::fused_gemm_block_lz(
+                arena_.data(rec.arena_extent), rec.desc.compressed_bytes,
+                p_start, rec.desc.logical_bytes, ver.cols,
+                job.x.data(), K, job.partial_y.data(),
+                verify_crc_on_compute_, rec.desc.crc32);
+            if (!ok) {
+                ++telemetry_.crc_rejections;
+                return false;
+            }
+            ++telemetry_.fused_blocklz_tiles;
+            ++telemetry_.fallback_tiles_executed;
+            return true;
+        }
+
+        // Route 4: Fallback (zero-copy scan for admitted Raw when !verify_crc_on_compute_, else decode)
+        uint8_t page_buf[kGnoPageSize];
+        const uint8_t* page_ptr = nullptr;
+        if (rec.desc.codec_mode == kGnoCodecRaw && !verify_crc_on_compute_ &&
+            rec.has_arena_extent && rec.desc.compressed_bytes == rec.desc.logical_bytes) {
+            page_ptr = arena_.data(rec.arena_extent);
+        } else {
+            if (!decode_extent_checked(eid, ver, p_start, page_buf, verify_crc_on_compute_)) {
+                ++telemetry_.crc_rejections;
+                return false;
+            }
+            page_ptr = page_buf;
         }
         for (uint32_t r = first_row; r <= last_row; ++r) {
             const uint64_t r_start = uint64_t(r) * ver.cols;
@@ -1547,7 +1877,7 @@ private:
             const uint32_t len = uint32_t(seg_hi - seg_lo);
             int64_t* yrow = job.partial_y.data() + size_t(r) * K;
             for (uint32_t i = 0; i < len; ++i) {
-                const int64_t a = int64_t(signed_byte(page_buf[p0 + i]));
+                const int64_t a = int64_t(signed_byte(page_ptr[p0 + i]));
                 const uint8_t* xrow = job.x.data() + size_t(c0 + i) * K;
                 for (uint32_t k = 0; k < K; ++k) {
                     yrow[k] += a * int64_t(signed_byte(xrow[k]));
@@ -1627,6 +1957,7 @@ private:
     uint64_t next_job_id_ = 1u;
     std::unordered_map<uint64_t, JobRecord> finished_jobs_;
 
+    bool verify_crc_on_compute_ = false;
     mutable GnoTelemetry telemetry_{};
 };
 
