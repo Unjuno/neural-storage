@@ -222,6 +222,7 @@ void test_h7b_selective_invalidation() {
     opt.max_logical_bytes = 8ull << 20;
     opt.max_prepared_cache_bytes = 8ull << 20;
     opt.selective_cache_invalidation = true;
+    opt.incremental_plan_patching = false;
 
     nse::StorageService store(opt);
     auto capA = store.create_bytes(mA, R, C, 1);
