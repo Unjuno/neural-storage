@@ -27,6 +27,7 @@ StorageOptions make_options(uint64_t arena=4ull<<20,uint64_t logical=4ull<<20,
     out.arena_bytes=arena;out.max_logical_bytes=logical;
     out.max_objects=objects;out.max_grants=grants;
     out.max_prepared_cache_bytes=cache;
+    out.incremental_plan_patching=false;
     return out;
 }
 
