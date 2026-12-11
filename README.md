@@ -213,6 +213,17 @@ python3 tools/phase_d_hybrid_eval.py ./build/nse_gno_hybrid_bench .
 
 See [Cross-ASID Page Dedup & PreparedGemmInput Reuse report](docs/gno-dedup-input-reuse.md) and [reproducible results](docs/gno-hybrid-results.json).
 
+### Lazy `PreparedGemmInput` Plane Materialization, Shared-Basis `ExactLowRank` `V * X` Cache & K-Tiled `BytePlaneDirect` GEMM (Phase C.2)
+
+`include/nse/gno_cvas.h` refactors `PreparedGemmInput` so `prepare_gemm_input` performs zero prefix-sum work upfront and lazily materializes only the prefix planes actually touched (`full` for `Neural`, stride-2 for `BytePlaneDirect`, stride-4 for `BytePlaneDirect4`, and 0 planes for `ExactLowRankPage`/`SparsePage`/`BlockLz`/`Raw`), while adding a zero-collision shared-basis `ExactLowRank` `V * X` projection cache (`lowrank_vx_cache`, keyed by `(rank, cols, denom, raw_denom, crc32(V))` + exact `V` equality) with `lowrank_vx_hits` / `lowrank_vx_misses` telemetry. `include/nse/gno_hybrid_codec.h` adds compiler-vectorizable `K = 8`-blocked inner accumulation helpers in `BytePlaneDirect` and `BytePlaneDirect4` preserving exact `int32_t`/`int64_t` parity.
+
+```sh
+./build/nse_gno_lazy_prepared_lowrank_tests
+python3 tools/phase_d_hybrid_eval.py ./build/nse_gno_hybrid_bench .
+```
+
+See [Lazy PreparedGemmInput & Shared-Basis LowRank Reuse report](docs/gno-lazy-prepared-lowrank.md) and [reproducible results](docs/gno-hybrid-results.json).
+
 ## Exact sparse, integer low-rank & byte-plane direct compute (Phase B.2 / B.3 / C / D.7)
 
 `include/nse/structured_abi.h` and `include/nse/structured_compute.h` add flat, pointer-free POD descriptors (`StructuredBlobHeader` 64 B, `SparseCsrDescriptor` 32 B, `LowRankDescriptor` 48 B, `BytePlaneDescriptor` 32 B) with dual CRC-32 checks, lossless `SparseCsrMatrix`, `ExactLowRankMatrix` ($A = \frac{1}{D} U V^T + R$ via `__int128` Bareiss skeleton + deterministic RPCA/masked-ALS), and `BytePlaneMatrix` (stride-2/4 byte-plane de-interleaving for BF16/FP16/INT16/INT32 tensors), a unified 6-route batch-aware `StructuredDispatch` (`direct`, `dictionary`, `sparse_csr`, `exact_lowrank`, `byte_plane`, `dense`) with resident-array and runtime-batch budget enforcement, and a hypothetical GPU GEMM/Tensor-Core analytical simulator.
@@ -274,3 +285,17 @@ Across the unified 4-tenant lifecycle (Release `-O3`, x86_64 host CPU, 100% bit-
 - **Direct Compute Speedup (Host CPU)**: **11.94×** (`BytePlaneDirect4`), **8.41×** (`BytePlaneDirect`), **2.82×** (`Fused BlockLz`), **11.78×** (`ExactLowRank`), and **33.16×** (`SparseCSR`).
 
 Host CPU measurements and deterministic counters only; no physical GPU execution is claimed. See [Unified Phase A–D Evaluation](docs/unified-gpu-os-eval.md) and `docs/unified-gpu-os-eval.json`.
+
+### Unified Crash-Consistent Single-Envelope Persistence (`UnifiedStorageEnvelope`)
+
+`include/nse/unified_envelope.h` unifies CVAS (`cvas.gnoj`), `StorageService` (`service.nsj`), and H8b persistent plan sidecar (`plans.sidecar`) under a single 92-byte generation-stamped atomic manifest (`manifest.nseenv`, magic `NSEENV01`, explicit little-endian, dual CRC-32, `manifest.nseenv.tmp` → `fsync` → atomic `rename` → directory `fsync`), stacked on PR #27 with PR #26's lazy `PreparedGemmInput` and shared-basis `ExactLowRank` `V*X` reuse folded in.
+
+```sh
+./build/nse_unified_envelope_crash_tests
+./build/nse_unified_gpu_os_bench --json docs/unified-gpu-os-eval.json
+```
+
+- **6-Scenario POSIX Fault-Injection Matrix (`tests/test_unified_envelope_crash.cpp`)**: verifies clean multi-epoch warm recovery (`400/400` hot hits + cross-ASID dedup restored), cross-store skew rollback (uncommitted CVAS tail truncated to manifest watermark), orphan `manifest.nseenv.tmp` ignore, corrupted/missing `plans.sidecar` graceful degradation (`sidecar_degraded = true` + 100% bit-exact cold prepare), fail-closed corrupted `manifest.nseenv` (`0` published handles), and atomic `compact_all()` with O(1) POSIX hardlink backup recovery.
+- **Full-Envelope Compaction & Folded PR #26 Metrics**: `compact_all()` shrinks the full 4-tenant + 4-layer envelope **4.91×** (`1,834,468 B → 373,599 B`; `cvas.gnoj` `62,353 → 55,064 B`, `service.nsj` `1,717,872 → 264,292 B`, `plans.sidecar` `54,151 B`, `manifest.nseenv` `92 B`) with `81` restored CVAS dedup hits and `400/400` warm plan hits; lazy `PreparedGemmInput` achieves `ready_mask = 0/0` and `7/1` (`87.5%`) shared-basis `ExactLowRank` `V*X` reuse across 8 objects on 4 tenants.
+
+See [Unified Storage Envelope report](docs/unified-storage-envelope.md) and `docs/unified-gpu-os-eval.json`.
