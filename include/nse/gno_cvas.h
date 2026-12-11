@@ -38,6 +38,8 @@ struct GnoTelemetry {
     uint64_t direct_sparse_tiles = 0;
     uint64_t direct_lowrank_tiles = 0;
     uint64_t direct_byteplane_tiles = 0;
+    uint64_t direct_byteplane4_tiles = 0;
+    uint64_t fused_blocklz_tiles = 0;
     uint64_t fallback_tiles_executed = 0;
     uint64_t jobs_submitted = 0;
     uint64_t jobs_completed = 0;
@@ -308,6 +310,7 @@ public:
         uint32_t block_lz_pages = 0;
         uint32_t byte_plane_lz_pages = 0;
         uint32_t byte_plane_direct_pages = 0;
+        uint32_t byte_plane_direct4_pages = 0;
         uint32_t sparse_pages = 0;
         uint32_t lowrank_pages = 0;
         uint64_t arena_payload_bytes = 0;
@@ -331,6 +334,7 @@ public:
                 case kGnoCodecBlockLz: ++cs.block_lz_pages; break;
                 case kGnoCodecBytePlaneLz: ++cs.byte_plane_lz_pages; break;
                 case kGnoCodecBytePlaneDirect: ++cs.byte_plane_direct_pages; break;
+                case kGnoCodecBytePlaneDirect4: ++cs.byte_plane_direct4_pages; break;
                 case kGnoCodecSparsePage: ++cs.sparse_pages; break;
                 case kGnoCodecLowRankPage: ++cs.lowrank_pages; break;
                 default: break;
@@ -448,6 +452,11 @@ public:
                 consider(tmp.data(), uint32_t(tmp.size()), kGnoCodecBytePlaneDirect, 0u, 0u, true, nullptr);
             }
 
+            // 3c. 4-byte stride BytePlaneDirect4 (direct batched GEMM for FP32/INT32/OS PTEs)
+            if (gno_hybrid::encode_byte_plane_direct4(src, plen, tmp)) {
+                consider(tmp.data(), uint32_t(tmp.size()), kGnoCodecBytePlaneDirect4, 0u, 0u, true, nullptr);
+            }
+
             // 4. 2-byte stride BytePlaneLz (BF16/FP16)
             if (gno_hybrid::encode_byte_plane_lz(src, plen, tmp)) {
                 consider(tmp.data(), uint32_t(tmp.size()), kGnoCodecBytePlaneLz, 0u, 0u, false, nullptr);
@@ -518,6 +527,10 @@ public:
                     break;
                 case kGnoCodecBytePlaneDirect:
                     ok = gno_hybrid::decode_byte_plane_direct(ptr, uint32_t(cp.payload.size()), verify_buf.data(), plen) &&
+                         (std::memcmp(verify_buf.data(), plain.data() + p_addr, plen) == 0);
+                    break;
+                case kGnoCodecBytePlaneDirect4:
+                    ok = gno_hybrid::decode_byte_plane_direct4(ptr, uint32_t(cp.payload.size()), verify_buf.data(), plen) &&
                          (std::memcmp(verify_buf.data(), plain.data() + p_addr, plen) == 0);
                     break;
                 case kGnoCodecSparsePage:
@@ -773,6 +786,9 @@ public:
         if (gno_hybrid::encode_byte_plane_direct(new_page_bytes.data(), expected_len, htmp)) {
             consider_hybrid(htmp, kGnoCodecBytePlaneDirect, true);
         }
+        if (gno_hybrid::encode_byte_plane_direct4(new_page_bytes.data(), expected_len, htmp)) {
+            consider_hybrid(htmp, kGnoCodecBytePlaneDirect4, true);
+        }
         if (gno_hybrid::encode_byte_plane_lz(new_page_bytes.data(), expected_len, htmp)) {
             consider_hybrid(htmp, kGnoCodecBytePlaneLz, false);
         }
@@ -959,6 +975,7 @@ public:
         bool need_prefix = false;
         bool need_lr_proj = false;
         bool need_bp_prefix = false;
+        bool need_bp4_prefix = false;
         for (uint64_t eid : ver->page_extent_ids) {
             const auto& rec = extents_.at(eid);
             if (rec.has_bit_program && rec.desc.codec_mode == kGnoCodecNeural &&
@@ -968,6 +985,8 @@ public:
                 need_lr_proj = true;
             } else if (rec.desc.codec_mode == kGnoCodecBytePlaneDirect) {
                 need_bp_prefix = true;
+            } else if (rec.desc.codec_mode == kGnoCodecBytePlaneDirect4) {
+                need_bp4_prefix = true;
             }
         }
         if (need_prefix) {
@@ -1010,6 +1029,24 @@ public:
                     const size_t base = size_t(k) * stride;
                     job.prefix_x_even[base + c + 1u] = job.prefix_x_even[base + c] + (is_even ? xv : 0);
                     job.prefix_x_odd[base + c + 1u] = job.prefix_x_odd[base + c] + (is_even ? 0 : xv);
+                }
+            }
+        }
+        if (need_bp4_prefix) {
+            const size_t stride = size_t(ver->cols) + 1u;
+            for (uint32_t lane = 0; lane < 4u; ++lane) {
+                job.prefix_x_mod4[lane].assign(size_t(batch_cols) * stride, 0);
+            }
+            for (uint32_t c = 0; c < ver->cols; ++c) {
+                const uint8_t* xrow = X.data() + size_t(c) * batch_cols;
+                const uint32_t clane = c & 3u;
+                for (uint32_t k = 0; k < batch_cols; ++k) {
+                    const int64_t xv = int64_t(signed_byte(xrow[k]));
+                    const size_t base = size_t(k) * stride;
+                    for (uint32_t lane = 0; lane < 4u; ++lane) {
+                        job.prefix_x_mod4[lane][base + c + 1u] =
+                            job.prefix_x_mod4[lane][base + c] + (lane == clane ? xv : 0);
+                    }
                 }
             }
         }
@@ -1331,6 +1368,10 @@ public:
                     ok = gno_hybrid::decode_byte_plane_direct(ptr, pg.desc.compressed_bytes, scratch.data(), plen) &&
                          (crc32(scratch.data(), plen) == pg.desc.crc32);
                     break;
+                case kGnoCodecBytePlaneDirect4:
+                    ok = gno_hybrid::decode_byte_plane_direct4(ptr, pg.desc.compressed_bytes, scratch.data(), plen) &&
+                         (crc32(scratch.data(), plen) == pg.desc.crc32);
+                    break;
                 default:
                     ok = false;
                     break;
@@ -1435,6 +1476,7 @@ private:
         std::vector<int64_t> prefix_x;
         std::vector<int64_t> prefix_x_even;
         std::vector<int64_t> prefix_x_odd;
+        std::array<std::vector<int64_t>, 4> prefix_x_mod4;
         std::vector<int64_t> lowrank_proj;
         std::vector<int64_t> partial_y;
     };
@@ -1615,6 +1657,9 @@ private:
             case kGnoCodecBytePlaneDirect:
                 return gno_hybrid::decode_byte_plane_direct(ptr, rec.desc.compressed_bytes, out, len) &&
                        (!verify_crc || (crc32(out, len) == rec.desc.crc32));
+            case kGnoCodecBytePlaneDirect4:
+                return gno_hybrid::decode_byte_plane_direct4(ptr, rec.desc.compressed_bytes, out, len) &&
+                       (!verify_crc || (crc32(out, len) == rec.desc.crc32));
             default:
                 return false;
         }
@@ -1772,18 +1817,56 @@ private:
             return true;
         }
 
+        // Route 3c: Direct Stride-4 BytePlaneDirect4 GEMM (zero 4 KiB decode)
+        if (rec.desc.codec_mode == kGnoCodecBytePlaneDirect4 && rec.has_arena_extent &&
+            !job.prefix_x_mod4[0].empty()) {
+            const int64_t* const p4[4] = {
+                job.prefix_x_mod4[0].data(),
+                job.prefix_x_mod4[1].data(),
+                job.prefix_x_mod4[2].data(),
+                job.prefix_x_mod4[3].data(),
+            };
+            const bool ok = gno_hybrid::direct_gemm_byte_plane_direct4(
+                arena_.data(rec.arena_extent), rec.desc.compressed_bytes,
+                p_start, rec.desc.logical_bytes, ver.cols,
+                p4, job.x.data(), K, job.partial_y.data());
+            if (!ok) {
+                ++telemetry_.crc_rejections;
+                return false;
+            }
+            ++telemetry_.direct_tiles_executed;
+            ++telemetry_.direct_byteplane4_tiles;
+            return true;
+        }
+
+        // Route 3d: Fused single-pass streaming BlockLz decode-and-accumulate GEMM
+        if (rec.desc.codec_mode == kGnoCodecBlockLz && rec.has_arena_extent) {
+            const bool ok = gno_hybrid::fused_gemm_block_lz(
+                arena_.data(rec.arena_extent), rec.desc.compressed_bytes,
+                p_start, rec.desc.logical_bytes, ver.cols,
+                job.x.data(), K, job.partial_y.data(),
+                verify_crc_on_compute_, rec.desc.crc32);
+            if (!ok) {
+                ++telemetry_.crc_rejections;
+                return false;
+            }
+            ++telemetry_.fused_blocklz_tiles;
+            ++telemetry_.fallback_tiles_executed;
+            return true;
+        }
+
         // Route 4: Fallback (zero-copy scan for admitted Raw when !verify_crc_on_compute_, else decode)
-        std::array<uint8_t, kGnoPageSize> page_buf{};
+        uint8_t page_buf[kGnoPageSize];
         const uint8_t* page_ptr = nullptr;
         if (rec.desc.codec_mode == kGnoCodecRaw && !verify_crc_on_compute_ &&
             rec.has_arena_extent && rec.desc.compressed_bytes == rec.desc.logical_bytes) {
             page_ptr = arena_.data(rec.arena_extent);
         } else {
-            if (!decode_extent_checked(eid, ver, p_start, page_buf.data(), verify_crc_on_compute_)) {
+            if (!decode_extent_checked(eid, ver, p_start, page_buf, verify_crc_on_compute_)) {
                 ++telemetry_.crc_rejections;
                 return false;
             }
-            page_ptr = page_buf.data();
+            page_ptr = page_buf;
         }
         for (uint32_t r = first_row; r <= last_row; ++r) {
             const uint64_t r_start = uint64_t(r) * ver.cols;
