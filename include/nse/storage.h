@@ -136,6 +136,11 @@ public:
     PlanCacheLoadStats load_plan_cache(const std::filesystem::path& path);
     uint64_t journal_sequence() const;
     bool repaired_tail() const;
+    StorageOptions options() const;
+    std::vector<uint8_t> serialize_state() const;
+    void detach_journal();
+    void attach_journal(const std::filesystem::path& path);
+    void recover_from_journal(const std::filesystem::path& path, uint64_t expected_sequence = UINT64_MAX);
 };
 
 // Bounded four-priority phase scheduler; priority zero is highest. Round-robin
