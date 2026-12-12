@@ -511,6 +511,7 @@ int main(int argc, char** argv) {
             "nn_tensor_fp32_bytes",
             "os_int32_page_table",
             "os_page_meta_cow",
+            "lowrank_rank2_int8",
         };
         std::vector<WorkloadCase> prep_cases;
         for (const auto& cs : cases) {
@@ -568,6 +569,8 @@ int main(int argc, char** argv) {
                     }
                     ref_outs[p] = rec->output;
                 }
+                uint32_t mat_planes = 0u;
+                uint64_t lr_vx_hits = 0u;
                 {
                     const auto prep = nse::GnoCvasAdapter::prepare_gemm_input(X, cs.cols, K);
                     std::vector<int64_t> y_out;
@@ -577,6 +580,8 @@ int main(int argc, char** argv) {
                             throw std::runtime_error("PreparedGemmInput parity mismatch on " + cs.name);
                         }
                     }
+                    mat_planes = prep.materialized_plane_count();
+                    lr_vx_hits = prep.lowrank_vx_hits;
                 }
 
                 const uint32_t reps = 7u;
@@ -610,6 +615,8 @@ int main(int argc, char** argv) {
                           << ",\"unprepared_8proj_ms\":" << u_med
                           << ",\"prepared_8proj_ms\":" << p_med
                           << ",\"reuse_speedup\":" << (u_med / std::max(1e-6, p_med))
+                          << ",\"materialized_planes\":" << mat_planes
+                          << ",\"lowrank_vx_hits\":" << lr_vx_hits
                           << "}\n";
             }
 

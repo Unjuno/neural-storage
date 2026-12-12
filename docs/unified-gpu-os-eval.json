@@ -1,0 +1,95 @@
+{
+  "date": "2026-12-12",
+  "mode": "full",
+  "measurement_boundary": "Host CPU wall-clock timings and deterministic byte/hit/WA counters; no physical GPU execution claimed",
+  "memory_reduction": [
+    {"workload": "fp32_weight_tensor", "raw_4tenant_bytes": 524288, "no_dedup_base_bytes": 50532, "dedup_base_bytes": 12633, "no_dedup_cow_bytes": 50800, "dedup_cow_bytes": 15991, "dedup_hits": 96, "dedup_saved_bytes": 37899, "base_dedup_ratio": 4.0000, "post_cow_dedup_ratio": 3.1768, "effective_vs_raw": 32.7864},
+    {"workload": "bf16_weight_tensor", "raw_4tenant_bytes": 524288, "no_dedup_base_bytes": 54056, "dedup_base_bytes": 13514, "no_dedup_cow_bytes": 54214, "dedup_cow_bytes": 16984, "dedup_hits": 96, "dedup_saved_bytes": 40542, "base_dedup_ratio": 4.0000, "post_cow_dedup_ratio": 3.1921, "effective_vs_raw": 30.8695},
+    {"workload": "os_page_table_32bit", "raw_4tenant_bytes": 524288, "no_dedup_base_bytes": 49528, "dedup_base_bytes": 12382, "no_dedup_cow_bytes": 49760, "dedup_cow_bytes": 15798, "dedup_hits": 96, "dedup_saved_bytes": 37146, "base_dedup_ratio": 4.0000, "post_cow_dedup_ratio": 3.1498, "effective_vs_raw": 33.1870}
+  ],
+  "persistent_write_amplification": {
+    "tenants": 4,
+    "deltas_per_tenant": 4,
+    "total_deltas": 16,
+    "full_snapshot_total_bytes": 275930,
+    "delta_journal_ckpt_bytes": 54860,
+    "delta_journal_deltas_bytes": 8082,
+    "delta_journal_total_bytes": 62942,
+    "compacted_journal_bytes": 55512,
+    "wa_reduction_vs_full_snapshots": 4.3839,
+    "compaction_shrink_ratio": 1.1338,
+    "recovery_parity_ok": true
+  },
+  "mutation_compute_efficiency": {
+    "layer_dim": 256,
+    "k_cols": 16,
+    "steps": 100,
+    "mutate_every": 20,
+    "modes": [
+      {"mode": "h7a_full_flush", "total_calls": 400, "cache_hits": 380, "cold_prepares": 20, "incremental_patches": 0, "total_ms": 290.5971, "mutation_reprepare_ms": 184.4739},
+      {"mode": "h7b_selective_lru", "total_calls": 400, "cache_hits": 392, "cold_prepares": 8, "incremental_patches": 0, "total_ms": 154.4395, "mutation_reprepare_ms": 48.2859},
+      {"mode": "h8a_incremental_patch", "total_calls": 400, "cache_hits": 396, "cold_prepares": 4, "incremental_patches": 4, "total_ms": 106.9986, "mutation_reprepare_ms": 0.0000},
+      {"mode": "dense_forced", "total_calls": 400, "cache_hits": 392, "cold_prepares": 8, "incremental_patches": 0, "total_ms": 253.8518, "mutation_reprepare_ms": 12.7319}
+    ]
+  },
+  "restart_efficiency": {
+    "layers": 4,
+    "steps": 100,
+    "total_calls": 400,
+    "sidecar_bytes": 52623,
+    "load_sidecar_ms": 2.6888,
+    "cold_step0_ms": 46.6876,
+    "warm_step0_ms": 2.9160,
+    "cold_total_ms": 84.0038,
+    "warm_total_ms": 41.6075,
+    "warm_hot_hits": 400,
+    "step0_speedup": 16.0110,
+    "total_speedup": 2.0190,
+    "parity_ok": true
+  },
+  "direct_compute_speedup": [
+    {"codec": "BytePlaneDirect4", "layer": "CVAS", "rows": 256, "cols": 512, "k_cols": 8, "direct_ms": 0.1549, "dense_ms": 1.9651, "speedup": 12.6851, "parity_ok": true},
+    {"codec": "BytePlaneDirect", "layer": "CVAS", "rows": 256, "cols": 512, "k_cols": 8, "direct_ms": 0.1516, "dense_ms": 1.6066, "speedup": 10.5977, "parity_ok": true},
+    {"codec": "Fused BlockLz", "layer": "CVAS", "rows": 128, "cols": 512, "k_cols": 8, "direct_ms": 0.2216, "dense_ms": 1.0307, "speedup": 4.6512, "parity_ok": true},
+    {"codec": "ExactLowRank", "layer": "StorageService", "rows": 256, "cols": 256, "k_cols": 16, "direct_ms": 0.1022, "dense_ms": 0.6187, "speedup": 6.0516, "parity_ok": true},
+    {"codec": "SparseCSR", "layer": "StorageService", "rows": 256, "cols": 256, "k_cols": 16, "direct_ms": 0.0079, "dense_ms": 0.8210, "speedup": 103.8286, "parity_ok": true}
+  ],
+  "unified_storage_envelope": {
+    "commit_epochs": 2,
+    "cvas_deltas": 16,
+    "svc_mutations": 4,
+    "commit_epoch_ms": 9.9462,
+    "warm_recover_ms": 40.1854,
+    "compact_all_ms": 25.7967,
+    "compacted_warm_recover_ms": 29.9967,
+    "cvas_bytes_before": 62353,
+    "cvas_bytes_after": 55064,
+    "svc_bytes_before": 1717872,
+    "svc_bytes_after": 264292,
+    "sidecar_bytes": 54151,
+    "manifest_bytes": 92,
+    "total_bytes_before": 1834468,
+    "total_bytes_after": 373599,
+    "compaction_shrink_ratio": 4.9103,
+    "cvas_dedup_hits_restored": 81,
+    "warm_hot_hits": 400,
+    "warm_total_calls": 400,
+    "sidecar_degraded": false,
+    "parity_ok": true
+  },
+  "lazy_prepared_lowrank_reuse": {
+    "tenants": 4,
+    "rows": 256,
+    "cols": 256,
+    "k_cols": 16,
+    "ready_mask_after_prepare": 0,
+    "ready_mask_after_lowrank": 0,
+    "lowrank_vx_hits": 7,
+    "lowrank_vx_misses": 1,
+    "prepare_ms": 0.0016,
+    "shared_prep_ms": 0.3310,
+    "unshared_prep_ms": 0.3131,
+    "speedup": 0.9460,
+    "parity_ok": true
+  }
+}

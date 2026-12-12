@@ -3,9 +3,13 @@
 #include "nse/storage_image.h"
 #include "nse/journal.h"
 #include <atomic>
+#include <cmath>
+#include <fstream>
 #include <cstring>
+#include <list>
 #include <map>
 #include <set>
+#include <unordered_map>
 
 namespace nse { namespace storage_detail {
 struct Version {
@@ -36,32 +40,236 @@ struct Slot {
     std::shared_ptr<const Version> current;
 };
 struct State { std::vector<Slot> slots;uint64_t next_content=1; };
+bool same_structured_options(const StructuredDispatchOptions& a,const StructuredDispatchOptions& b) noexcept {
+    return a.max_working_bytes==b.max_working_bytes &&
+           a.batch_cols==b.batch_cols &&
+           a.max_rank==b.max_rank &&
+           a.allow_lowrank==b.allow_lowrank &&
+           a.allow_sparse==b.allow_sparse &&
+           a.allow_byte_plane==b.allow_byte_plane &&
+           a.allow_direct==b.allow_direct &&
+           a.allow_dictionary==b.allow_dictionary;
+}
+struct CacheEntry {
+    uint64_t handle=0;
+    bool structured=false;
+    std::weak_ptr<const Version> version;
+    uint64_t legacy_budget=0;
+    StructuredDispatchOptions structured_options{};
+    std::shared_ptr<const PreparedDispatch> legacy_plan;
+    std::shared_ptr<StructuredDispatch> structured_plan;
+    uint64_t charge_bytes=0;
+};
 struct Control {
+    using CacheList=std::list<CacheEntry>;
+    using CacheIter=CacheList::iterator;
     StorageOptions options;
     std::shared_ptr<StorageArena> arena;
     std::unique_ptr<SnapshotJournal> journal;
     State state;
     uint64_t session=0;
     bool alive=true,poisoned=false;
-    std::weak_ptr<const Version> cached_version;
-    std::shared_ptr<const PreparedDispatch> cached_plan;
-    uint64_t cached_budget=0;
-    void clear_cache() noexcept {cached_version.reset();cached_plan.reset();cached_budget=0;}
+    CacheList plan_cache; // MRU at front, LRU at back
+    std::unordered_map<uint64_t,std::vector<CacheIter>> cache_by_handle;
+    uint64_t plan_cache_bytes=0;
+    uint64_t incremental_patches=0;
+    uint64_t incremental_fallbacks=0;
+    CacheIter erase_cache_iter(CacheIter it) noexcept {
+        plan_cache_bytes-=it->charge_bytes;
+        auto map_it=cache_by_handle.find(it->handle);
+        if(map_it!=cache_by_handle.end()){
+            auto& vec=map_it->second;
+            for(size_t i=0;i<vec.size();++i){
+                if(vec[i]==it){
+                    vec[i]=vec.back();
+                    vec.pop_back();
+                    break;
+                }
+            }
+            if(vec.empty())cache_by_handle.erase(map_it);
+        }
+        return plan_cache.erase(it);
+    }
+    void prune_expired_cache() noexcept {
+        for(auto it=plan_cache.begin();it!=plan_cache.end();){
+            if(it->version.expired()){
+                it=erase_cache_iter(it);
+            }else{
+                ++it;
+            }
+        }
+    }
+    void clear_cache() noexcept {plan_cache.clear();cache_by_handle.clear();plan_cache_bytes=0;}
+    void invalidate_handle(uint64_t h) noexcept {
+        if(!options.selective_cache_invalidation){clear_cache();return;}
+        auto map_it=cache_by_handle.find(h);
+        if(map_it==cache_by_handle.end())return;
+        for(CacheIter it:map_it->second){
+            plan_cache_bytes-=it->charge_bytes;
+            plan_cache.erase(it);
+        }
+        cache_by_handle.erase(map_it);
+    }
+    bool has_patchable_cached_plan(uint64_t h,const std::shared_ptr<const Version>& old_v) const noexcept {
+        auto map_it=cache_by_handle.find(h);
+        if(map_it==cache_by_handle.end())return false;
+        for(CacheIter it:map_it->second){
+            if(it->structured&&it->version.lock()==old_v&&it->structured_plan&&
+               it->structured_plan->can_patch_plan()){
+                return true;
+            }
+        }
+        return false;
+    }
+    void update_cache_after_write(uint64_t h,const std::shared_ptr<const Version>& old_v,
+                                  const std::shared_ptr<const Version>& new_v,
+                                  const std::vector<PatchEntry>& diffs,bool diff_eligible){
+        if(!options.selective_cache_invalidation){clear_cache();return;}
+        prune_expired_cache();
+        auto map_it=cache_by_handle.find(h);
+        if(map_it==cache_by_handle.end())return;
+        if(!options.incremental_plan_patching||!diff_eligible||
+           !old_v||!new_v||old_v->rows!=new_v->rows||old_v->cols!=new_v->cols){
+            for(CacheIter it:map_it->second){
+                if(it->structured&&options.incremental_plan_patching)++incremental_fallbacks;
+            }
+            invalidate_handle(h);
+            return;
+        }
+        std::vector<CacheIter> iters=map_it->second;
+        for(CacheIter it:iters){
+            if(!it->structured||it->version.lock()!=old_v||!it->structured_plan||
+               !it->structured_plan->can_patch_plan()){
+                if(it->structured)++incremental_fallbacks;
+                (void)erase_cache_iter(it);
+                continue;
+            }
+            std::shared_ptr<StructuredDispatch> target_plan=it->structured_plan;
+            const bool need_clone=(target_plan.use_count()>1);
+            if(need_clone){
+                target_plan=std::make_shared<StructuredDispatch>(it->structured_plan->clone());
+            }
+            const uint32_t k_hint=it->structured_options.batch_cols?it->structured_options.batch_cols:1u;
+            bool ok=false;
+            try{
+                ok=target_plan->try_patch_entries(diffs,k_hint);
+            }catch(...){
+                ok=false;
+            }
+            if(!ok){
+                ++incremental_fallbacks;
+                (void)erase_cache_iter(it);
+                continue;
+            }
+            const uint64_t new_charge=target_plan->working_bytes();
+            if(!options.max_prepared_cache_bytes||new_charge>options.max_prepared_cache_bytes){
+                ++incremental_fallbacks;
+                (void)erase_cache_iter(it);
+                continue;
+            }
+            plan_cache_bytes=plan_cache_bytes-it->charge_bytes+new_charge;
+            it->version=new_v;
+            it->structured_plan=std::move(target_plan);
+            it->charge_bytes=new_charge;
+            plan_cache.splice(plan_cache.begin(),plan_cache,it);
+            ++incremental_patches;
+        }
+        while(!plan_cache.empty()&&plan_cache_bytes>options.max_prepared_cache_bytes){
+            (void)erase_cache_iter(std::prev(plan_cache.end()));
+        }
+    }
+    std::shared_ptr<const PreparedDispatch> lookup_legacy(
+        uint64_t h,const std::shared_ptr<const Version>& v,uint64_t budget) noexcept {
+        prune_expired_cache();
+        auto map_it=cache_by_handle.find(h);
+        if(map_it==cache_by_handle.end())return nullptr;
+        for(CacheIter it:map_it->second){
+            if(!it->structured&&it->version.lock()==v&&it->legacy_budget==budget){
+                plan_cache.splice(plan_cache.begin(),plan_cache,it);
+                return it->legacy_plan;
+            }
+        }
+        return nullptr;
+    }
+    std::shared_ptr<const StructuredDispatch> lookup_structured(
+        uint64_t h,const std::shared_ptr<const Version>& v,
+        const StructuredDispatchOptions& opt,uint32_t k_cols){
+        prune_expired_cache();
+        auto map_it=cache_by_handle.find(h);
+        if(map_it==cache_by_handle.end())return nullptr;
+        for(CacheIter it:map_it->second){
+            if(it->structured&&it->version.lock()==v&&
+               same_structured_options(it->structured_options,opt)&&
+               it->structured_plan->runtime_working_bytes(k_cols)<=opt.max_working_bytes){
+                plan_cache.splice(plan_cache.begin(),plan_cache,it);
+                return it->structured_plan;
+            }
+        }
+        return nullptr;
+    }
+    void admit_cache_entry(CacheEntry entry){
+        if(!options.max_prepared_cache_bytes||entry.charge_bytes>options.max_prepared_cache_bytes)return;
+        prune_expired_cache();
+        // Remove any duplicate key already present for this handle
+        const auto target_v=entry.version.lock();
+        auto map_it=cache_by_handle.find(entry.handle);
+        if(map_it!=cache_by_handle.end()){
+            auto& vec=map_it->second;
+            for(size_t i=0;i<vec.size();){
+                CacheIter it=vec[i];
+                const bool dup=(it->structured==entry.structured)&&(it->version.lock()==target_v)&&
+                    (entry.structured?same_structured_options(it->structured_options,entry.structured_options)
+                                     :(it->legacy_budget==entry.legacy_budget));
+                if(dup){
+                    plan_cache_bytes-=it->charge_bytes;
+                    plan_cache.erase(it);
+                    vec[i]=vec.back();
+                    vec.pop_back();
+                }else{
+                    ++i;
+                }
+            }
+            if(vec.empty())cache_by_handle.erase(map_it);
+        }
+        while(!plan_cache.empty()&&entry.charge_bytes>options.max_prepared_cache_bytes-plan_cache_bytes){
+            (void)erase_cache_iter(std::prev(plan_cache.end()));
+        }
+        const uint64_t h=entry.handle;
+        const uint64_t charge=entry.charge_bytes;
+        plan_cache.push_front(std::move(entry));
+        CacheIter inserted=plan_cache.begin();
+        try{
+            cache_by_handle[h].push_back(inserted);
+        }catch(...){
+            plan_cache.erase(inserted);
+            throw;
+        }
+        plan_cache_bytes+=charge;
+    }
 };
 struct Job {
     std::weak_ptr<Control> control;
     std::shared_ptr<const Version> version;
     StorageCapability cap{};
     uint32_t caller=0;
+    bool structured=false;
+    uint32_t k_cols=1;
     DispatchOptions options;
+    StructuredDispatchOptions structured_options{};
     std::vector<uint8_t> input;
     std::shared_ptr<const PreparedDispatch> prepared;
+    std::shared_ptr<const StructuredDispatch> structured_prepared;
     std::vector<int64_t> staged,result;
+    StructuredGemmStats staged_stats{},stats{};
     JobStatus status=JobStatus::Queued;
     ComputeRoute route=ComputeRoute::Dense;
+    StructuredRoute structured_route=StructuredRoute::Dense;
     bool has_route=false,reused=false;
     std::string error;
-    void release() noexcept {version.reset();prepared.reset();std::vector<uint8_t>().swap(input);std::vector<int64_t>().swap(staged);}
+    void release() noexcept {
+        version.reset();prepared.reset();structured_prepared.reset();
+        std::vector<uint8_t>().swap(input);std::vector<int64_t>().swap(staged);
+    }
 };
 uint64_t fresh_session(){
     static std::atomic<uint64_t> next{1};
@@ -170,15 +378,48 @@ State deserialize(Control& c,const std::vector<uint8_t>& bytes){
     if(r.at!=bytes.size()-4)throw std::invalid_argument("storage snapshot trailing bytes");
     return out;
 }
-void commit(Control& c,State&& next){
+void commit_state_only(Control& c,State&& next){
     if(c.journal){
         const auto bytes=serialize(next);
         try{c.journal->append(bytes);}catch(...){if(c.journal->poisoned())c.poisoned=true;throw;}
     }
     c.state=std::move(next); // no allocation or fallible operation after fsync
-    // Conservative invalidation on every successful mutation. In-flight
-    // jobs own their admitted plan and version independently.
-    c.clear_cache();
+}
+void commit(Control& c,State&& next,uint64_t affected_handle){
+    commit_state_only(c,std::move(next));
+    // Selective per-handle invalidation on successful mutation (or full flush if disabled).
+    // In-flight jobs own their admitted plan and version independently.
+    c.invalidate_handle(affected_handle);
+}
+uint32_t version_content_crc32(const Version& v){
+    std::vector<uint8_t> digest;
+    digest.reserve(20+v.metadata.pages.size()*4);
+    abi_detail::put_u32(digest,v.rows);
+    abi_detail::put_u32(digest,v.cols);
+    abi_detail::put_u64(digest,v.metadata.logical_bytes);
+    abi_detail::put_u32(digest,uint32_t(v.metadata.pages.size()));
+    for(const auto& pg:v.metadata.pages)abi_detail::put_u32(digest,pg.crc);
+    return crc32(digest.data(),digest.size());
+}
+constexpr uint64_t kPlanCacheMagic=UINT64_C(0x3130434c5045534e); // NSEPLC01, little-endian
+constexpr uint32_t kPlanCacheVersion=1;
+constexpr size_t kPlanCacheHeaderBytes=32;
+constexpr size_t kPlanEntryHeaderBytes=56;
+uint8_t encode_opt_flags(const StructuredDispatchOptions& opt) noexcept {
+    uint8_t f=0;
+    if(opt.allow_lowrank)f|=1u<<0;
+    if(opt.allow_sparse)f|=1u<<1;
+    if(opt.allow_byte_plane)f|=1u<<2;
+    if(opt.allow_direct)f|=1u<<3;
+    if(opt.allow_dictionary)f|=1u<<4;
+    return f;
+}
+void decode_opt_flags(uint8_t f,StructuredDispatchOptions& opt) noexcept {
+    opt.allow_lowrank=(f&(1u<<0))!=0;
+    opt.allow_sparse=(f&(1u<<1))!=0;
+    opt.allow_byte_plane=(f&(1u<<2))!=0;
+    opt.allow_direct=(f&(1u<<3))!=0;
+    opt.allow_dictionary=(f&(1u<<4))!=0;
 }
 uint64_t version_number(State& state){
     if(state.next_content==UINT64_MAX)throw std::overflow_error("content version space exhausted");
@@ -221,7 +462,7 @@ StorageCapability replace(Control& c,const StorageCapability& cap,uint32_t calle
     State next=c.state;const auto id=version_number(next);
     auto image=encode_packed_image(packed,current.current->rows,current.current->cols);
     next.slots[uint32_t(cap.handle)].current=make_version(c,image,id);
-    commit(c,std::move(next));return issue(c,cap.handle,caller);
+    commit(c,std::move(next),cap.handle);return issue(c,cap.handle,caller);
 }
 } // storage_detail
 
@@ -254,7 +495,7 @@ StorageCapability StorageService::create(const PackedMatrix& packed,uint32_t row
     ++s.generation;s.live=true;s.owner=owner;s.access={{owner,{1,AllRights}}};
     const auto version=version_number(next);
     s.current=make_version(c,encode_packed_image(packed,rows,cols),version);
-    const auto h=handle(index,s);commit(c,std::move(next));return issue(c,h,owner);
+    const auto h=handle(index,s);commit(c,std::move(next),h);return issue(c,h,owner);
 }
 StorageCapability StorageService::create_bytes(const std::vector<uint8_t>& bytes,uint32_t rows,uint32_t cols,uint32_t owner){
     auto& c=healthy(control_);
@@ -275,19 +516,53 @@ StorageInfo StorageService::info(const StorageCapability& cap,uint32_t caller) c
 std::vector<uint8_t> StorageService::read(const StorageCapability& cap,uint32_t caller,uint64_t offset,uint64_t length) const{
     auto& c=healthy(control_);return read_version(*authorize(c,cap,caller,Read).current,offset,length);
 }
-StorageCapability StorageService::write(const StorageCapability& cap,uint32_t caller,uint64_t offset,const std::vector<uint8_t>& bytes){
-    auto& c=healthy(control_);const auto& version=*authorize(c,cap,caller,Write).current;
+StorageCapability StorageService::patch_region(const StorageCapability& cap,uint32_t caller,uint64_t offset,const uint8_t* data,size_t len){
+    auto& c=healthy(control_);
+    const auto old_version_ptr=authorize(c,cap,caller,Write).current;
+    const auto& version=*old_version_ptr;
     const auto view=version.view();
-    if(offset>view.logical_bytes||bytes.size()>view.logical_bytes-offset)throw std::invalid_argument("object write range rejected");
-    if(bytes.empty())return issue(c,cap.handle,caller);
+    if(len&&!data)throw std::invalid_argument("null patch buffer");
+    if(offset>view.logical_bytes||len>view.logical_bytes-offset)throw std::invalid_argument("object write range rejected");
+    if(!len)return issue(c,cap.handle,caller);
+
+    const bool want_patch=c.options.selective_cache_invalidation&&
+                          c.options.incremental_plan_patching&&
+                          c.options.incremental_patch_max_fraction>0.0&&
+                          c.has_patchable_cached_plan(cap.handle,old_version_ptr);
+    uint64_t max_diffs=0;
+    if(want_patch){
+        const double raw_lim=std::floor(double(view.logical_bytes)*c.options.incremental_patch_max_fraction);
+        max_diffs=(raw_lim>=1.0)?uint64_t(raw_lim):1ull;
+    }
+    bool diff_eligible=want_patch;
+    std::vector<PatchEntry> diffs;
+    if(diff_eligible)diffs.reserve(size_t(std::min<uint64_t>(len,max_diffs)));
+
     PackedMatrix updated=version.metadata;updated.pages.clear();
-    uint8_t plain[kPageSize],coded[kPageSize],best[kPageSize];const uint64_t stop=offset+bytes.size();
+    uint8_t plain[kPageSize],coded[kPageSize],best[kPageSize];const uint64_t stop=offset+len;
+    const uint32_t cols=version.cols;
     for(uint64_t page=0;page<view.page_count;++page){
         TileAccess a{};if(!access_tile(view,page,a))throw std::logic_error("stored descriptor invalid");
         if(a.address<stop&&offset<a.address+a.length){
             if(!decode_tile_fast_cpu(a,plain))throw std::runtime_error("stored page failed CRC");
             const auto lo=std::max(offset,a.address),hi=std::min(stop,a.address+a.length);
-            std::copy_n(bytes.data()+lo-offset,size_t(hi-lo),plain+lo-a.address);
+            const size_t seg_len=size_t(hi-lo);
+            const uint8_t* src_seg=data+(lo-offset);
+            uint8_t* dst_seg=plain+(lo-a.address);
+            if(diff_eligible){
+                for(size_t k=0;k<seg_len;++k){
+                    if(dst_seg[k]!=src_seg[k]){
+                        if(diffs.size()>=max_diffs){
+                            diff_eligible=false;
+                            diffs.clear();
+                            break;
+                        }
+                        const uint64_t addr=lo+k;
+                        diffs.push_back({uint32_t(addr/cols),uint32_t(addr%cols),dst_seg[k],src_seg[k]});
+                    }
+                }
+            }
+            std::copy_n(src_seg,seg_len,dst_seg);
             PageMeta chosen{a.length,kRaw,crc32(plain,a.length)};uint32_t selector=0;
             std::copy_n(plain,a.length,best);
             for(uint32_t model=0;model<view.model_count;++model){
@@ -304,7 +579,16 @@ StorageCapability StorageService::write(const StorageCapability& cap,uint32_t ca
             if(old.size)updated.payload.insert(updated.payload.end(),a.payload,a.payload+old.size);
         }
     }
-    return replace(c,cap,caller,updated);
+    State next=c.state;const auto id=version_number(next);
+    auto image=encode_packed_image(updated,version.rows,version.cols);
+    auto new_version_ptr=make_version(c,image,id);
+    next.slots[uint32_t(cap.handle)].current=new_version_ptr;
+    commit_state_only(c,std::move(next));
+    c.update_cache_after_write(cap.handle,old_version_ptr,new_version_ptr,diffs,diff_eligible);
+    return issue(c,cap.handle,caller);
+}
+StorageCapability StorageService::write(const StorageCapability& cap,uint32_t caller,uint64_t offset,const std::vector<uint8_t>& bytes){
+    return patch_region(cap,caller,offset,bytes.data(),bytes.size());
 }
 StorageCapability StorageService::optimize(const StorageCapability& cap,uint32_t caller){
     auto& c=healthy(control_);const auto& v=*authorize(c,cap,caller,Write).current;
@@ -324,7 +608,7 @@ StorageCapability StorageService::grant(const StorageCapability& cap,uint32_t ca
         if(found->second.epoch==UINT64_MAX)throw std::overflow_error("access epoch exhausted");
         ++found->second.epoch;
     }
-    found->second.rights=rights;commit(c,std::move(next));return issue(c,cap.handle,target);
+    found->second.rights=rights;commit(c,std::move(next),cap.handle);return issue(c,cap.handle,target);
 }
 void StorageService::revoke(const StorageCapability& cap,uint32_t caller,uint32_t target){
     auto& c=healthy(control_);const auto& old=authorize(c,cap,caller,Manage);
@@ -332,13 +616,13 @@ void StorageService::revoke(const StorageCapability& cap,uint32_t caller,uint32_
     const auto found=old.access.find(target);if(found==old.access.end())return;
     if(found->second.epoch==UINT64_MAX)throw std::overflow_error("access epoch exhausted");
     State next=c.state;auto& access=next.slots[uint32_t(cap.handle)].access.at(target);++access.epoch;access.rights=0;
-    commit(c,std::move(next));
+    commit(c,std::move(next),cap.handle);
 }
 void StorageService::erase(const StorageCapability& cap,uint32_t caller){
     auto& c=healthy(control_);(void)authorize(c,cap,caller,Manage);
     State next=c.state;auto& slot=next.slots[uint32_t(cap.handle)];
     slot.live=false;slot.owner=0;slot.current.reset();slot.access.clear();slot.retired=slot.generation==UINT32_MAX;
-    commit(c,std::move(next));
+    commit(c,std::move(next),cap.handle);
 }
 std::shared_ptr<ComputeJob> StorageService::submit(const StorageCapability& cap,uint32_t caller,const std::vector<uint8_t>& x,DispatchOptions options){
     auto& c=healthy(control_);const auto& v=authorize(c,cap,caller,Compute).current;
@@ -346,16 +630,244 @@ std::shared_ptr<ComputeJob> StorageService::submit(const StorageCapability& cap,
     auto job=std::make_shared<Job>();job->control=control_;job->version=v;job->cap=cap;job->caller=caller;job->input=x;job->options=options;
     return std::shared_ptr<ComputeJob>(new ComputeJob(std::move(job)));
 }
+std::shared_ptr<ComputeJob> StorageService::submit_gemm(
+    const StorageCapability& cap,uint32_t caller,const std::vector<uint8_t>& x,
+    uint32_t k_cols,StructuredDispatchOptions options){
+    auto& c=healthy(control_);const auto& v=authorize(c,cap,caller,Compute).current;
+    if(!k_cols||!options.batch_cols)throw std::invalid_argument("structured GEMM batch_cols must be positive");
+    const uint64_t expected_input=struct_detail::checked_mul64(v->cols,k_cols);
+    if(x.size()!=expected_input)throw std::invalid_argument("structured GEMM input shape mismatch");
+    if(options.batch_cols<k_cols)options.batch_cols=k_cols;
+    auto job=std::make_shared<Job>();
+    job->control=control_;job->version=v;job->cap=cap;job->caller=caller;
+    job->structured=true;job->k_cols=k_cols;job->structured_options=options;job->input=x;
+    return std::shared_ptr<ComputeJob>(new ComputeJob(std::move(job)));
+}
 uint64_t StorageService::arena_used_bytes() const{return healthy(control_).arena->used_bytes();}
 uint64_t StorageService::current_object_bytes() const{
     uint64_t bytes=0;for(const auto& slot:healthy(control_).state.slots)if(slot.live)bytes+=slot.current->extent.length;return bytes;
 }
 uint64_t StorageService::prepared_cache_charge() const{
-    const auto& c=healthy(control_);
-    return c.cached_plan?c.cached_plan->working_bytes():0;
+    auto& c=healthy(control_);
+    c.prune_expired_cache();
+    return c.plan_cache_bytes;
+}
+uint64_t StorageService::prepared_cache_bytes() const{
+    return prepared_cache_charge();
+}
+size_t StorageService::prepared_cache_entries() const{
+    auto& c=healthy(control_);
+    c.prune_expired_cache();
+    return c.plan_cache.size();
+}
+uint64_t StorageService::incremental_plan_patches() const{
+    return healthy(control_).incremental_patches;
+}
+uint64_t StorageService::incremental_plan_fallbacks() const{
+    return healthy(control_).incremental_fallbacks;
+}
+std::vector<uint8_t> StorageService::serialize_plan_cache() const{
+    auto& c=healthy(control_);
+    c.prune_expired_cache();
+    std::vector<uint8_t> payload;
+    uint32_t count=0;
+    // Serialize in LRU -> MRU order so sequential admission on load restores MRU order.
+    for(auto rit=c.plan_cache.rbegin();rit!=c.plan_cache.rend();++rit){
+        const auto& e=*rit;
+        if(!e.structured||!e.structured_plan||!e.structured_plan->can_serialize_plan())continue;
+        auto v=e.version.lock();
+        if(!v)continue;
+        // Only persist plans belonging to currently live handles at their current version.
+        const auto idx=uint32_t(e.handle),gen=uint32_t(e.handle>>32);
+        if(!gen||idx>=c.state.slots.size())continue;
+        const auto& slot=c.state.slots[idx];
+        if(!slot.live||slot.generation!=gen||slot.current!=v)continue;
+
+        const std::vector<uint8_t> blob=e.structured_plan->serialize_plan();
+        if(blob.size()>UINT32_MAX)continue;
+        const uint32_t raw_crc=version_content_crc32(*v);
+        const uint32_t blob_crc=crc32(blob.data(),blob.size());
+
+        abi_detail::put_u64(payload,e.handle);
+        abi_detail::put_u64(payload,v->number);
+        abi_detail::put_u32(payload,raw_crc);
+        abi_detail::put_u32(payload,v->rows);
+        abi_detail::put_u32(payload,v->cols);
+        payload.push_back(uint8_t(e.structured_plan->route()));
+        payload.push_back(encode_opt_flags(e.structured_options));
+        abi_detail::put_u16(payload,0);
+        abi_detail::put_u32(payload,e.structured_options.batch_cols);
+        abi_detail::put_u32(payload,e.structured_options.max_rank);
+        abi_detail::put_u64(payload,e.structured_options.max_working_bytes);
+        abi_detail::put_u32(payload,uint32_t(blob.size()));
+        abi_detail::put_u32(payload,blob_crc);
+        payload.insert(payload.end(),blob.begin(),blob.end());
+        ++count;
+    }
+
+    std::vector<uint8_t> out;
+    out.reserve(kPlanCacheHeaderBytes+payload.size());
+    abi_detail::put_u64(out,kPlanCacheMagic);
+    abi_detail::put_u32(out,kPlanCacheVersion);
+    abi_detail::put_u32(out,count);
+    abi_detail::put_u64(out,uint64_t(payload.size()));
+    abi_detail::put_u32(out,crc32(payload.data(),payload.size()));
+    const uint32_t hcrc=crc32(out.data(),out.size());
+    abi_detail::put_u32(out,hcrc);
+    out.insert(out.end(),payload.begin(),payload.end());
+    return out;
+}
+size_t StorageService::save_plan_cache(const std::filesystem::path& path) const{
+    const auto bytes=serialize_plan_cache();
+    const uint32_t count=abi_detail::get_u32(bytes.data()+12);
+    auto tmp=path;
+    tmp+=".tmp";
+    {
+        std::ofstream ofs(tmp,std::ios::binary|std::ios::trunc);
+        if(!ofs)throw std::runtime_error("failed to open plan sidecar for writing");
+        ofs.write(reinterpret_cast<const char*>(bytes.data()),std::streamsize(bytes.size()));
+        ofs.flush();
+        if(!ofs.good())throw std::runtime_error("failed to write plan sidecar");
+    }
+    std::filesystem::rename(tmp,path);
+    return count;
+}
+PlanCacheLoadStats StorageService::load_plan_cache_bytes(const std::vector<uint8_t>& bytes){
+    auto& c=healthy(control_);
+    PlanCacheLoadStats stats{};
+    if(bytes.size()<kPlanCacheHeaderBytes)return stats;
+    const uint64_t magic=abi_detail::get_u64(bytes.data());
+    const uint32_t ver=abi_detail::get_u32(bytes.data()+8);
+    const uint32_t count=abi_detail::get_u32(bytes.data()+12);
+    const uint64_t payload_bytes=abi_detail::get_u64(bytes.data()+16);
+    const uint32_t payload_crc=abi_detail::get_u32(bytes.data()+24);
+    const uint32_t header_crc=abi_detail::get_u32(bytes.data()+28);
+    if(magic!=kPlanCacheMagic||ver!=kPlanCacheVersion)return stats;
+    if(header_crc!=crc32(bytes.data(),28))return stats;
+    if(payload_bytes!=bytes.size()-kPlanCacheHeaderBytes)return stats;
+    if(payload_crc!=crc32(bytes.data()+kPlanCacheHeaderBytes,size_t(payload_bytes)))return stats;
+    stats.header_valid=true;
+
+    size_t pos=kPlanCacheHeaderBytes;
+    const size_t end=bytes.size();
+    for(uint32_t i=0;i<count;++i){
+        if(end-pos<kPlanEntryHeaderBytes){
+            ++stats.skipped_corrupt;
+            break;
+        }
+        const uint8_t* p=bytes.data()+pos;
+        const uint64_t h=abi_detail::get_u64(p+0);
+        const uint64_t cver=abi_detail::get_u64(p+8);
+        const uint32_t raw_crc=abi_detail::get_u32(p+16);
+        const uint32_t rows=abi_detail::get_u32(p+20);
+        const uint32_t cols=abi_detail::get_u32(p+24);
+        const uint8_t route_u8=p[28];
+        const uint8_t opt_flags=p[29];
+        const uint16_t reserved=abi_detail::get_u16(p+30);
+        StructuredDispatchOptions opt{};
+        decode_opt_flags(opt_flags,opt);
+        opt.batch_cols=abi_detail::get_u32(p+32);
+        opt.max_rank=abi_detail::get_u32(p+36);
+        opt.max_working_bytes=abi_detail::get_u64(p+40);
+        const uint32_t blob_bytes=abi_detail::get_u32(p+48);
+        const uint32_t blob_crc=abi_detail::get_u32(p+52);
+        pos+=kPlanEntryHeaderBytes;
+        if(reserved!=0||(opt_flags&~0x1fu)!=0||blob_bytes>end-pos){
+            ++stats.skipped_corrupt;
+            break;
+        }
+        const uint8_t* blob_ptr=bytes.data()+pos;
+        pos+=blob_bytes;
+        if(blob_crc!=crc32(blob_ptr,blob_bytes)){
+            ++stats.skipped_corrupt;
+            continue;
+        }
+        if(route_u8<uint8_t(StructuredRoute::SparseCSR)||route_u8>uint8_t(StructuredRoute::Dense)){
+            ++stats.skipped_corrupt;
+            continue;
+        }
+        // Validate live handle, exact content_version, dimensions, and raw_crc32
+        const auto idx=uint32_t(h),gen=uint32_t(h>>32);
+        if(!gen||idx>=c.state.slots.size()){
+            ++stats.skipped_stale;
+            continue;
+        }
+        const auto& slot=c.state.slots[idx];
+        if(!slot.live||slot.generation!=gen||!slot.current||
+           slot.current->number!=cver||slot.current->rows!=rows||slot.current->cols!=cols||
+           version_content_crc32(*slot.current)!=raw_crc){
+            ++stats.skipped_stale;
+            continue;
+        }
+        std::shared_ptr<StructuredDispatch> plan;
+        try{
+            plan=std::make_shared<StructuredDispatch>(StructuredDispatch::deserialize_plan(
+                StructuredRoute(route_u8),rows,cols,opt,blob_ptr,blob_bytes));
+        }catch(...){
+            ++stats.skipped_corrupt;
+            continue;
+        }
+        const uint64_t charge=plan->working_bytes();
+        if(!c.options.max_prepared_cache_bytes||charge>c.options.max_prepared_cache_bytes){
+            ++stats.skipped_budget;
+            continue;
+        }
+        CacheEntry entry{};
+        entry.handle=h;
+        entry.structured=true;
+        entry.version=slot.current;
+        entry.structured_options=opt;
+        entry.structured_plan=std::move(plan);
+        entry.charge_bytes=charge;
+        c.admit_cache_entry(std::move(entry));
+        ++stats.loaded;
+    }
+    return stats;
+}
+PlanCacheLoadStats StorageService::load_plan_cache(const std::filesystem::path& path){
+    (void)healthy(control_);
+    std::ifstream ifs(path,std::ios::binary|std::ios::ate);
+    if(!ifs)return PlanCacheLoadStats{};
+    const auto sz=ifs.tellg();
+    if(sz<=0)return PlanCacheLoadStats{};
+    std::vector<uint8_t> bytes(static_cast<size_t>(sz));
+    ifs.seekg(0,std::ios::beg);
+    if(!ifs.read(reinterpret_cast<char*>(bytes.data()),sz))return PlanCacheLoadStats{};
+    return load_plan_cache_bytes(bytes);
 }
 uint64_t StorageService::journal_sequence() const{const auto& c=healthy(control_);return c.journal?c.journal->sequence():0;}
 bool StorageService::repaired_tail() const{const auto& c=healthy(control_);return c.journal&&c.journal->repaired_tail();}
+StorageOptions StorageService::options() const{return healthy(control_).options;}
+std::vector<uint8_t> StorageService::serialize_state() const{return serialize(healthy(control_).state);}
+void StorageService::detach_journal(){healthy(control_).journal.reset();}
+void StorageService::attach_journal(const std::filesystem::path& path){
+    auto& c=healthy(control_);
+    if(path.empty())return;
+    const uint64_t metadata=64+uint64_t(c.options.max_objects)*(40+uint64_t(c.options.max_grants)*16);
+    c.journal=std::make_unique<SnapshotJournal>(path,checked_byte_add(c.options.arena_bytes,metadata));
+}
+void StorageService::recover_from_journal(const std::filesystem::path& path, uint64_t expected_sequence){
+    auto& c=healthy(control_);
+    const uint64_t metadata=64+uint64_t(c.options.max_objects)*(40+uint64_t(c.options.max_grants)*16);
+    auto j=std::make_unique<SnapshotJournal>(path,checked_byte_add(c.options.arena_bytes,metadata));
+    if(expected_sequence!=UINT64_MAX && j->sequence()!=expected_sequence){
+        throw std::runtime_error("StorageService: recovered journal sequence mismatch");
+    }
+    const bool reuse_arena=(c.arena->used_bytes()==0 && c.state.next_content==1);
+    Control staging{};
+    staging.options=c.options;
+    staging.arena=reuse_arena ? c.arena : std::make_shared<StorageArena>(c.options.arena_bytes);
+    State next_state;
+    next_state.slots.resize(c.options.max_objects);
+    if(j->sequence()){
+        next_state=deserialize(staging,j->recover());
+    }
+    c.clear_cache();
+    c.arena=std::move(staging.arena);
+    c.state=std::move(next_state);
+    c.journal=std::move(j);
+    c.session=fresh_session();
+}
 
 ComputeJob::ComputeJob(std::shared_ptr<Job> job):job_(std::move(job)){}
 JobStatus ComputeJob::status() const noexcept{return job_->status;}
@@ -364,7 +876,23 @@ void ComputeJob::cancel() noexcept{if(!terminal()){job_->status=JobStatus::Cance
 const std::string& ComputeJob::error() const noexcept{return job_->error;}
 uint64_t ComputeJob::content_version() const noexcept{return job_->cap.content_version;}
 bool ComputeJob::reused_preparation() const noexcept{return job_->reused;}
-ComputeRoute ComputeJob::route() const{if(!job_->has_route)throw std::logic_error("job not prepared");return job_->route;}
+bool ComputeJob::is_structured() const noexcept{return job_->structured;}
+uint32_t ComputeJob::batch_cols() const noexcept{return job_->k_cols;}
+ComputeRoute ComputeJob::route() const{
+    if(job_->structured)throw std::logic_error("use structured_route() for structured GEMM job");
+    if(!job_->has_route)throw std::logic_error("job not prepared");
+    return job_->route;
+}
+StructuredRoute ComputeJob::structured_route() const{
+    if(!job_->structured)throw std::logic_error("use route() for legacy matvec job");
+    if(!job_->has_route)throw std::logic_error("job not prepared");
+    return job_->structured_route;
+}
+StructuredGemmStats ComputeJob::gemm_stats() const{
+    if(!job_->structured)throw std::logic_error("gemm_stats() only available for structured GEMM job");
+    if(status()!=JobStatus::Completed)throw std::logic_error("job output is not published");
+    return job_->stats;
+}
 const std::vector<int64_t>& ComputeJob::result() const{
     if(status()!=JobStatus::Completed)throw std::logic_error("job output is not published");
     return job_->result;
@@ -378,30 +906,64 @@ void ComputeJob::step(){
     try{
         if(status()==JobStatus::Queued){
             // Authorization is checked above even on a cache hit. Reuse
-            // only the same immutable version and exact selection budget.
+            // only the same immutable version and exact selection options.
             // A queued old-version job is allowed to finish, but may not
             // install a new cache entry for a no-longer-current version.
             auto& control=healthy(c);
-            if(control.cached_plan&&control.cached_version.lock()==job_->version&&
-               control.cached_budget==job_->options.max_working_bytes){
-                job_->prepared=control.cached_plan;job_->reused=true;
-            }else{
-                auto packed=job_->version->packed();
-                job_->prepared=std::make_shared<const PreparedDispatch>(PreparedDispatch::prepare(
-                    packed,job_->version->rows,job_->version->cols,job_->options));
-                if(control.options.max_prepared_cache_bytes&&
-                   job_->prepared->working_bytes()<=control.options.max_prepared_cache_bytes&&
-                   resolve(control,job_->cap.handle).current==job_->version){
-                    control.cached_version=job_->version;
-                    control.cached_budget=job_->options.max_working_bytes;
-                    control.cached_plan=job_->prepared;
+            if(job_->structured){
+                if(auto hit=control.lookup_structured(job_->cap.handle,job_->version,job_->structured_options,job_->k_cols)){
+                    job_->structured_prepared=std::move(hit);job_->reused=true;
+                }else{
+                    auto packed=job_->version->packed();
+                    auto plan=std::make_shared<StructuredDispatch>(
+                        StructuredDispatch::prepare(packed,job_->version->rows,job_->version->cols,job_->structured_options));
+                    job_->structured_prepared=plan;
+                    if(resolve(control,job_->cap.handle).current==job_->version){
+                        CacheEntry entry{};
+                        entry.handle=job_->cap.handle;
+                        entry.structured=true;
+                        entry.version=job_->version;
+                        entry.structured_options=job_->structured_options;
+                        entry.charge_bytes=plan->working_bytes();
+                        entry.structured_plan=std::move(plan);
+                        control.admit_cache_entry(std::move(entry));
+                    }
                 }
+                job_->structured_route=job_->structured_prepared->route();
+            }else{
+                if(auto hit=control.lookup_legacy(job_->cap.handle,job_->version,job_->options.max_working_bytes)){
+                    job_->prepared=std::move(hit);job_->reused=true;
+                }else{
+                    auto packed=job_->version->packed();
+                    job_->prepared=std::make_shared<const PreparedDispatch>(PreparedDispatch::prepare(
+                        packed,job_->version->rows,job_->version->cols,job_->options));
+                    if(resolve(control,job_->cap.handle).current==job_->version){
+                        CacheEntry entry{};
+                        entry.handle=job_->cap.handle;
+                        entry.structured=false;
+                        entry.version=job_->version;
+                        entry.legacy_budget=job_->options.max_working_bytes;
+                        entry.legacy_plan=job_->prepared;
+                        entry.charge_bytes=job_->prepared->working_bytes();
+                        control.admit_cache_entry(std::move(entry));
+                    }
+                }
+                job_->route=job_->prepared->route();
             }
-            job_->route=job_->prepared->route();job_->has_route=true;job_->status=JobStatus::Prepared;
+            job_->has_route=true;job_->status=JobStatus::Prepared;
         }else if(status()==JobStatus::Prepared){
-            job_->staged=job_->prepared->matvec(job_->input);job_->status=JobStatus::Computed;
+            if(job_->structured){
+                StructuredGemmStats st{};
+                job_->staged=job_->structured_prepared->gemm(job_->input.data(),job_->k_cols,&st);
+                job_->staged_stats=st;
+            }else{
+                job_->staged=job_->prepared->matvec(job_->input);
+            }
+            job_->status=JobStatus::Computed;
         }else{
-            job_->result=std::move(job_->staged);job_->status=JobStatus::Completed;job_->release();
+            job_->result=std::move(job_->staged);
+            if(job_->structured)job_->stats=job_->staged_stats;
+            job_->status=JobStatus::Completed;job_->release();
         }
     }catch(const std::exception& e){job_->error=e.what();job_->status=JobStatus::Failed;job_->release();}
 }
