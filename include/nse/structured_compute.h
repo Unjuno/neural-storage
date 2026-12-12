@@ -1,7 +1,25 @@
 #pragma once
 #include "byte_plane.h"
+#include "storage_image.h"
 
 namespace nse {
+
+inline uint64_t structured_content_hash64(const uint8_t* data, size_t nbytes) noexcept {
+    uint64_t h = UINT64_C(14695981039346656037);
+    if (data) {
+        for (size_t i = 0; i < nbytes; ++i) {
+            h ^= uint64_t(data[i]);
+            h *= UINT64_C(1099511628211);
+        }
+    }
+    h ^= uint64_t(nbytes);
+    h ^= h >> 33;
+    h *= UINT64_C(0xff51afd7ed558ccd);
+    h ^= h >> 33;
+    h *= UINT64_C(0xc4ceb9fe1a85ec53);
+    h ^= h >> 33;
+    return h;
+}
 
 struct StructuredDispatchOptions {
     uint64_t max_working_bytes = UINT64_MAX;
@@ -32,6 +50,7 @@ class StructuredDispatch {
     std::vector<StructuredRouteEstimate> estimates_;
 
     std::unique_ptr<PreparedMatvec> direct_;
+    std::unique_ptr<PackedMatrix> direct_source_;
     std::unique_ptr<SparseCsrMatrix> sparse_;
     std::unique_ptr<ExactLowRankMatrix> lowrank_;
     std::unique_ptr<BytePlaneMatrix> byteplane_;
@@ -49,6 +68,7 @@ class StructuredDispatch {
     static StructuredDispatch prepare_from_dense_and_optional_direct(
         std::vector<uint8_t> dense,
         std::unique_ptr<PreparedMatvec> direct_opt,
+        std::unique_ptr<PackedMatrix> direct_source_opt,
         uint32_t rows, uint32_t cols,
         StructuredDispatchOptions opt) {
         using struct_detail::checked_add64;
@@ -190,6 +210,7 @@ class StructuredDispatch {
         switch (out.route_) {
             case StructuredRoute::Direct:
                 out.direct_ = std::move(direct_opt);
+                out.direct_source_ = std::move(direct_source_opt);
                 break;
             case StructuredRoute::SparseCSR:
                 out.sparse_ = std::move(sparse);
@@ -225,36 +246,98 @@ public:
     static StructuredDispatch prepare_raw(const std::vector<uint8_t>& data,
                                           uint32_t rows, uint32_t cols,
                                           StructuredDispatchOptions opt = {}) {
-        return prepare_from_dense_and_optional_direct(data, nullptr, rows, cols, opt);
+        return prepare_from_dense_and_optional_direct(data, nullptr, nullptr, rows, cols, opt);
     }
 
     static StructuredDispatch prepare(const PackedMatrix& source,
                                       uint32_t rows, uint32_t cols,
                                       StructuredDispatchOptions opt = {}) {
         (void)plan_upload(source, rows, cols);
-        const PackedMatrix owned = source;
-        const auto alloc = plan_upload(owned, rows, cols);
-        auto direct = std::make_unique<PreparedMatvec>(PreparedMatvec::prepare(owned, rows, cols));
+        auto owned = std::make_unique<PackedMatrix>(source);
+        const auto alloc = plan_upload(*owned, rows, cols);
+        auto direct = std::make_unique<PreparedMatvec>(PreparedMatvec::prepare(*owned, rows, cols));
         std::vector<uint8_t> dense(size_t(alloc.logical_bytes));
-        const auto view = owned.view();
+        const auto view = owned->view();
         for (uint64_t page = 0; page < view.page_count; ++page) {
             TileAccess access{};
             if (!access_tile(view, page, access) || !decode_tile_fast_cpu(access, dense.data() + access.address)) {
                 throw std::invalid_argument("StructuredDispatch: page structure or CRC rejected");
             }
         }
-        return prepare_from_dense_and_optional_direct(std::move(dense), std::move(direct), rows, cols, opt);
+        return prepare_from_dense_and_optional_direct(std::move(dense), std::move(direct), std::move(owned), rows, cols, opt);
     }
 
-    // Incrementally patch an existing SparseCSR or ExactLowRank dispatch plan from old_raw -> new_raw
-    // without running full candidate re-preparation. Returns false if route is ineligible, mutation rate
-    // exceeds max(64, nbytes/16), nnz cap is exceeded, patched work >= dense work, or working_bytes exceeds budget.
-    bool try_patch_sparse_delta(const uint8_t* old_raw, const uint8_t* new_raw, size_t nbytes,
-                                const StructuredDispatchOptions& opts,
-                                StructuredDispatch* out) const {
+    // Incrementally patch an existing ExactLowRank dispatch plan via algebraic factor append &
+    // collinear merging in O((M + N) * delta_r), preserving CoW immutability of *this.
+    bool try_patch_plan_lowrank_factors(int32_t delta_r,
+                                        const int32_t* delta_u,
+                                        const int32_t* delta_v,
+                                        const StructuredDispatchOptions& opts,
+                                        StructuredDispatch* out,
+                                        ExactLowRankLowRankPatchResult* stats = nullptr,
+                                        const ExactLowRankLowRankPatchConfig& cfg = {}) const {
         using struct_detail::checked_add64;
         using struct_detail::checked_mul64;
 
+        if (stats) *stats = ExactLowRankLowRankPatchResult{};
+        if (!out || !rows_ || !cols_ || !opts.batch_cols) return false;
+        if (route_ != StructuredRoute::ExactLowRank || !lowrank_ || !opts.allow_lowrank) return false;
+
+        ExactLowRankMatrix patched;
+        ExactLowRankLowRankPatchResult lr_stats{};
+        if (!patch_exact_lowrank_factors(*lowrank_, delta_r, delta_u, delta_v, cfg, &patched, &lr_stats)) {
+            return false;
+        }
+
+        const uint64_t logical = checked_mul64(rows_, cols_);
+        const uint64_t K = opts.batch_cols;
+        const uint64_t io_bytes = io_bytes_for(rows_, cols_, K);
+        const uint64_t records = checked_mul64(6, sizeof(StructuredRouteEstimate));
+        const uint64_t dense_ws = checked_add64(checked_add64(logical, io_bytes), records);
+        const uint64_t dense_work = checked_add64(checked_mul64(logical, K), checked_mul64(rows_, K));
+
+        const uint64_t lr_stored = patched.serialized_bytes();
+        const uint64_t lr_resident = patched.resident_bytes();
+        uint64_t lr_scratch = checked_mul64(checked_mul64(patched.rank(), K), sizeof(int64_t));
+        if (K > 1 && patched.denominator() != 1) {
+            lr_scratch = checked_add64(lr_scratch, checked_mul64(K, sizeof(int64_t)));
+        }
+        const uint64_t lr_ws = checked_add64(checked_add64(lr_resident, lr_scratch), checked_add64(io_bytes, records));
+        const uint64_t proj_recon = checked_mul64(checked_mul64(checked_add64(rows_, cols_), patched.rank()), K);
+        const uint64_t res_work = checked_mul64(patched.nnz_residual(), checked_add64(K, 1));
+        const uint64_t lr_work = checked_add64(checked_add64(proj_recon, res_work), checked_mul64(rows_, K));
+        if (lr_work >= dense_work || lr_ws > opts.max_working_bytes) return false;
+
+        StructuredDispatch next;
+        next.rows_ = rows_;
+        next.cols_ = cols_;
+        next.max_working_bytes_ = opts.max_working_bytes;
+        next.records_bytes_ = records;
+        next.route_ = StructuredRoute::ExactLowRank;
+        next.working_bytes_ = lr_ws;
+        next.stored_bytes_ = lr_stored;
+        next.estimates_.push_back({StructuredRoute::ExactLowRank, lr_ws, lr_stored, lr_work, true});
+        next.estimates_.push_back({StructuredRoute::Dense, dense_ws, logical, dense_work, dense_ws <= opts.max_working_bytes});
+        next.lowrank_ = std::make_unique<ExactLowRankMatrix>(std::move(patched));
+        *out = std::move(next);
+        if (stats) *stats = lr_stats;
+        return true;
+    }
+
+    // Incrementally patch an existing SparseCSR or ExactLowRank dispatch plan from old_raw -> new_raw
+    // without running full candidate re-preparation. When sparse-delta exceeds max(64, nbytes/16)
+    // on an ExactLowRank plan, automatically attempts H10a exact low-rank + sparse-outlier delta
+    // detection before falling back to invalidation.
+    bool try_patch_sparse_delta(const uint8_t* old_raw, const uint8_t* new_raw, size_t nbytes,
+                                const StructuredDispatchOptions& opts,
+                                StructuredDispatch* out,
+                                bool* out_used_auto_lowrank = nullptr,
+                                ExactLowRankLowRankPatchResult* out_lr_stats = nullptr) const {
+        using struct_detail::checked_add64;
+        using struct_detail::checked_mul64;
+
+        if (out_used_auto_lowrank) *out_used_auto_lowrank = false;
+        if (out_lr_stats) *out_lr_stats = ExactLowRankLowRankPatchResult{};
         if (!out || !old_raw || !new_raw || !rows_ || !cols_ || !opts.batch_cols) return false;
         if (route_ != StructuredRoute::SparseCSR && route_ != StructuredRoute::ExactLowRank) return false;
         if (route_ == StructuredRoute::SparseCSR && (!sparse_ || !opts.allow_sparse)) return false;
@@ -263,16 +346,54 @@ public:
         const uint64_t logical = checked_mul64(rows_, cols_);
         if (nbytes != logical) return false;
 
+        const uint64_t K = opts.batch_cols;
+        const uint64_t io_bytes = io_bytes_for(rows_, cols_, K);
+        const uint64_t records = checked_mul64(6, sizeof(StructuredRouteEstimate));
+        const uint64_t dense_ws = checked_add64(checked_add64(logical, io_bytes), records);
+        const uint64_t dense_work = checked_add64(checked_mul64(logical, K), checked_mul64(rows_, K));
+
+        auto finalize_lowrank = [&](ExactLowRankMatrix&& patched) -> bool {
+            const uint64_t lr_stored = patched.serialized_bytes();
+            const uint64_t lr_resident = patched.resident_bytes();
+            uint64_t lr_scratch = checked_mul64(checked_mul64(patched.rank(), K), sizeof(int64_t));
+            if (K > 1 && patched.denominator() != 1) {
+                lr_scratch = checked_add64(lr_scratch, checked_mul64(K, sizeof(int64_t)));
+            }
+            const uint64_t lr_ws = checked_add64(checked_add64(lr_resident, lr_scratch), checked_add64(io_bytes, records));
+            const uint64_t proj_recon = checked_mul64(checked_mul64(checked_add64(rows_, cols_), patched.rank()), K);
+            const uint64_t res_work = checked_mul64(patched.nnz_residual(), checked_add64(K, 1));
+            const uint64_t lr_work = checked_add64(checked_add64(proj_recon, res_work), checked_mul64(rows_, K));
+            if (lr_work >= dense_work || lr_ws > opts.max_working_bytes) return false;
+
+            StructuredDispatch next;
+            next.rows_ = rows_;
+            next.cols_ = cols_;
+            next.max_working_bytes_ = opts.max_working_bytes;
+            next.records_bytes_ = records;
+            next.route_ = StructuredRoute::ExactLowRank;
+            next.working_bytes_ = lr_ws;
+            next.stored_bytes_ = lr_stored;
+            next.estimates_.push_back({StructuredRoute::ExactLowRank, lr_ws, lr_stored, lr_work, true});
+            next.estimates_.push_back({StructuredRoute::Dense, dense_ws, logical, dense_work, dense_ws <= opts.max_working_bytes});
+            next.lowrank_ = std::make_unique<ExactLowRankMatrix>(std::move(patched));
+            *out = std::move(next);
+            return true;
+        };
+
         const size_t max_deltas = std::max<size_t>(64, nbytes / 16);
         std::vector<SparseDeltaEntry> deltas;
         deltas.reserve(std::min<size_t>(max_deltas, 256));
-        for (uint32_t r = 0; r < rows_; ++r) {
+        bool exceeded_sparse_delta = false;
+        for (uint32_t r = 0; r < rows_ && !exceeded_sparse_delta; ++r) {
             const size_t row_off = size_t(r) * cols_;
             const uint8_t* old_row = old_raw + row_off;
             const uint8_t* new_row = new_raw + row_off;
             for (uint32_t c = 0; c < cols_; ++c) {
                 if (old_row[c] != new_row[c]) {
-                    if (deltas.size() >= max_deltas) return false;
+                    if (deltas.size() >= max_deltas) {
+                        exceeded_sparse_delta = true;
+                        break;
+                    }
                     const int16_t d = int16_t(struct_detail::to_i8(new_row[c])) -
                                       int16_t(struct_detail::to_i8(old_row[c]));
                     deltas.push_back(SparseDeltaEntry{r, c, d});
@@ -280,17 +401,24 @@ public:
             }
         }
 
-        const uint64_t K = opts.batch_cols;
-        const uint64_t io_bytes = io_bytes_for(rows_, cols_, K);
-        const uint64_t records = checked_mul64(6, sizeof(StructuredRouteEstimate));
-        const uint64_t dense_ws = checked_add64(checked_add64(logical, io_bytes), records);
-        const uint64_t dense_work = checked_add64(checked_mul64(logical, K), checked_mul64(rows_, K));
-
-        StructuredDispatch next;
-        next.rows_ = rows_;
-        next.cols_ = cols_;
-        next.max_working_bytes_ = opts.max_working_bytes;
-        next.records_bytes_ = records;
+        if (exceeded_sparse_delta) {
+            if (route_ != StructuredRoute::ExactLowRank) return false;
+            ExactLowRankLowRankPatchConfig cfg{};
+            cfg.max_rank = std::max<int32_t>(cfg.max_rank, int32_t(opts.max_rank));
+            ExactLowRankMatrix patched;
+            ExactLowRankLowRankPatchResult lr_stats{};
+            if (!try_patch_exact_lowrank_dense_delta(
+                    *lowrank_,
+                    reinterpret_cast<const int8_t*>(old_raw),
+                    reinterpret_cast<const int8_t*>(new_raw),
+                    cfg, &patched, &lr_stats)) {
+                return false;
+            }
+            if (!finalize_lowrank(std::move(patched))) return false;
+            if (out_used_auto_lowrank) *out_used_auto_lowrank = true;
+            if (out_lr_stats) *out_lr_stats = lr_stats;
+            return true;
+        }
 
         if (route_ == StructuredRoute::SparseCSR) {
             const size_t max_nnz = nbytes / 4;
@@ -304,6 +432,11 @@ public:
                 checked_mul64(rows_, K));
             if (sp_work >= dense_work || sp_ws > opts.max_working_bytes) return false;
 
+            StructuredDispatch next;
+            next.rows_ = rows_;
+            next.cols_ = cols_;
+            next.max_working_bytes_ = opts.max_working_bytes;
+            next.records_bytes_ = records;
             next.route_ = StructuredRoute::SparseCSR;
             next.working_bytes_ = sp_ws;
             next.stored_bytes_ = sp_stored;
@@ -314,49 +447,38 @@ public:
             return true;
         }
 
-        // ExactLowRank
+        // ExactLowRank sparse-delta path
         const size_t max_res_nnz = nbytes / 6;
         ExactLowRankMatrix patched;
         if (!lowrank_->try_apply_sparse_delta(deltas, max_res_nnz, &patched)) return false;
-        const uint64_t lr_stored = patched.serialized_bytes();
-        const uint64_t lr_resident = patched.resident_bytes();
-        uint64_t lr_scratch = checked_mul64(checked_mul64(patched.rank(), K), sizeof(int64_t));
-        if (K > 1 && patched.denominator() != 1) {
-            lr_scratch = checked_add64(lr_scratch, checked_mul64(K, sizeof(int64_t)));
-        }
-        const uint64_t lr_ws = checked_add64(checked_add64(lr_resident, lr_scratch), checked_add64(io_bytes, records));
-        const uint64_t proj_recon = checked_mul64(checked_mul64(checked_add64(rows_, cols_), patched.rank()), K);
-        const uint64_t res_work = checked_mul64(patched.nnz_residual(), checked_add64(K, 1));
-        const uint64_t lr_work = checked_add64(checked_add64(proj_recon, res_work), checked_mul64(rows_, K));
-        if (lr_work >= dense_work || lr_ws > opts.max_working_bytes) return false;
-
-        next.route_ = StructuredRoute::ExactLowRank;
-        next.working_bytes_ = lr_ws;
-        next.stored_bytes_ = lr_stored;
-        next.estimates_.push_back({StructuredRoute::ExactLowRank, lr_ws, lr_stored, lr_work, true});
-        next.estimates_.push_back({StructuredRoute::Dense, dense_ws, logical, dense_work, dense_ws <= opts.max_working_bytes});
-        next.lowrank_ = std::make_unique<ExactLowRankMatrix>(std::move(patched));
-        *out = std::move(next);
-        return true;
+        return finalize_lowrank(std::move(patched));
     }
 
     bool try_patch_sparse_delta(const std::vector<uint8_t>& old_raw,
                                 const std::vector<uint8_t>& new_raw,
                                 const StructuredDispatchOptions& opts,
-                                StructuredDispatch* out) const {
+                                StructuredDispatch* out,
+                                bool* out_used_auto_lowrank = nullptr,
+                                ExactLowRankLowRankPatchResult* out_lr_stats = nullptr) const {
         if (old_raw.size() != new_raw.size()) return false;
-        return try_patch_sparse_delta(old_raw.data(), new_raw.data(), old_raw.size(), opts, out);
+        return try_patch_sparse_delta(old_raw.data(), new_raw.data(), old_raw.size(), opts, out,
+                                      out_used_auto_lowrank, out_lr_stats);
     }
 
     bool try_patch_sparse_delta(const std::vector<int8_t>& old_raw,
                                 const std::vector<int8_t>& new_raw,
                                 const StructuredDispatchOptions& opts,
-                                StructuredDispatch* out) const {
+                                StructuredDispatch* out,
+                                bool* out_used_auto_lowrank = nullptr,
+                                ExactLowRankLowRankPatchResult* out_lr_stats = nullptr) const {
         if (old_raw.size() != new_raw.size()) return false;
         return try_patch_sparse_delta(reinterpret_cast<const uint8_t*>(old_raw.data()),
                                       reinterpret_cast<const uint8_t*>(new_raw.data()),
-                                      old_raw.size(), opts, out);
+                                      old_raw.size(), opts, out,
+                                      out_used_auto_lowrank, out_lr_stats);
     }
+
+    const ExactLowRankMatrix* lowrank_matrix() const noexcept { return lowrank_.get(); }
 
     StructuredRoute route() const noexcept { return route_; }
     uint32_t rows() const noexcept { return rows_; }
@@ -465,6 +587,185 @@ public:
     std::vector<int64_t> matvec(const std::vector<uint8_t>& x, StructuredGemmStats* stats = nullptr) const {
         if (x.size() != cols_) throw std::invalid_argument("StructuredDispatch::matvec input length mismatch");
         return gemm(x.data(), 1, stats);
+    }
+
+    uint64_t work_estimate() const noexcept {
+        for (const auto& est : estimates_) {
+            if (est.route == route_) return est.work_units;
+        }
+        return 0;
+    }
+
+    // Lossless binary plan serialization with NSEP header + active-route payload + IEEE 802.3 CRC-32.
+    std::vector<uint8_t> serialize_plan() const {
+        using struct_detail::checked_mul64;
+        if (!rows_ || !cols_) {
+            throw std::invalid_argument("StructuredDispatch::serialize_plan empty plan");
+        }
+        std::vector<uint8_t> payload;
+        switch (route_) {
+            case StructuredRoute::SparseCSR:
+                if (!sparse_) throw std::logic_error("StructuredDispatch::serialize_plan missing sparse payload");
+                payload = sparse_->serialize();
+                break;
+            case StructuredRoute::ExactLowRank:
+                if (!lowrank_) throw std::logic_error("StructuredDispatch::serialize_plan missing lowrank payload");
+                payload = lowrank_->serialize();
+                break;
+            case StructuredRoute::BytePlane:
+                if (!byteplane_) throw std::logic_error("StructuredDispatch::serialize_plan missing byteplane payload");
+                payload = byteplane_->serialize();
+                break;
+            case StructuredRoute::Dictionary: {
+                if (!unique_rows_ || unique_rows_ > rows_ || row_ids_.size() != rows_ ||
+                    values_.size() != checked_mul64(unique_rows_, cols_)) {
+                    throw std::logic_error("StructuredDispatch::serialize_plan invalid dictionary state");
+                }
+                payload.reserve(4 + size_t(rows_) * 4 + values_.size());
+                abi_detail::put_u32(payload, unique_rows_);
+                for (uint32_t id : row_ids_) abi_detail::put_u32(payload, id);
+                payload.insert(payload.end(), values_.begin(), values_.end());
+                break;
+            }
+            case StructuredRoute::Direct:
+                if (!direct_ || !direct_source_) {
+                    throw std::logic_error("StructuredDispatch::serialize_plan missing direct source");
+                }
+                payload = encode_packed_image(*direct_source_, rows_, cols_);
+                break;
+            case StructuredRoute::Dense:
+                if (values_.size() != checked_mul64(rows_, cols_)) {
+                    throw std::logic_error("StructuredDispatch::serialize_plan invalid dense payload");
+                }
+                payload = values_;
+                break;
+        }
+
+        constexpr uint32_t kPlanMagicVersion = 1;
+        std::vector<uint8_t> out;
+        out.reserve(68 + payload.size() + 4);
+        out.push_back(uint8_t('N'));
+        out.push_back(uint8_t('S'));
+        out.push_back(uint8_t('E'));
+        out.push_back(uint8_t('P'));
+        abi_detail::put_u32(out, kPlanMagicVersion);
+        abi_detail::put_u32(out, rows_);
+        abi_detail::put_u32(out, cols_);
+        abi_detail::put_u32(out, static_cast<uint32_t>(route_));
+        abi_detail::put_u64(out, working_bytes_);
+        abi_detail::put_u64(out, stored_bytes_);
+        abi_detail::put_u64(out, max_working_bytes_);
+        abi_detail::put_u64(out, records_bytes_);
+        abi_detail::put_u64(out, work_estimate());
+        abi_detail::put_u64(out, uint64_t(payload.size()));
+        out.insert(out.end(), payload.begin(), payload.end());
+        const uint32_t checksum = crc32(out.data(), out.size());
+        abi_detail::put_u32(out, checksum);
+        return out;
+    }
+
+    // Strict, exception-safe binary plan deserializer: validates magic, version, CRC-32,
+    // bounds, and route-specific invariants before assigning *out.
+    static bool deserialize_plan(const uint8_t* blob, size_t len, StructuredDispatch* out) {
+        using struct_detail::checked_add64;
+        using struct_detail::checked_mul64;
+        constexpr size_t kHeaderBytes = 68;
+        constexpr size_t kTrailerBytes = 4;
+        if (!blob || !out || len < kHeaderBytes + kTrailerBytes) return false;
+        if (blob[0] != 'N' || blob[1] != 'S' || blob[2] != 'E' || blob[3] != 'P') return false;
+        if (abi_detail::get_u32(blob + 4) != 1u) return false;
+
+        const uint32_t stored_crc = abi_detail::get_u32(blob + len - kTrailerBytes);
+        const uint32_t actual_crc = crc32(blob, len - kTrailerBytes);
+        if (stored_crc != actual_crc) return false;
+
+        const uint32_t rows = abi_detail::get_u32(blob + 8);
+        const uint32_t cols = abi_detail::get_u32(blob + 12);
+        const uint32_t route_raw = abi_detail::get_u32(blob + 16);
+        const uint64_t plan_bytes = abi_detail::get_u64(blob + 20);
+        const uint64_t stored_bytes = abi_detail::get_u64(blob + 28);
+        const uint64_t max_wb = abi_detail::get_u64(blob + 36);
+        const uint64_t rec_bytes = abi_detail::get_u64(blob + 44);
+        const uint64_t work_est = abi_detail::get_u64(blob + 52);
+        const uint64_t payload_len = abi_detail::get_u64(blob + 60);
+
+        if (!rows || !cols || route_raw > static_cast<uint32_t>(StructuredRoute::Dense)) return false;
+        if (payload_len != uint64_t(len - kHeaderBytes - kTrailerBytes)) return false;
+
+        const uint8_t* payload = blob + kHeaderBytes;
+        const auto route = static_cast<StructuredRoute>(route_raw);
+
+        try {
+            const uint64_t logical = checked_mul64(rows, cols);
+            StructuredDispatch next;
+            next.route_ = route;
+            next.rows_ = rows;
+            next.cols_ = cols;
+            next.working_bytes_ = plan_bytes;
+            next.stored_bytes_ = stored_bytes;
+            next.max_working_bytes_ = max_wb;
+            next.records_bytes_ = rec_bytes;
+            next.estimates_.push_back({route, plan_bytes, stored_bytes, work_est, plan_bytes <= max_wb});
+
+            switch (route) {
+                case StructuredRoute::SparseCSR: {
+                    auto sp = SparseCsrMatrix::deserialize(payload, size_t(payload_len));
+                    if (sp.rows() != rows || sp.cols() != cols) return false;
+                    next.sparse_ = std::make_unique<SparseCsrMatrix>(std::move(sp));
+                    break;
+                }
+                case StructuredRoute::ExactLowRank: {
+                    auto lr = ExactLowRankMatrix::deserialize(payload, size_t(payload_len));
+                    if (lr.rows() != rows || lr.cols() != cols || !lr.rank() || lr.denominator() == 0) {
+                        return false;
+                    }
+                    next.lowrank_ = std::make_unique<ExactLowRankMatrix>(std::move(lr));
+                    break;
+                }
+                case StructuredRoute::BytePlane: {
+                    auto bp = BytePlaneMatrix::deserialize(payload, size_t(payload_len));
+                    if (bp.rows() != rows || bp.cols() != cols) return false;
+                    next.byteplane_ = std::make_unique<BytePlaneMatrix>(std::move(bp));
+                    break;
+                }
+                case StructuredRoute::Dictionary: {
+                    if (payload_len < 4) return false;
+                    const uint32_t uniq = abi_detail::get_u32(payload);
+                    if (!uniq || uniq > rows) return false;
+                    const uint64_t ids_bytes = checked_mul64(rows, sizeof(uint32_t));
+                    const uint64_t vals_bytes = checked_mul64(uniq, cols);
+                    const uint64_t expected_len = checked_add64(4, checked_add64(ids_bytes, vals_bytes));
+                    if (payload_len != expected_len) return false;
+                    next.unique_rows_ = uniq;
+                    next.row_ids_.resize(rows);
+                    for (uint32_t r = 0; r < rows; ++r) {
+                        const uint32_t id = abi_detail::get_u32(payload + 4 + size_t(r) * 4);
+                        if (id >= uniq) return false;
+                        next.row_ids_[r] = id;
+                    }
+                    const uint8_t* vals_ptr = payload + 4 + size_t(ids_bytes);
+                    next.values_.assign(vals_ptr, vals_ptr + size_t(vals_bytes));
+                    break;
+                }
+                case StructuredRoute::Direct: {
+                    std::vector<uint8_t> img_bytes(payload, payload + size_t(payload_len));
+                    auto img = decode_packed_image(img_bytes, logical);
+                    if (img.rows != rows || img.cols != cols) return false;
+                    next.direct_ = std::make_unique<PreparedMatvec>(PreparedMatvec::prepare(img.packed, rows, cols));
+                    next.direct_source_ = std::make_unique<PackedMatrix>(std::move(img.packed));
+                    break;
+                }
+                case StructuredRoute::Dense: {
+                    if (payload_len != logical) return false;
+                    next.values_.assign(payload, payload + size_t(payload_len));
+                    break;
+                }
+            }
+            *out = std::move(next);
+            return true;
+        } catch (...) {
+            return false;
+        }
     }
 };
 

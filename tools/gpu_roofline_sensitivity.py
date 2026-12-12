@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-H7c / H8a / H9b: Multi-Profile Hypothetical GPU Roofline & Sensitivity Evaluator.
+H7c / H8a / H9b / H10b / H11b: Multi-Profile Hypothetical GPU Roofline & Sensitivity Evaluator.
 
 IMPORTANT: ALL NUMBERS PRODUCED BY THIS SCRIPT ARE HYPOTHETICAL_GPU_SIMULATION
 ANALYTICAL ESTIMATES. They are NOT physical GPU hardware measurements.
@@ -28,14 +28,24 @@ SIMULATION_LABEL = "HYPOTHETICAL_GPU_SIMULATION"
 
 ROUTES = [
     "SparseCSR",
+    "SparseCSR_Fused1K",
     "ExactLowRank",
     "ExactLowRank_Fused1K",
     "ExactLowRank_Fused1K_Persistent",
     "BytePlane",
+    "BytePlane_Fused1K",
     "Direct",
     "Dictionary",
     "Dense",
 ]
+
+HYBRID_CANDIDATES = (
+    "ExactLowRank_Fused1K_Persistent",
+    "BytePlane_Fused1K",
+    "SparseCSR_Fused1K",
+    "SparseCSR",
+    "Dense",
+)
 
 MATRIX_SIZES = [(256, 256), (512, 512), (1024, 1024)]
 DEFAULT_K_VALUES = [1, 8, 16, 64, 128]
@@ -121,6 +131,70 @@ def select_fused_lowrank_m_tiles_per_cta(rows: int, k_cols: int, sm_count: int) 
     target_gy = min(wave_gy, rep_cap_gy)
     m_tiles = math.ceil(tiles_m / target_gy)
     return max(1, min(tiles_m, m_tiles))
+
+
+def select_fused_byteplane_m_tiles_per_cta(
+    m: int,
+    k: int,
+    sm_count: int,
+    tile_m: int = 64,
+    tile_k: int = 64,
+    max_m_tiles: int = 8,
+) -> int:
+    """
+    Closed-form SM-aware selector matching nse::select_fused_byteplane_m_tiles_per_cta.
+    Balances wave occupancy against X_tile read replication across row-tile CTAs.
+    """
+    if m <= 0 or tile_m <= 0 or max_m_tiles <= 1:
+        return 1
+    eff_tile_k = 64 if tile_k <= 0 else tile_k
+    tiles_m = max(1, math.ceil(m / tile_m))
+    tiles_k = 1 if k <= 0 else max(1, math.ceil(k / eff_tile_k))
+    sm = max(1, sm_count)
+    target_gy = max(1, math.ceil(sm / tiles_k))
+    m_tiles = math.ceil(tiles_m / target_gy)
+    cap = min(tiles_m, max_m_tiles)
+    return max(1, min(cap, m_tiles))
+
+
+def select_fused_sparse_csr_m_tiles_per_cta(
+    m: int,
+    k: int,
+    sm_count: int,
+    tile_m: int = 64,
+    tile_k: int = 64,
+    max_m_tiles: int = 8,
+) -> int:
+    """
+    Closed-form SM-aware selector matching nse::select_fused_sparse_csr_m_tiles_per_cta.
+    Balances wave occupancy against X_tile read replication across row-tile CTAs.
+    """
+    if m <= 0 or tile_m <= 0 or max_m_tiles <= 1:
+        return 1
+    eff_tile_k = 64 if tile_k <= 0 else tile_k
+    tiles_m = max(1, math.ceil(m / tile_m))
+    tiles_k = 1 if k <= 0 else max(1, math.ceil(k / eff_tile_k))
+    sm = max(1, sm_count)
+    target_gy = max(1, math.ceil(sm / tiles_k))
+    m_tiles = math.ceil(tiles_m / target_gy)
+    cap = min(tiles_m, max_m_tiles)
+    return max(1, min(cap, m_tiles))
+
+
+def select_hybrid_fused1k_auto(candidate_times_us: Dict[str, float]) -> Tuple[str, float]:
+    """
+    Closed-form analytical Hybrid Auto-Dispatcher (H10b).
+    Selects the lowest modeled latency among ExactLowRank_Fused1K_Persistent,
+    BytePlane_Fused1K, SparseCSR, and Dense Tensor-Core fallback.
+    """
+    best_route = "Dense"
+    best_us = candidate_times_us["Dense"]
+    for cand in HYBRID_CANDIDATES:
+        t_us = candidate_times_us[cand]
+        if t_us < best_us:
+            best_us = t_us
+            best_route = cand
+    return best_route, best_us
 
 
 def _tensor_core_k_efficiency(k: int) -> float:
@@ -236,6 +310,43 @@ def simulate_route(
         peak_tops = profile.cuda_int8_tops * 0.75
         uses_tensor_cores = False
         working_set = a_bytes + x_bytes
+
+    elif route == "SparseCSR_Fused1K":
+        # H11b 1-kernel fused SparseCSR persistent-CTA with SMEM X-tile reuse
+        # (`x_smem[64][64]`, 4 KiB/CTA), O(1) empty-row skipping, and 0 global
+        # decompression buffer writes.
+        nnz = max(1.0, rows * cols * assumptions.sparse_density)
+        a_bytes = nnz * 3.0 + (rows + 1) * 4.0
+        tiles_m = max(1, math.ceil(rows / 64))
+        m_tiles_per_cta = select_fused_sparse_csr_m_tiles_per_cta(rows, k, profile.sm_count)
+        grid_y_eff = max(1, math.ceil(tiles_m / m_tiles_per_cta))
+
+        # Coalesced X_tile streaming into SMEM eliminates 2.5x irregular global X gathers.
+        cold_bytes = a_bytes + x_bytes + y_bytes
+        replicated_x_bytes = x_bytes * float(max(0, grid_y_eff - 1))
+        total_bytes = cold_bytes + replicated_x_bytes
+        total_ops = 2.0 * nnz * k
+
+        num_kernels = 1
+        num_syncs = 0
+        bw_eff = 0.55 * 0.85 + 0.45 * sparse_bw_efficiency
+        locality = 0.86
+        reg_smem_factor = 0.84  # 4 KiB x_smem[64][64] per CTA
+        occ = _sm_wave_occupancy(grid_y_eff * 64, k, profile.sm_count, 64, 64, reg_smem_factor)
+        peak_tops = profile.cuda_int8_tops * 0.82
+        uses_tensor_cores = False
+        working_set = a_bytes + x_bytes
+
+        cold_l2_hit = _estimate_l2_hit_rate(working_set, profile.l2_size_mb, locality)
+        x_l2_hit = _estimate_l2_hit_rate(x_bytes, profile.l2_size_mb, 0.98)
+        hbm_b = cold_bytes * (1.0 - cold_l2_hit) + replicated_x_bytes * (1.0 - x_l2_hit)
+        l2_b = total_bytes - hbm_b
+        custom_hbm_l2 = (hbm_b, l2_b)
+        extra_fields = {
+            "m_tiles_per_cta": m_tiles_per_cta,
+            "grid_y_eff": grid_y_eff,
+            "zero_global_decompression_bytes": True,
+        }
 
     elif route == "ExactLowRank":
         r = min(assumptions.lowrank_rank, rows, cols)
@@ -389,6 +500,53 @@ def simulate_route(
         uses_tensor_cores = True
         working_set = a_bytes + x_bytes
 
+    elif route == "BytePlane_Fused1K":
+        # H10b 1-kernel fused BytePlane shared-memory unpack-GEMM CTA:
+        #   - Constant-plane skipping: 0 global weight bytes for constant planes
+        #     via SMEM column-sum reduction (`col_sum_smem[stride][64]`).
+        #   - Zero-decompression SMEM unpack: active dense planes unpack directly
+        #     into registers (0 global decompression writes).
+        #   - Persistent `m_tiles_per_cta` X_tile reuse in `x_smem[64][64]`.
+        low_bytes = dense_a_bytes * assumptions.byteplane_dense_frac
+        a_bytes = low_bytes  # constant planes contribute 0 global weight reads
+        tiles_m = max(1, math.ceil(rows / 64))
+        m_tiles_per_cta = select_fused_byteplane_m_tiles_per_cta(rows, k, profile.sm_count)
+        grid_y_eff = max(1, math.ceil(tiles_m / m_tiles_per_cta))
+
+        cold_bytes = a_bytes + x_bytes + y_bytes
+        replicated_x_bytes = x_bytes * float(max(0, grid_y_eff - 1))
+        total_bytes = cold_bytes + replicated_x_bytes
+
+        low_ops = 2.0 * dense_macs * assumptions.byteplane_dense_frac
+        const_ops = (
+            float(grid_y_eff) * (cols * k * (1.0 - assumptions.byteplane_dense_frac))
+            + 2.0 * rows * k
+        )
+        total_ops = low_ops + const_ops
+
+        num_kernels = 1
+        num_syncs = 0
+        bw_eff = 0.84  # coalesced plane + X_smem[64][64] streaming
+        locality = 0.90
+        reg_smem_factor = 0.86  # ~5-6 KiB SMEM/CTA
+        occ = _sm_wave_occupancy(grid_y_eff * 64, k, profile.sm_count, 64, 64, reg_smem_factor)
+        low_tops = profile.tensor_int8_tops * _tensor_core_k_efficiency(k) * 0.86
+        const_tops = profile.cuda_int8_tops * 0.90
+        peak_tops = total_ops / (low_ops / low_tops + max(const_ops, 1.0) / const_tops)
+        uses_tensor_cores = True
+        working_set = a_bytes + x_bytes
+
+        cold_l2_hit = _estimate_l2_hit_rate(working_set, profile.l2_size_mb, locality)
+        x_l2_hit = _estimate_l2_hit_rate(x_bytes, profile.l2_size_mb, 0.98)
+        hbm_b = cold_bytes * (1.0 - cold_l2_hit) + replicated_x_bytes * (1.0 - x_l2_hit)
+        l2_b = total_bytes - hbm_b
+        custom_hbm_l2 = (hbm_b, l2_b)
+        extra_fields = {
+            "m_tiles_per_cta": m_tiles_per_cta,
+            "grid_y_eff": grid_y_eff,
+            "zero_global_decompression_bytes": True,
+        }
+
     elif route == "Direct":
         # Coordinate-model neural pages: compressed payload + on-the-fly decode in registers
         a_bytes = dense_a_bytes * assumptions.direct_payload_ratio
@@ -532,6 +690,18 @@ def run_sensitivity_sweep() -> Dict[str, Any]:
     pers_wins_vs_fused1k = 0
     pers_ties_vs_fused1k = 0
     pers_speedups_vs_fused1k: List[float] = []
+    bp_fused_wins_vs_bp = 0
+    bp_fused_ties_vs_bp = 0
+    bp_fused_speedups_vs_bp: List[float] = []
+    csr_fused_wins_vs_csr = 0
+    csr_fused_ties_vs_csr = 0
+    csr_fused_speedups_vs_csr: List[float] = []
+    hybrid_non_regressing_vs_dense = 0
+    hybrid_strict_wins_vs_dense = 0
+    hybrid_ties_with_dense = 0
+    hybrid_speedups_vs_dense: List[float] = []
+    hybrid_selected_counts: Dict[str, int] = {r: 0 for r in HYBRID_CANDIDATES}
+    orin_edge_resolutions: List[Dict[str, Any]] = []
     total_cells = 0
 
     # Track crossover summary by (profile, matrix_size, k) at nominal launch & sparse_bw
@@ -574,6 +744,64 @@ def run_sensitivity_sweep() -> Dict[str, Any]:
                         lr_2k_us = route_times_us["ExactLowRank"]
                         lr_1k_us = route_times_us["ExactLowRank_Fused1K"]
                         lr_pers_us = route_times_us["ExactLowRank_Fused1K_Persistent"]
+                        bp_base_us = route_times_us["BytePlane"]
+                        bp_fused_us = route_times_us["BytePlane_Fused1K"]
+                        csr_base_us = route_times_us["SparseCSR"]
+                        csr_fused_us = route_times_us["SparseCSR_Fused1K"]
+
+                        bp_vs_base = round(bp_base_us / bp_fused_us, 3)
+                        bp_fused_speedups_vs_bp.append(bp_vs_base)
+                        if bp_fused_us < bp_base_us:
+                            bp_fused_wins_vs_bp += 1
+                        elif bp_fused_us == bp_base_us:
+                            bp_fused_ties_vs_bp += 1
+
+                        csr_vs_base = round(csr_base_us / csr_fused_us, 3)
+                        csr_fused_speedups_vs_csr.append(csr_vs_base)
+                        if csr_fused_us < csr_base_us:
+                            csr_fused_wins_vs_csr += 1
+                        elif csr_fused_us == csr_base_us:
+                            csr_fused_ties_vs_csr += 1
+
+                        hybrid_cand_times = {
+                            "ExactLowRank_Fused1K_Persistent": lr_pers_us,
+                            "BytePlane_Fused1K": bp_fused_us,
+                            "SparseCSR_Fused1K": csr_fused_us,
+                            "SparseCSR": csr_base_us,
+                            "Dense": dense_us,
+                        }
+                        hybrid_route, hybrid_us = select_hybrid_fused1k_auto(hybrid_cand_times)
+                        hybrid_selected_counts[hybrid_route] += 1
+                        hybrid_sp = round(dense_us / hybrid_us, 3)
+                        hybrid_speedups_vs_dense.append(hybrid_sp)
+                        if hybrid_us <= dense_us:
+                            hybrid_non_regressing_vs_dense += 1
+                        if hybrid_us < dense_us:
+                            hybrid_strict_wins_vs_dense += 1
+                        elif hybrid_us == dense_us:
+                            hybrid_ties_with_dense += 1
+
+                        if (
+                            profile.name == "edge_orin_class"
+                            and rows == 256
+                            and cols == 256
+                            and k == 128
+                            and sparse_bw_eff == 0.25
+                        ):
+                            orin_edge_resolutions.append({
+                                "simulation_label": SIMULATION_LABEL,
+                                "profile": profile.name,
+                                "shape": f"{rows}x{cols}",
+                                "k": k,
+                                "launch_mult": launch_mult,
+                                "sparse_bw_efficiency": sparse_bw_eff,
+                                "dense_us": dense_us,
+                                "exact_lowrank_fused1k_persistent_us": lr_pers_us,
+                                "byteplane_fused1k_us": bp_fused_us,
+                                "hybrid_selected_route": hybrid_route,
+                                "hybrid_us": hybrid_us,
+                                "hybrid_speedup_vs_dense": hybrid_sp,
+                            })
 
                         fused_vs_2k = round(lr_2k_us / lr_1k_us, 3)
                         fused1k_speedups_vs_2k.append(fused_vs_2k)
@@ -613,6 +841,13 @@ def run_sensitivity_sweep() -> Dict[str, Any]:
                             "fused1k_speedup_vs_2k": fused_vs_2k,
                             "persistent_speedup_vs_2k": pers_vs_2k,
                             "persistent_speedup_vs_fused1k": pers_vs_f1k,
+                            "byteplane_fused1k_us": bp_fused_us,
+                            "byteplane_fused1k_speedup_vs_byteplane": bp_vs_base,
+                            "sparse_csr_fused1k_us": csr_fused_us,
+                            "sparse_csr_fused1k_speedup_vs_sparse_csr": csr_vs_base,
+                            "hybrid_selected_route": hybrid_route,
+                            "hybrid_us": round(hybrid_us, 4),
+                            "hybrid_speedup_vs_dense": hybrid_sp,
                         }
                         sweep_rows.append(cell)
 
@@ -695,19 +930,157 @@ def run_sensitivity_sweep() -> Dict[str, Any]:
             "median_speedup_vs_2k": _median(pers_speedups_vs_2k),
             "max_speedup_vs_2k": max(pers_speedups_vs_2k),
         },
+        "byteplane_fused1k_summary": {
+            "simulation_label": SIMULATION_LABEL,
+            "total_cells": total_cells,
+            "wins_vs_dense": wins_vs_dense["BytePlane_Fused1K"],
+            "win_rate_vs_dense": round(
+                wins_vs_dense["BytePlane_Fused1K"] / float(total_cells), 4
+            ),
+            "wins_vs_byteplane": bp_fused_wins_vs_bp,
+            "ties_vs_byteplane": bp_fused_ties_vs_bp,
+            "win_rate_vs_byteplane": round(bp_fused_wins_vs_bp / float(total_cells), 4),
+            "min_speedup_vs_byteplane": min(bp_fused_speedups_vs_bp),
+            "median_speedup_vs_byteplane": _median(bp_fused_speedups_vs_bp),
+            "max_speedup_vs_byteplane": max(bp_fused_speedups_vs_bp),
+        },
+        "sparse_csr_fused1k_summary": {
+            "simulation_label": SIMULATION_LABEL,
+            "total_cells": total_cells,
+            "wins_vs_dense": wins_vs_dense["SparseCSR_Fused1K"],
+            "win_rate_vs_dense": round(
+                wins_vs_dense["SparseCSR_Fused1K"] / float(total_cells), 4
+            ),
+            "wins_vs_sparse_csr": csr_fused_wins_vs_csr,
+            "ties_vs_sparse_csr": csr_fused_ties_vs_csr,
+            "win_rate_vs_sparse_csr": round(csr_fused_wins_vs_csr / float(total_cells), 4),
+            "min_speedup_vs_sparse_csr": min(csr_fused_speedups_vs_csr),
+            "median_speedup_vs_sparse_csr": _median(csr_fused_speedups_vs_csr),
+            "max_speedup_vs_sparse_csr": max(csr_fused_speedups_vs_csr),
+        },
+        "hybrid_fused1k_auto_summary": {
+            "simulation_label": SIMULATION_LABEL,
+            "total_cells": total_cells,
+            "candidates": list(HYBRID_CANDIDATES),
+            "non_regressing_vs_dense": hybrid_non_regressing_vs_dense,
+            "non_regressing_rate_vs_dense": round(
+                hybrid_non_regressing_vs_dense / float(total_cells), 4
+            ),
+            "strict_wins_vs_dense": hybrid_strict_wins_vs_dense,
+            "strict_win_rate_vs_dense": round(
+                hybrid_strict_wins_vs_dense / float(total_cells), 4
+            ),
+            "ties_with_dense": hybrid_ties_with_dense,
+            "min_speedup_vs_dense": min(hybrid_speedups_vs_dense),
+            "median_speedup_vs_dense": _median(hybrid_speedups_vs_dense),
+            "max_speedup_vs_dense": max(hybrid_speedups_vs_dense),
+            "selected_route_counts": hybrid_selected_counts,
+            "orin_256_k128_low_bw_resolution": orin_edge_resolutions,
+        },
         "nominal_crossover_points": crossover_points,
         "pareto_1024_summary": pareto_summary,
         "cells": sweep_rows,
     }
 
 
+def run_fused_qkv_roofline_comparison(
+    rows: int = 1024,
+    cols: int = 1024,
+    k_values: List[int] | None = None,
+    assumptions: RouteWorkloadAssumptions = RouteWorkloadAssumptions(),
+) -> List[Dict[str, Any]]:
+    """
+    H11b 3-Projection Fused QKV Shared-X Roofline Comparison (HYPOTHETICAL_GPU_SIMULATION).
+    Compares 3x Separate GEMM (3x SparseCSR_Fused1K) vs 1-Kernel Fused QKV Shared-X
+    across edge_orin_class, datacenter_a100_class, and datacenter_h100_class at
+    1024x1024, K in [16, 64, 128].
+    """
+    if k_values is None:
+        k_values = [16, 64, 128]
+    results: List[Dict[str, Any]] = []
+
+    for pname in ("edge_orin_class", "datacenter_a100_class", "datacenter_h100_class"):
+        profile = HARDWARE_PROFILES[pname]
+        for k in k_values:
+            single_csr = simulate_route(
+                profile, "SparseCSR_Fused1K", rows, cols, k,
+                launch_mult=1.0, sparse_bw_efficiency=0.50, assumptions=assumptions,
+            )
+            single_dense = simulate_route(
+                profile, "Dense", rows, cols, k,
+                launch_mult=1.0, sparse_bw_efficiency=0.50, assumptions=assumptions,
+            )
+
+            separate_3x_us = 3.0 * single_csr["total_time_us"]
+            dense_3x_us = 3.0 * single_dense["total_time_us"]
+
+            # 1-Kernel Fused QKV Shared-X:
+            #   - 1 kernel launch (saves 2 * launch_us)
+            #   - X_tile loaded into SMEM ONCE per CTA -> exact 3.0x X traffic cut
+            #   - 3x weight matrices (Wq, Wk, Wv), 3x outputs (Yq, Yk, Yv), 3x sparse MACs
+            nnz = max(1.0, rows * cols * assumptions.sparse_density)
+            a_bytes_single = nnz * 3.0 + (rows + 1) * 4.0
+            x_bytes = float(cols * k)
+            y_bytes_single = float(rows * k * 4)
+
+            tiles_m = max(1, math.ceil(rows / 64))
+            m_tiles_per_cta = select_fused_sparse_csr_m_tiles_per_cta(rows, k, profile.sm_count)
+            grid_y_eff = max(1, math.ceil(tiles_m / m_tiles_per_cta))
+
+            shared_x_total_bytes = x_bytes * float(grid_y_eff)
+            separate_x_total_bytes = 3.0 * shared_x_total_bytes
+
+            cold_bytes_fused = 3.0 * a_bytes_single + x_bytes + 3.0 * y_bytes_single
+            replicated_x_bytes_fused = x_bytes * float(max(0, grid_y_eff - 1))
+            total_bytes_fused = cold_bytes_fused + replicated_x_bytes_fused
+            total_ops_fused = 3.0 * (2.0 * nnz * k)
+
+            bw_eff = 0.55 * 0.85 + 0.45 * 0.50
+            locality = 0.86
+            reg_smem_factor = 0.84
+            occ = _sm_wave_occupancy(grid_y_eff * 64, k, profile.sm_count, 64, 64, reg_smem_factor)
+            peak_tops = profile.cuda_int8_tops * 0.82
+            working_set_fused = 3.0 * a_bytes_single + x_bytes
+
+            cold_l2_hit = _estimate_l2_hit_rate(working_set_fused, profile.l2_size_mb, locality)
+            x_l2_hit = _estimate_l2_hit_rate(x_bytes, profile.l2_size_mb, 0.98)
+            hbm_b = cold_bytes_fused * (1.0 - cold_l2_hit) + replicated_x_bytes_fused * (1.0 - x_l2_hit)
+            l2_b = total_bytes_fused - hbm_b
+
+            eff_hbm_bw_gbps = max(1e-6, profile.hbm_bw_gbps * bw_eff)
+            eff_l2_bw_gbps = max(1e-6, profile.l2_bw_gbps * bw_eff)
+            mem_time_us = (hbm_b / (eff_hbm_bw_gbps * 1e3)) + (l2_b / (eff_l2_bw_gbps * 1e3))
+            compute_time_us = total_ops_fused / (max(1e-6, peak_tops * occ) * 1e6)
+            fused_qkv_us = profile.launch_us + max(mem_time_us, compute_time_us)
+
+            results.append({
+                "simulation_label": SIMULATION_LABEL,
+                "profile": pname,
+                "shape": f"{rows}x{cols}",
+                "k": k,
+                "m_tiles_per_cta": m_tiles_per_cta,
+                "separate_3x_gemm_us": round(separate_3x_us, 4),
+                "fused_qkv_shared_x_us": round(fused_qkv_us, 4),
+                "dense_3x_gemm_us": round(dense_3x_us, 4),
+                "speedup_fused_qkv_vs_3x_separate": round(separate_3x_us / fused_qkv_us, 3),
+                "speedup_fused_qkv_vs_3x_dense": round(dense_3x_us / fused_qkv_us, 3),
+                "shared_x_bytes": int(round(shared_x_total_bytes)),
+                "separate_x_bytes": int(round(separate_x_total_bytes)),
+                "x_traffic_reduction_ratio": round(separate_x_total_bytes / shared_x_total_bytes, 3),
+                "launch_overhead_saved_us": round(2.0 * profile.launch_us, 2),
+            })
+
+    return results
+
+
 def format_markdown_summary(
     baseline: List[Dict[str, Any]],
     sensitivity: Dict[str, Any],
+    qkv_comparison: List[Dict[str, Any]] | None = None,
 ) -> str:
     compressed_routes = [r for r in ROUTES if r != "Dense"]
     lines: List[str] = []
-    lines.append(f"# [{SIMULATION_LABEL}] GPU Roofline & Sensitivity Evaluator (H7c / H8a / H9b)")
+    lines.append(f"# [{SIMULATION_LABEL}] GPU Roofline & Sensitivity Evaluator (H7c / H8a / H9b / H10b / H11b)")
     lines.append("")
     lines.append(
         "> **Disclaimer (`HYPOTHETICAL_GPU_SIMULATION`)**: All latencies, "
@@ -718,9 +1091,9 @@ def format_markdown_summary(
     lines.append("## 1. Baseline Speedup vs Dense INT8 Tensor Core GEMM (1024x1024, nominal launch=1.0x, sparse_bw=0.50)")
     lines.append("")
     lines.append(
-        "| Profile | K | Dense (us) | SparseCSR | ExactLowRank (2K) | Fused1K | Fused1K_Persistent | BytePlane | Direct | Dictionary | Winner |"
+        "| Profile | K | Dense (us) | SparseCSR | SparseCSR_Fused1K | ExactLowRank (2K) | Fused1K | Fused1K_Persistent | BytePlane | BytePlane_Fused1K | Direct | Dictionary | Winner |"
     )
-    lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|")
+    lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|")
 
     # Index baseline by (profile, rows, cols, k, route)
     idx: Dict[Tuple[str, int, int, int, str], Dict[str, Any]] = {
@@ -740,9 +1113,9 @@ def format_markdown_summary(
                     best_r = rt
             lines.append(
                 f"| {pname} | {k} | {d['total_time_us']:.2f} | "
-                f"{vals['SparseCSR']:.2f}x | {vals['ExactLowRank']:.2f}x | "
+                f"{vals['SparseCSR']:.2f}x | {vals['SparseCSR_Fused1K']:.2f}x | {vals['ExactLowRank']:.2f}x | "
                 f"{vals['ExactLowRank_Fused1K']:.2f}x | {vals['ExactLowRank_Fused1K_Persistent']:.2f}x | "
-                f"{vals['BytePlane']:.2f}x | {vals['Direct']:.2f}x | "
+                f"{vals['BytePlane']:.2f}x | {vals['BytePlane_Fused1K']:.2f}x | {vals['Direct']:.2f}x | "
                 f"{vals['Dictionary']:.2f}x | {best_r} ({best_sp:.2f}x) |"
             )
 
@@ -843,6 +1216,95 @@ def format_markdown_summary(
                 f"{sps['ExactLowRank_Fused1K']:.2f}x | {sps['ExactLowRank_Fused1K_Persistent']:.2f}x |"
             )
 
+
+    bp_f1k = sensitivity["byteplane_fused1k_summary"]
+    csr_f1k = sensitivity["sparse_csr_fused1k_summary"]
+    hyb = sensitivity["hybrid_fused1k_auto_summary"]
+    lines.append("")
+    lines.append(
+        f"## 5. [{SIMULATION_LABEL}] H10b/H11b BytePlane_Fused1K, SparseCSR_Fused1K & Unified 324-Cell Hybrid Auto-Dispatcher (Hybrid_Fused1K_Auto)"
+    )
+    lines.append("")
+    lines.append(
+        f"- **SparseCSR_Fused1K (H11b) vs Dense**: beats Dense in "
+        f"**{csr_f1k['wins_vs_dense']}/{csr_f1k['total_cells']}** cells "
+        f"({csr_f1k['win_rate_vs_dense'] * 100.0:.1f}%)."
+    )
+    lines.append(
+        f"- **SparseCSR_Fused1K (H11b) vs SparseCSR**: beats baseline SparseCSR in "
+        f"**{csr_f1k['wins_vs_sparse_csr']}/{csr_f1k['total_cells']}** cells "
+        f"({csr_f1k['win_rate_vs_sparse_csr'] * 100.0:.1f}%, ties: {csr_f1k['ties_vs_sparse_csr']}), speedup "
+        f"**{csr_f1k['min_speedup_vs_sparse_csr']:.2f}x – {csr_f1k['max_speedup_vs_sparse_csr']:.2f}x** "
+        f"(median **{csr_f1k['median_speedup_vs_sparse_csr']:.2f}x**)."
+    )
+    lines.append("")
+    lines.append(
+        f"- **BytePlane_Fused1K vs Dense**: beats Dense in "
+        f"**{bp_f1k['wins_vs_dense']}/{bp_f1k['total_cells']}** cells "
+        f"({bp_f1k['win_rate_vs_dense'] * 100.0:.1f}%)."
+    )
+    lines.append(
+        f"- **BytePlane_Fused1K vs BytePlane**: beats baseline BytePlane in "
+        f"**{bp_f1k['wins_vs_byteplane']}/{bp_f1k['total_cells']}** cells "
+        f"({bp_f1k['win_rate_vs_byteplane'] * 100.0:.1f}%, ties: {bp_f1k['ties_vs_byteplane']}), speedup "
+        f"**{bp_f1k['min_speedup_vs_byteplane']:.2f}x – {bp_f1k['max_speedup_vs_byteplane']:.2f}x** "
+        f"(median **{bp_f1k['median_speedup_vs_byteplane']:.2f}x**)."
+    )
+    lines.append(
+        f"- **Hybrid_Fused1K_Auto vs Dense**: non-regressing in "
+        f"**{hyb['non_regressing_vs_dense']}/{hyb['total_cells']}** cells "
+        f"({hyb['non_regressing_rate_vs_dense'] * 100.0:.1f}%), strict wins in "
+        f"**{hyb['strict_wins_vs_dense']}/{hyb['total_cells']}** cells "
+        f"({hyb['strict_win_rate_vs_dense'] * 100.0:.1f}%, ties: {hyb['ties_with_dense']}), speedup "
+        f"**{hyb['min_speedup_vs_dense']:.2f}x – {hyb['max_speedup_vs_dense']:.2f}x** "
+        f"(median **{hyb['median_speedup_vs_dense']:.2f}x**)."
+    )
+    lines.append("")
+    lines.append("| Hybrid Candidate Route | Selected Cells | Share |")
+    lines.append("|---|---:|---:|")
+    for cand in HYBRID_CANDIDATES:
+        cnt = hyb["selected_route_counts"][cand]
+        share = (cnt / float(hyb["total_cells"])) * 100.0
+        lines.append(f"| {cand} | {cnt}/{hyb['total_cells']} | {share:.1f}% |")
+
+    lines.append("")
+    lines.append("### Edge-Case Resolution (`edge_orin_class`, 256x256, K=128, sparse_bw_eff=0.25)")
+    lines.append("")
+    lines.append("| launch_mult | Dense (us) | ExactLowRank_Fused1K_Persistent (us) | BytePlane_Fused1K (us) | Hybrid Selected | Hybrid (us) | Speedup vs Dense |")
+    lines.append("|---:|---:|---:|---:|---|---:|---:|")
+    for row in hyb["orin_256_k128_low_bw_resolution"]:
+        lines.append(
+            f"| {row['launch_mult']:.1f}x | {row['dense_us']:.2f} | "
+            f"{row['exact_lowrank_fused1k_persistent_us']:.2f} | "
+            f"{row['byteplane_fused1k_us']:.2f} | "
+            f"{row['hybrid_selected_route']} | {row['hybrid_us']:.2f} | "
+            f"{row['hybrid_speedup_vs_dense']:.2f}x |"
+        )
+
+    if qkv_comparison:
+        lines.append("")
+        lines.append(
+            f"## 6. [{SIMULATION_LABEL}] H11b 3-Projection Fused QKV Shared-X Roofline Comparison (1024x1024, K in [16, 64, 128])"
+        )
+        lines.append("")
+        lines.append(
+            f"> **{SIMULATION_LABEL}**: Analytical roofline estimates only (NOT physical GPU hardware measurements). "
+            "Compares 3x Separate SparseCSR_Fused1K GEMMs vs 1-Kernel Fused QKV Shared-X (loading X_tile into SMEM once "
+            "for all 3 projections, cutting X global traffic by 3.0x and eliminating 2 kernel launches)."
+        )
+        lines.append("")
+        lines.append(
+            "| Profile | K | 3x Separate GEMM (us) | Fused QKV Shared-X (us) | Speedup vs 3x Separate | X Traffic Cut | Launch Saved (us) | 3x Dense (us) | Fused QKV vs 3x Dense |"
+        )
+        lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|")
+        for row in qkv_comparison:
+            lines.append(
+                f"| {row['profile']} | {row['k']} | {row['separate_3x_gemm_us']:.2f} | "
+                f"{row['fused_qkv_shared_x_us']:.2f} | {row['speedup_fused_qkv_vs_3x_separate']:.2f}x | "
+                f"{row['x_traffic_reduction_ratio']:.1f}x | {row['launch_overhead_saved_us']:.1f} | "
+                f"{row['dense_3x_gemm_us']:.2f} | {row['speedup_fused_qkv_vs_3x_dense']:.2f}x |"
+            )
+
     return "\n".join(lines)
 
 
@@ -860,6 +1322,7 @@ def main() -> int:
 
     baseline = run_baseline_grid()
     sensitivity = run_sensitivity_sweep()
+    qkv_comparison = run_fused_qkv_roofline_comparison()
 
     report = {
         "simulation_label": SIMULATION_LABEL,
@@ -878,6 +1341,7 @@ def main() -> int:
         },
         "baseline_grid": baseline,
         "sensitivity_sweep": sensitivity,
+        "fused_qkv_roofline_comparison": qkv_comparison,
     }
 
     if args.json:
@@ -885,7 +1349,7 @@ def main() -> int:
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 
-    print(format_markdown_summary(baseline, sensitivity))
+    print(format_markdown_summary(baseline, sensitivity, qkv_comparison))
     return 0
 
 

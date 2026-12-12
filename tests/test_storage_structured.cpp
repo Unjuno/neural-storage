@@ -2,6 +2,7 @@
 #include "compute_fixture.h"
 #include <algorithm>
 #include <cstdlib>
+#include <fstream>
 #include <iostream>
 #include <random>
 #include <vector>
@@ -874,6 +875,758 @@ void test_h9a_incremental_plan_patching_lifecycle(){
     }
     std::cout<<"storage structured: H9a incremental sparse-delta plan patching lifecycle PASS\n";
 }
+
+void test_h10a_lowrank_factor_and_dense_delta_primitives(){
+    const uint32_t R=48,C=48,K=6;
+    const auto x=random_x(C,K,1001);
+
+    // Build a clean rank-2 base matrix with values in [-20, 20] so LoRA deltas stay in [-128, 127]
+    std::vector<int8_t> base_i8(size_t(R)*C);
+    std::vector<uint8_t> base_u8(size_t(R)*C);
+    {
+        std::mt19937 rng(1002);
+        std::vector<int32_t> u0(R),u1(R),v0(C),v1(C);
+        for(auto& e:u0)e=int32_t(int(rng()%5)-2);
+        for(auto& e:u1)e=int32_t(int(rng()%5)-2);
+        for(auto& e:v0)e=int32_t(int(rng()%5)-2);
+        for(auto& e:v1)e=int32_t(int(rng()%5)-2);
+        for(uint32_t i=0;i<R;++i){
+            for(uint32_t j=0;j<C;++j){
+                const int32_t val=u0[i]*v0[j]+u1[i]*v1[j];
+                base_i8[size_t(i)*C+j]=int8_t(val);
+                base_u8[size_t(i)*C+j]=nse::struct_detail::from_i8(val);
+            }
+        }
+    }
+    nse::ExactLowRankMatrix base_lr;
+    check(nse::ExactLowRankMatrix::try_encode(base_u8.data(),R,C,base_lr,4),"H10a base encode failed");
+    const uint32_t base_rank=base_lr.rank();
+    check(base_rank<=2,"H10a base rank should be <= 2");
+
+    // 1. patch_exact_lowrank_factors: rank-2 append + collinear merge + zero-column drop
+    {
+        std::mt19937 rng(1003);
+        std::vector<int32_t> du(size_t(R)*2),dv(size_t(C)*2);
+        for(uint32_t i=0;i<R;++i){du[i*2]=int32_t((i%3)-1);du[i*2+1]=int32_t(int(rng()%3)-1);}
+        for(uint32_t j=0;j<C;++j){dv[j*2]=int32_t(((j+1)%3)-1);dv[j*2+1]=int32_t(int(rng()%3)-1);}
+        // Ensure non-zero columns
+        du[0]=2;du[1]=1;dv[0]=2;dv[1]=-2;
+
+        auto expected_u8=base_u8;
+        for(uint32_t i=0;i<R;++i){
+            for(uint32_t j=0;j<C;++j){
+                const int32_t v=int32_t(base_i8[size_t(i)*C+j])+du[i*2]*dv[j*2]+du[i*2+1]*dv[j*2+1];
+                check(v>=-128&&v<=127,"test fixture overflow");
+                expected_u8[size_t(i)*C+j]=nse::struct_detail::from_i8(v);
+            }
+        }
+
+        nse::ExactLowRankLowRankPatchConfig cfg{};
+        nse::ExactLowRankMatrix lr1;
+        nse::ExactLowRankLowRankPatchResult st1{};
+        check(nse::patch_exact_lowrank_factors(base_lr,2,du.data(),dv.data(),cfg,&lr1,&st1),
+              "patch_exact_lowrank_factors rank-2 failed");
+        check(st1.patched&&st1.new_rank==int32_t(lr1.rank()),"patch result rank mismatch");
+        check(lr1.reconstruct()==expected_u8,"patch_exact_lowrank_factors reconstruct mismatch");
+        check(lr1.gemm(x.data(),K)==gemm_oracle(expected_u8,R,C,x,K),"patch_exact_lowrank_factors gemm mismatch");
+        const auto blob=lr1.serialize();
+        const auto rt=nse::ExactLowRankMatrix::deserialize(blob.data(),blob.size());
+        check(rt.reconstruct()==expected_u8,"patched lowrank serialize/deserialize mismatch");
+
+        // Negate the exact same rank-2 update -> collinear merge + zero-column drop back to base_lr!
+        std::vector<int32_t> neg_dv=dv;
+        for(auto& e:neg_dv)e=-e;
+        nse::ExactLowRankMatrix lr2;
+        nse::ExactLowRankLowRankPatchResult st2{};
+        check(nse::patch_exact_lowrank_factors(lr1,2,du.data(),neg_dv.data(),cfg,&lr2,&st2),
+              "inverse collinear merge failed");
+        check(st2.merged_cols==2&&st2.dropped_zero_cols>=2,"expected 2 collinear merges and zero-col drops");
+        check(lr2.rank()==base_rank,"rank should return to base_rank after cancelling columns");
+        check(lr2.reconstruct()==base_u8,"reconstruct after cancellation must equal base");
+
+        // Tight max_rank budget must reject cleanly
+        nse::ExactLowRankLowRankPatchConfig tight_cfg{};
+        tight_cfg.max_rank=int32_t(base_rank);
+        tight_cfg.enable_collinear_merge=false;
+        nse::ExactLowRankMatrix bad;
+        check(!nse::patch_exact_lowrank_factors(base_lr,1,du.data(),dv.data(),tight_cfg,&bad),
+              "patch_exact_lowrank_factors must reject when max_rank exceeded");
+    }
+
+    // 2. try_patch_exact_lowrank_dense_delta: rank-1 + sparse outliers AND rank-2 delta
+    {
+        std::vector<int32_t> du(R),dv(C);
+        for(uint32_t i=0;i<R;++i)du[i]=int32_t((i%5)-2);
+        for(uint32_t j=0;j<C;++j)dv[j]=int32_t(((j+2)%5)-2);
+        du[0]=2;dv[0]=2;
+
+        std::vector<int8_t> new_i8=base_i8;
+        std::vector<uint8_t> new_u8(size_t(R)*C);
+        for(uint32_t i=0;i<R;++i){
+            for(uint32_t j=0;j<C;++j){
+                int32_t val=int32_t(base_i8[size_t(i)*C+j])+du[i]*dv[j];
+                new_i8[size_t(i)*C+j]=int8_t(val);
+            }
+        }
+        // Inject ~3% sparse outliers across rows & cols
+        std::mt19937 rng(1004);
+        for(uint32_t t=0;t<60;++t){
+            const uint32_t r=rng()%R,c=rng()%C;
+            int32_t val=int32_t(new_i8[size_t(r)*C+c])+((t%2==0)?15:-15);
+            val=std::clamp(val,-128,127);
+            new_i8[size_t(r)*C+c]=int8_t(val);
+        }
+        for(size_t idx=0;idx<new_i8.size();++idx)new_u8[idx]=nse::struct_detail::from_i8(new_i8[idx]);
+
+        nse::ExactLowRankLowRankPatchConfig cfg{};
+        nse::ExactLowRankMatrix patched;
+        nse::ExactLowRankLowRankPatchResult st{};
+        check(nse::try_patch_exact_lowrank_dense_delta(base_lr,base_i8.data(),new_i8.data(),cfg,&patched,&st),
+              "try_patch_exact_lowrank_dense_delta rank-1+outliers failed");
+        check(st.patched&&st.residual_delta_nnz<=60,"expected sparse outlier residual <= 60");
+        check(patched.reconstruct()==new_u8,"dense_delta rank-1+outliers reconstruct mismatch");
+        check(patched.gemm(x.data(),K)==gemm_oracle(new_u8,R,C,x,K),"dense_delta rank-1+outliers gemm mismatch");
+
+        // Clean rank-2 delta (Stage 2 skeleton fallback)
+        std::vector<int8_t> new2_i8=base_i8;
+        std::vector<uint8_t> new2_u8(size_t(R)*C);
+        for(uint32_t i=0;i<R;++i){
+            for(uint32_t j=0;j<C;++j){
+                const int32_t d1=int32_t((i%3)-1)*int32_t(((j+1)%3)-1);
+                const int32_t d2=int32_t(((i+1)%4)-1)*int32_t((j%4)-1);
+                const int32_t val=int32_t(base_i8[size_t(i)*C+j])+d1+d2;
+                new2_i8[size_t(i)*C+j]=int8_t(val);
+                new2_u8[size_t(i)*C+j]=nse::struct_detail::from_i8(val);
+            }
+        }
+        nse::ExactLowRankMatrix patched2;
+        nse::ExactLowRankLowRankPatchResult st2{};
+        check(nse::try_patch_exact_lowrank_dense_delta(base_lr,base_i8.data(),new2_i8.data(),cfg,&patched2,&st2),
+              "try_patch_exact_lowrank_dense_delta rank-2 failed");
+        check(st2.patched&&st2.residual_delta_nnz==0,"rank-2 clean delta should have 0 residual");
+        check(patched2.reconstruct()==new2_u8,"dense_delta rank-2 reconstruct mismatch");
+        check(patched2.gemm(x.data(),K)==gemm_oracle(new2_u8,R,C,x,K),"dense_delta rank-2 gemm mismatch");
+
+        // High-rank random dense delta must be rejected
+        std::vector<int8_t> rand_i8(size_t(R)*C);
+        for(auto& e:rand_i8)e=int8_t(int(rng()%201)-100);
+        nse::ExactLowRankMatrix bad;
+        check(!nse::try_patch_exact_lowrank_dense_delta(base_lr,base_i8.data(),rand_i8.data(),cfg,&bad),
+              "try_patch_exact_lowrank_dense_delta must reject random dense delta");
+    }
+    std::cout<<"storage structured: H10a low-rank factor & dense-delta primitives PASS\n";
+}
+
+void test_h10a_online_lowrank_storage_lifecycle(){
+    const uint32_t R=64,C=64,K=8;
+
+    auto make_bounded_lowrank=[&](uint32_t seed){
+        std::mt19937 rng(seed);
+        std::vector<int32_t> u0(R),u1(R),v0(C),v1(C);
+        for(auto& e:u0)e=int32_t(int(rng()%5)-2);
+        for(auto& e:u1)e=int32_t(int(rng()%5)-2);
+        for(auto& e:v0)e=int32_t(int(rng()%5)-2);
+        for(auto& e:v1)e=int32_t(int(rng()%5)-2);
+        std::vector<uint8_t> a(size_t(R)*C);
+        for(uint32_t i=0;i<R;++i){
+            for(uint32_t j=0;j<C;++j){
+                const int32_t val=u0[i]*v0[j]+u1[i]*v1[j];
+                a[size_t(i)*C+j]=nse::struct_detail::from_i8(val);
+            }
+        }
+        return a;
+    };
+
+    // (a) Explicit write_lowrank_delta (rank-1 & rank-2 LoRA updates) + CoW immutability
+    {
+        StorageService store(make_options(4ull<<20,4ull<<20,2ull<<20));
+        auto a=make_bounded_lowrank(1101);
+        auto cap=store.create_bytes(a,R,C,1);
+        auto x1=random_x(C,K,1102);
+        auto j_cold=store.submit_gemm(cap,1,x1,K);
+        complete_structured(j_cold,gemm_oracle(a,R,C,x1,K),K);
+        check(!j_cold->reused_preparation()&&j_cold->structured_route()==StructuredRoute::ExactLowRank,
+              "H10a cold job must prepare ExactLowRank");
+        check(store.structured_stats().lowrank_factor_patches==0,"initial lowrank_factor_patches must be 0");
+
+        // Pin two CoW jobs on old version (one Queued, one Prepared)
+        const auto old_a=a;
+        auto x_cow=random_x(C,K,1103);
+        const auto expected_old=gemm_oracle(old_a,R,C,x_cow,K);
+        auto cow_queued=store.submit_gemm(cap,1,x_cow,K);
+        auto cow_prepared=store.submit_gemm(cap,1,x_cow,K);
+        cow_prepared->step();
+        check(cow_prepared->status()==JobStatus::Prepared&&cow_prepared->reused_preparation(),
+              "cow_prepared must hit old_ver cache before write_lowrank_delta");
+
+        // Rank-1 LoRA update
+        std::vector<int32_t> du1(R),dv1(C);
+        for(uint32_t i=0;i<R;++i)du1[i]=int32_t((i%3)-1);
+        for(uint32_t j=0;j<C;++j)dv1[j]=int32_t(((j+1)%3)-1);
+        du1[0]=2;dv1[0]=2;
+        for(uint32_t i=0;i<R;++i){
+            for(uint32_t j=0;j<C;++j){
+                const int32_t v=int32_t(nse::struct_detail::to_i8(a[size_t(i)*C+j]))+du1[i]*dv1[j];
+                a[size_t(i)*C+j]=nse::struct_detail::from_i8(v);
+            }
+        }
+        auto cap1=store.write_lowrank_delta(cap,1,1,du1.data(),dv1.data());
+        check(store.structured_stats().lowrank_factor_patches==1,
+              "rank-1 write_lowrank_delta must increment lowrank_factor_patches");
+        check(store.read(cap1,1,0,a.size())==a,"write_lowrank_delta stored bytes mismatch");
+
+        auto x2=random_x(C,K,1104);
+        auto j1=store.submit_gemm(cap1,1,x2,K);
+        complete_structured(j1,gemm_oracle(a,R,C,x2,K),K);
+        check(j1->reused_preparation(),"post rank-1 write_lowrank_delta submit_gemm must be a cache hit");
+        check(j1->structured_route()==StructuredRoute::ExactLowRank,"route must stay ExactLowRank");
+
+        // Rank-2 LoRA update
+        std::vector<int32_t> du2(size_t(R)*2),dv2(size_t(C)*2);
+        for(uint32_t i=0;i<R;++i){du2[i*2]=int32_t(((i+1)%3)-1);du2[i*2+1]=int32_t((i%2)?1:-1);}
+        for(uint32_t j=0;j<C;++j){dv2[j*2]=int32_t((j%3)-1);dv2[j*2+1]=int32_t((j%2)?1:-1);}
+        for(uint32_t i=0;i<R;++i){
+            for(uint32_t j=0;j<C;++j){
+                const int32_t v=int32_t(nse::struct_detail::to_i8(a[size_t(i)*C+j]))+
+                                du2[i*2]*dv2[j*2]+du2[i*2+1]*dv2[j*2+1];
+                a[size_t(i)*C+j]=nse::struct_detail::from_i8(v);
+            }
+        }
+        auto cap2=store.write_lowrank_delta(cap1,1,2,du2.data(),dv2.data());
+        check(store.structured_stats().lowrank_factor_patches==2,
+              "rank-2 write_lowrank_delta must increment lowrank_factor_patches");
+
+        auto x3=random_x(C,K,1105);
+        auto j2=store.submit_gemm(cap2,1,x3,K);
+        complete_structured(j2,gemm_oracle(a,R,C,x3,K),K);
+        check(j2->reused_preparation(),"post rank-2 write_lowrank_delta submit_gemm must be a cache hit");
+        check(j2->structured_route()==StructuredRoute::ExactLowRank,"route must stay ExactLowRank after rank-2");
+
+        // Both CoW jobs pinned to old_ver must still produce exact old_ver output
+        complete_structured(cow_queued,expected_old,K);
+        check(!cow_queued->reused_preparation(),"queued old_ver job must not reuse new_ver plan");
+        cow_prepared->step();
+        check(cow_prepared->status()==JobStatus::Computed,"cow_prepared compute failed");
+        cow_prepared->step();
+        check(cow_prepared->status()==JobStatus::Completed&&cow_prepared->result()==expected_old,
+              "cow_prepared old_ver output corrupted by write_lowrank_delta");
+        check(store.arena_used_bytes()==store.current_object_bytes(),"old_ver extent leaked after write_lowrank_delta CoW");
+    }
+
+    // (b) Collinear factor merging: 8 consecutive LoRA steps sharing delta_u -> >= 7 merges, rank stays constant
+    {
+        StorageService store(make_options(4ull<<20,4ull<<20,2ull<<20));
+        auto a=make_bounded_lowrank(1110);
+        auto cap=store.create_bytes(a,R,C,1);
+        auto x0=random_x(C,K,1111);
+        auto j0=store.submit_gemm(cap,1,x0,K);
+        complete_structured(j0,gemm_oracle(a,R,C,x0,K),K);
+        check(j0->structured_route()==StructuredRoute::ExactLowRank,"expected ExactLowRank before collinear steps");
+
+        std::vector<int32_t> shared_u(R);
+        for(uint32_t i=0;i<R;++i)shared_u[i]=int32_t((i%3)-1);
+        shared_u[0]=1;shared_u[1]=-1;
+
+        uint64_t rank_after_step1=0;
+        for(uint32_t step=0;step<8;++step){
+            std::vector<int32_t> dv(C);
+            for(uint32_t j=0;j<C;++j)dv[j]=int32_t(((j+step)%3)-1);
+            dv[0]=1;
+            for(uint32_t i=0;i<R;++i){
+                for(uint32_t j=0;j<C;++j){
+                    const int32_t v=int32_t(nse::struct_detail::to_i8(a[size_t(i)*C+j]))+shared_u[i]*dv[j];
+                    check(v>=-128&&v<=127,"collinear test fixture overflow");
+                    a[size_t(i)*C+j]=nse::struct_detail::from_i8(v);
+                }
+            }
+            cap=store.write_lowrank_delta(cap,1,1,shared_u.data(),dv.data());
+            auto xs=random_x(C,K,1120+step);
+            auto js=store.submit_gemm(cap,1,xs,K);
+            complete_structured(js,gemm_oracle(a,R,C,xs,K),K);
+            check(js->reused_preparation(),"collinear step must hit patched plan");
+            const uint64_t cur_rank=js->gemm_stats().factor_proj_macs/(uint64_t(C)*K);
+            if(step==0)rank_after_step1=cur_rank;
+            else check(cur_rank==rank_after_step1,"plan rank must NOT grow during collinear LoRA merges");
+        }
+        const auto st=store.structured_stats();
+        check(st.lowrank_factor_patches==8,"expected 8 lowrank_factor_patches");
+        check(st.lowrank_collinear_merges>=7,"expected >= 7 lowrank_collinear_merges across 8 collinear steps");
+    }
+
+    // (c) Plain StorageService::write with 100%-mutated rank-1 + sparse-outlier LoRA delta
+    {
+        StorageService store(make_options(4ull<<20,4ull<<20,2ull<<20));
+        auto a=make_bounded_lowrank(1130);
+        auto cap=store.create_bytes(a,R,C,1);
+        auto x0=random_x(C,K,1131);
+        auto j0=store.submit_gemm(cap,1,x0,K);
+        complete_structured(j0,gemm_oracle(a,R,C,x0,K),K);
+        check(j0->structured_route()==StructuredRoute::ExactLowRank,"expected ExactLowRank before auto-delta write");
+
+        // Construct a 100%-mutated rank-1 delta (non-zero everywhere!) + 40 sparse outliers
+        std::vector<int32_t> du(R),dv(C);
+        for(uint32_t i=0;i<R;++i)du[i]=(i%2==0)?2:-1;
+        for(uint32_t j=0;j<C;++j)dv[j]=(j%2==0)?1:-2;
+        auto new_a=a;
+        for(uint32_t i=0;i<R;++i){
+            for(uint32_t j=0;j<C;++j){
+                const int32_t v=int32_t(nse::struct_detail::to_i8(a[size_t(i)*C+j]))+du[i]*dv[j];
+                new_a[size_t(i)*C+j]=nse::struct_detail::from_i8(v);
+            }
+        }
+        std::mt19937 rng(1132);
+        for(uint32_t t=0;t<40;++t){
+            const size_t idx=rng()%new_a.size();
+            int32_t v=int32_t(nse::struct_detail::to_i8(new_a[idx]))+((t%2==0)?19:-19);
+            v=std::clamp(v,-128,127);
+            new_a[idx]=nse::struct_detail::from_i8(v);
+        }
+
+        auto new_cap=store.write(cap,1,0,new_a);
+        const auto st=store.structured_stats();
+        check(st.auto_dense_lowrank_patches>=1,"plain write with rank-1+outliers must trigger auto_dense_lowrank_patches");
+
+        auto x1=random_x(C,K,1133);
+        auto j1=store.submit_gemm(new_cap,1,x1,K);
+        complete_structured(j1,gemm_oracle(new_a,R,C,x1,K),K);
+        check(j1->reused_preparation(),"post auto-dense-lowrank write submit_gemm must be a cache hit");
+        check(j1->structured_route()==StructuredRoute::ExactLowRank,"auto-patched route must stay ExactLowRank");
+    }
+
+    // (d) Overflow / out-of-range write_lowrank_delta rejected cleanly without corrupting state;
+    //     high-rank random dense write cleanly falls back to invalidation + cold re-prepare
+    {
+        StorageService store(make_options(4ull<<20,4ull<<20,2ull<<20));
+        auto a=make_bounded_lowrank(1140);
+        auto cap=store.create_bytes(a,R,C,1);
+        auto x0=random_x(C,K,1141);
+        auto j0=store.submit_gemm(cap,1,x0,K);
+        complete_structured(j0,gemm_oracle(a,R,C,x0,K),K);
+        check(j0->structured_route()==StructuredRoute::ExactLowRank,"expected ExactLowRank before overflow test");
+
+        std::vector<int32_t> big_u(R,20),big_v(C,20); // 20*20 = 400 -> exceeds 127
+        rejects([&]{(void)store.write_lowrank_delta(cap,1,1,big_u.data(),big_v.data());},
+                "out-of-range write_lowrank_delta must throw");
+        rejects([&]{(void)store.write_lowrank_delta(cap,1,-1,big_u.data(),big_v.data());},
+                "negative delta_r must throw");
+        rejects([&]{(void)store.write_lowrank_delta(cap,1,1,nullptr,big_v.data());},
+                "null delta_u must throw");
+
+        // State, version, and cached plan must be completely intact
+        check(store.read(cap,1,0,a.size())==a,"rejected write_lowrank_delta corrupted object bytes");
+        check(store.structured_stats().lowrank_factor_patches==0,"rejected write_lowrank_delta bumped stats");
+        auto x1=random_x(C,K,1142);
+        auto j1=store.submit_gemm(cap,1,x1,K);
+        complete_structured(j1,gemm_oracle(a,R,C,x1,K),K);
+        check(j1->reused_preparation(),"rejected write_lowrank_delta invalidated valid cache");
+
+        // High-rank random dense write -> clean fallback to invalidation + cold re-prepare
+        std::mt19937 rng(1143);
+        std::vector<uint8_t> rand_a(size_t(R)*C);
+        for(auto& b:rand_a)b=uint8_t(rng()&0xFFu);
+        auto cap_rand=store.write(cap,1,0,rand_a);
+        check(store.structured_stats().auto_dense_lowrank_patches==0,
+              "random dense write must not trigger auto_dense_lowrank_patches");
+        check(store.prepared_cache_entries()==0,"random dense write must invalidate cached plan");
+        auto x2=random_x(C,K,1144);
+        auto j2=store.submit_gemm(cap_rand,1,x2,K);
+        complete_structured(j2,gemm_oracle(rand_a,R,C,x2,K),K);
+        check(!j2->reused_preparation(),"random dense write must cold re-prepare");
+    }
+    std::cout<<"storage structured: H10a online low-rank append, collinear merge, CoW & auto-delta PASS\n";
+}
+
+
+void test_h11a_plan_serialization_all_six_routes(){
+    // 0. Content hash determinism & sensitivity
+    {
+        std::vector<uint8_t> buf(256);
+        for(size_t i=0;i<buf.size();++i)buf[i]=uint8_t((i*37+11)&0xFFu);
+        const uint64_t h1=nse::structured_content_hash64(buf.data(),buf.size());
+        const uint64_t h2=nse::structured_content_hash64(buf.data(),buf.size());
+        check(h1==h2,"structured_content_hash64 must be deterministic");
+        buf[123]^=0x01u;
+        const uint64_t h3=nse::structured_content_hash64(buf.data(),buf.size());
+        check(h3!=h1,"structured_content_hash64 must change on single-bit flip");
+        const uint64_t h_short=nse::structured_content_hash64(buf.data(),buf.size()-1);
+        check(h_short!=h3,"structured_content_hash64 must change on length change");
+    }
+
+    auto verify_roundtrip=[&](const nse::StructuredDispatch& orig,
+                              const std::vector<uint8_t>& dense,
+                              uint32_t R,uint32_t C,uint32_t K,
+                              StructuredRoute expected_route,
+                              uint32_t x_seed){
+        check(orig.route()==expected_route,"unexpected route in serialize_plan fixture");
+        const auto blob=orig.serialize_plan();
+        check(blob.size()>=72,"serialized plan too small");
+
+        nse::StructuredDispatch rt;
+        check(nse::StructuredDispatch::deserialize_plan(blob.data(),blob.size(),&rt),
+              "deserialize_plan failed on valid blob");
+        check(rt.route()==orig.route()&&rt.rows()==R&&rt.cols()==C&&
+              rt.working_bytes()==orig.working_bytes()&&rt.stored_bytes()==orig.stored_bytes()&&
+              rt.work_estimate()==orig.work_estimate(),
+              "deserialized plan metadata mismatch");
+
+        const auto x=random_x(C,K,x_seed);
+        const auto y_orig=orig.gemm(x.data(),K);
+        const auto y_rt=rt.gemm(x.data(),K);
+        const auto y_oracle=gemm_oracle(dense,R,C,x,K);
+        check(y_orig==y_oracle&&y_rt==y_orig,"deserialized plan GEMM not bit-exact");
+
+        // Re-serialization stability
+        check(rt.serialize_plan()==blob,"re-serialized plan blob diverged");
+
+        // Truncation rejection
+        nse::StructuredDispatch bad;
+        check(!nse::StructuredDispatch::deserialize_plan(nullptr,blob.size(),&bad),"nullptr blob accepted");
+        check(!nse::StructuredDispatch::deserialize_plan(blob.data(),0,&bad),"0-len blob accepted");
+        check(!nse::StructuredDispatch::deserialize_plan(blob.data(),67,&bad),"short header accepted");
+        check(!nse::StructuredDispatch::deserialize_plan(blob.data(),blob.size()-1,&bad),"truncated blob accepted");
+
+        // Trailing byte rejection
+        auto extra=blob;
+        extra.push_back(0);
+        check(!nse::StructuredDispatch::deserialize_plan(extra.data(),extra.size(),&bad),"trailing byte accepted");
+
+        // Single-bit corruption rejection across header, payload, and CRC trailer
+        const std::vector<size_t> flip_positions={0,4,16,60,68,blob.size()/2,blob.size()-1};
+        for(size_t pos:flip_positions){
+            if(pos>=blob.size())continue;
+            auto corrupted=blob;
+            corrupted[pos]^=0x04u;
+            check(!nse::StructuredDispatch::deserialize_plan(corrupted.data(),corrupted.size(),&bad),
+                  "single-bit corrupted plan blob accepted");
+        }
+    };
+
+    // 1. SparseCSR
+    {
+        const uint32_t R=64,C=64,K=8;
+        auto a=make_sparse_matrix(R,C,55,1201);
+        StructuredDispatchOptions opt;opt.batch_cols=K;
+        auto plan=nse::StructuredDispatch::prepare_raw(a,R,C,opt);
+        verify_roundtrip(plan,a,R,C,K,StructuredRoute::SparseCSR,1301);
+    }
+
+    // 2. ExactLowRank
+    {
+        const uint32_t R=64,C=64,K=8;
+        auto a=make_lowrank_matrix(R,C,1202);
+        a[3*C+9]^=0x25u;
+        StructuredDispatchOptions opt;opt.batch_cols=K;
+        auto plan=nse::StructuredDispatch::prepare_raw(a,R,C,opt);
+        verify_roundtrip(plan,a,R,C,K,StructuredRoute::ExactLowRank,1302);
+    }
+
+    // 3. BytePlane
+    {
+        const uint32_t R=64,C=64,K=8;
+        std::vector<uint8_t> a(R*C,0);
+        std::mt19937 rng(1203);
+        for(uint32_t r=0;r<R;++r){
+            for(uint32_t e=0;e<C/2;++e){
+                a[r*C+2*e]=uint8_t(1+(rng()%250));
+                a[r*C+2*e+1]=0x3Fu;
+            }
+        }
+        StructuredDispatchOptions opt;opt.batch_cols=K;
+        auto plan=nse::StructuredDispatch::prepare_raw(a,R,C,opt);
+        verify_roundtrip(plan,a,R,C,K,StructuredRoute::BytePlane,1303);
+    }
+
+    // 4. Dictionary
+    {
+        const uint32_t R=64,C=64,K=4;
+        std::mt19937 rng(1204);
+        std::vector<uint8_t> uniq(4*C);
+        for(auto& b:uniq)b=uint8_t(rng()&0xFFu);
+        std::vector<uint8_t> a(R*C);
+        for(uint32_t r=0;r<R;++r)std::copy_n(uniq.data()+size_t(r%4)*C,C,a.data()+size_t(r)*C);
+        StructuredDispatchOptions opt;
+        opt.batch_cols=K;opt.allow_lowrank=false;opt.allow_sparse=false;opt.allow_byte_plane=false;
+        auto plan=nse::StructuredDispatch::prepare_raw(a,R,C,opt);
+        verify_roundtrip(plan,a,R,C,K,StructuredRoute::Dictionary,1304);
+    }
+
+    // 5. Direct (coordinate-encoded PackedMatrix where Direct beats Dense)
+    {
+        const uint32_t R=16,C=512,K=2;
+        nse::PackedMatrix packed;
+        packed.logical_bytes=uint64_t(R)*C;
+        packed.models.resize(1);
+        packed.types={nse::kCoordinateModel};
+        // High-bit + bias coordinate model: period = 256 -> tiny interval query count per row
+        packed.models[0].w[0][0]=1;
+        packed.models[0].w[2][1]=1;
+        packed.models[0].w[5][0]=1;
+        std::vector<uint8_t> plain(size_t(R)*C);
+        uint8_t coded[nse::kPageSize];
+        for(uint64_t at=0;at<plain.size();at+=nse::kPageSize){
+            const auto n=uint32_t(std::min<uint64_t>(nse::kPageSize,plain.size()-at));
+            nse::PageHead heads[nse::kBits];
+            for(uint32_t b=0;b<nse::kBits;++b)heads[b]=nse::make_page_head(packed.models[0],b,at);
+            for(uint32_t i=0;i<n;++i)plain[at+i]=nse::predict_page(heads,i);
+            const auto meta=nse::encode_coordinate(packed.models[0],at,plain.data()+at,n,coded);
+            check(meta.mode==nse::kNeural,"Direct fixture must encode as neural coordinate");
+            packed.pages.push_back({packed.payload.size(),meta.size,1u,meta.crc,0});
+            if(meta.size)packed.payload.insert(packed.payload.end(),coded,coded+meta.size);
+        }
+        StructuredDispatchOptions opt;
+        opt.batch_cols=K;
+        opt.allow_lowrank=false;opt.allow_sparse=false;opt.allow_byte_plane=false;opt.allow_dictionary=false;
+        auto plan=nse::StructuredDispatch::prepare(packed,R,C,opt);
+        verify_roundtrip(plan,plain,R,C,K,StructuredRoute::Direct,1305);
+    }
+
+    // 6. Dense
+    {
+        const uint32_t R=32,C=64,K=4;
+        std::mt19937 rng(1206);
+        std::vector<uint8_t> a(R*C);
+        for(auto& b:a)b=uint8_t(rng()&0xFFu);
+        StructuredDispatchOptions opt;opt.batch_cols=K;
+        auto plan=nse::StructuredDispatch::prepare_raw(a,R,C,opt);
+        verify_roundtrip(plan,a,R,C,K,StructuredRoute::Dense,1306);
+    }
+    std::cout<<"storage structured: H11a binary plan serialization round-trip & corruption rejection (all 6 routes) PASS\n";
+}
+
+void test_h11a_persistent_plan_sidecar(){
+    TemporaryDirectory temp;
+    const std::string sidecar_path=(temp.path/"plans.nses").string();
+    const uint32_t R=64,C=64,K=8;
+
+    auto m_sparse=make_sparse_matrix(R,C,50,1401);
+    auto m_lr=make_lowrank_matrix(R,C,1402);
+    std::vector<uint8_t> m_bp(R*C,0);
+    {
+        std::mt19937 rng(1403);
+        for(uint32_t r=0;r<R;++r){
+            for(uint32_t e=0;e<C/2;++e){
+                m_bp[r*C+2*e]=uint8_t(1+(rng()%250));
+                m_bp[r*C+2*e+1]=0x3Fu;
+            }
+        }
+    }
+    const auto x1=random_x(C,K,1410);
+    const auto x2=random_x(C,K,1411);
+
+    // Cold service: warm 3 plans and save sidecar
+    {
+        StorageService store1(make_options(4ull<<20,4ull<<20,2ull<<20));
+        auto c_sp=store1.create_bytes(m_sparse,R,C,1);
+        auto c_lr=store1.create_bytes(m_lr,R,C,1);
+        auto c_bp=store1.create_bytes(m_bp,R,C,1);
+        auto j1=store1.submit_gemm(c_sp,1,x1,K);complete_structured(j1,gemm_oracle(m_sparse,R,C,x1,K),K);
+        auto j2=store1.submit_gemm(c_lr,1,x1,K);complete_structured(j2,gemm_oracle(m_lr,R,C,x1,K),K);
+        auto j3=store1.submit_gemm(c_bp,1,x1,K);complete_structured(j3,gemm_oracle(m_bp,R,C,x1,K),K);
+        check(j1->structured_route()==StructuredRoute::SparseCSR,"sidecar fixture 1 not SparseCSR");
+        check(j2->structured_route()==StructuredRoute::ExactLowRank,"sidecar fixture 2 not ExactLowRank");
+        check(j3->structured_route()==StructuredRoute::BytePlane,"sidecar fixture 3 not BytePlane");
+
+        const size_t saved=store1.save_plan_cache(sidecar_path);
+        check(saved==3,"save_plan_cache should save all 3 cached plans");
+    }
+
+    // Simulated restart: fresh StorageService with same tensors (in different order!)
+    {
+        StorageService store2(make_options(4ull<<20,4ull<<20,2ull<<20));
+        auto c_bp=store2.create_bytes(m_bp,R,C,1);
+        auto c_sp=store2.create_bytes(m_sparse,R,C,1);
+        auto c_lr=store2.create_bytes(m_lr,R,C,1);
+
+        const size_t loaded=store2.load_plan_cache(sidecar_path);
+        check(loaded==3,"load_plan_cache should restore all 3 plans");
+        check(store2.structured_stats().sidecar_loaded_plans==3,"sidecar_loaded_plans stat mismatch");
+        check(store2.prepared_cache_entries()==3,"prepared_cache_entries after sidecar load mismatch");
+
+        // First submit_gemm on every handle must immediately hit cache with bit-exact parity!
+        auto j_bp=store2.submit_gemm(c_bp,1,x2,K);
+        complete_structured(j_bp,gemm_oracle(m_bp,R,C,x2,K),K);
+        check(j_bp->reused_preparation()&&j_bp->structured_route()==StructuredRoute::BytePlane,
+              "BytePlane plan not reused after sidecar load");
+
+        auto j_sp=store2.submit_gemm(c_sp,1,x2,K);
+        complete_structured(j_sp,gemm_oracle(m_sparse,R,C,x2,K),K);
+        check(j_sp->reused_preparation()&&j_sp->structured_route()==StructuredRoute::SparseCSR,
+              "SparseCSR plan not reused after sidecar load");
+
+        auto j_lr=store2.submit_gemm(c_lr,1,x2,K);
+        complete_structured(j_lr,gemm_oracle(m_lr,R,C,x2,K),K);
+        check(j_lr->reused_preparation()&&j_lr->structured_route()==StructuredRoute::ExactLowRank,
+              "ExactLowRank plan not reused after sidecar load");
+    }
+
+    // Tampered / truncated / missing sidecar rejection (no partial corrupt cache)
+    {
+        StorageService store3(make_options(4ull<<20,4ull<<20,2ull<<20));
+        (void)store3.create_bytes(m_sparse,R,C,1);
+        (void)store3.create_bytes(m_lr,R,C,1);
+
+        // Missing file
+        check(store3.load_plan_cache((temp.path/"does_not_exist.nses").string())==0,
+              "missing sidecar must return 0");
+
+        // Read original bytes and flip a single bit in the middle
+        std::vector<uint8_t> raw;
+        {
+            std::ifstream ifs(sidecar_path,std::ios::binary|std::ios::ate);
+            const size_t sz=size_t(ifs.tellg());
+            ifs.seekg(0,std::ios::beg);
+            raw.resize(sz);
+            ifs.read(reinterpret_cast<char*>(raw.data()),std::streamsize(sz));
+        }
+        const std::string bad_path=(temp.path/"tampered.nses").string();
+        {
+            auto tampered=raw;
+            tampered[tampered.size()/2]^=0x10u;
+            std::ofstream ofs(bad_path,std::ios::binary|std::ios::trunc);
+            ofs.write(reinterpret_cast<const char*>(tampered.data()),std::streamsize(tampered.size()));
+        }
+        check(store3.load_plan_cache(bad_path)==0,"tampered sidecar must return 0");
+        check(store3.prepared_cache_entries()==0&&store3.structured_stats().sidecar_loaded_plans==0,
+              "tampered sidecar polluted cache or stats");
+
+        // Truncated sidecar
+        const std::string trunc_path=(temp.path/"trunc.nses").string();
+        {
+            std::ofstream ofs(trunc_path,std::ios::binary|std::ios::trunc);
+            ofs.write(reinterpret_cast<const char*>(raw.data()),std::streamsize(raw.size()-5));
+        }
+        check(store3.load_plan_cache(trunc_path)==0,"truncated sidecar must return 0");
+        check(store3.prepared_cache_entries()==0,"truncated sidecar polluted cache");
+    }
+    std::cout<<"storage structured: H11a persistent binary plan sidecar save/load & tamper rejection PASS\n";
+}
+
+void test_h11a_cross_handle_content_dedup(){
+    StorageService store(make_options(4ull<<20,4ull<<20,2ull<<20));
+    const uint32_t R=64,C=64,K=8;
+    const auto x1=random_x(C,K,1501);
+    const auto x2=random_x(C,K,1502);
+
+    // 1. Identical ExactLowRank handles
+    auto lr_bytes=make_lowrank_matrix(R,C,1503);
+    auto cap_lr1=store.create_bytes(lr_bytes,R,C,1);
+    auto cap_lr2=store.create_bytes(lr_bytes,R,C,1);
+    check(cap_lr1.handle!=cap_lr2.handle,"handles must be distinct");
+
+    auto j_lr1=store.submit_gemm(cap_lr1,1,x1,K);
+    complete_structured(j_lr1,gemm_oracle(lr_bytes,R,C,x1,K),K);
+    check(!j_lr1->reused_preparation()&&j_lr1->structured_route()==StructuredRoute::ExactLowRank,
+          "handle 1 cold ExactLowRank should miss");
+    const uint64_t charge_after_lr1=store.prepared_cache_charge();
+    check(charge_after_lr1>0,"charge after handle 1 must be positive");
+
+    auto j_lr2=store.submit_gemm(cap_lr2,1,x2,K);
+    complete_structured(j_lr2,gemm_oracle(lr_bytes,R,C,x2,K),K);
+    check(j_lr2->reused_preparation(),"handle 2 with identical ExactLowRank bytes must dedup-hit");
+    check(j_lr2->structured_route()==StructuredRoute::ExactLowRank,"handle 2 dedup route mismatch");
+    check(store.structured_stats().content_dedup_hits==1,"expected content_dedup_hits == 1");
+    check(store.prepared_cache_charge()==charge_after_lr1,
+          "cross-handle dedup must incur 0 duplicate plan RAM charge");
+
+    // 2. Identical SparseCSR handles
+    auto sp_bytes=make_sparse_matrix(R,C,48,1504);
+    auto cap_sp1=store.create_bytes(sp_bytes,R,C,1);
+    auto cap_sp2=store.create_bytes(sp_bytes,R,C,1);
+    auto j_sp1=store.submit_gemm(cap_sp1,1,x1,K);
+    complete_structured(j_sp1,gemm_oracle(sp_bytes,R,C,x1,K),K);
+    check(!j_sp1->reused_preparation()&&j_sp1->structured_route()==StructuredRoute::SparseCSR,
+          "handle 1 cold SparseCSR should miss");
+    const uint64_t charge_after_sp1=store.prepared_cache_charge();
+
+    auto j_sp2=store.submit_gemm(cap_sp2,1,x2,K);
+    complete_structured(j_sp2,gemm_oracle(sp_bytes,R,C,x2,K),K);
+    check(j_sp2->reused_preparation(),"handle 2 with identical SparseCSR bytes must dedup-hit");
+    check(store.structured_stats().content_dedup_hits==2,"expected content_dedup_hits == 2");
+    check(store.prepared_cache_charge()==charge_after_sp1,
+          "SparseCSR dedup must incur 0 duplicate plan RAM charge");
+
+    // 3. Erasing handle 1 must transfer charge to handle 2 and keep handle 2 hot!
+    store.erase(cap_lr1,1);
+    check(store.prepared_cache_charge()==charge_after_sp1,
+          "erasing handle 1 should transfer shared plan charge to handle 2");
+    auto x3=random_x(C,K,1505);
+    auto j_lr2_hot=store.submit_gemm(cap_lr2,1,x3,K);
+    complete_structured(j_lr2_hot,gemm_oracle(lr_bytes,R,C,x3,K),K);
+    check(j_lr2_hot->reused_preparation(),"handle 2 must stay hot after erasing handle 1");
+    std::cout<<"storage structured: H11a cross-handle content-addressed plan deduplication PASS\n";
+}
+
+void test_h11a_execute_multi_gemm(){
+    StorageService store(make_options(4ull<<20,4ull<<20,2ull<<20));
+    const uint32_t C=64,K=8;
+    const uint32_t R_q=64,R_k=32,R_v=48;
+
+    auto w_q=make_lowrank_matrix(R_q,C,1601);
+    auto w_k=make_sparse_matrix(R_k,C,28,1602);
+    std::vector<uint8_t> w_v(R_v*C,0);
+    {
+        std::mt19937 rng(1603);
+        for(uint32_t r=0;r<R_v;++r){
+            for(uint32_t e=0;e<C/2;++e){
+                w_v[r*C+2*e]=uint8_t(1+(rng()%250));
+                w_v[r*C+2*e+1]=0x3Fu;
+            }
+        }
+    }
+
+    auto cap_q=store.create_bytes(w_q,R_q,C,1);
+    auto cap_k=store.create_bytes(w_k,R_k,C,1);
+    auto cap_v=store.create_bytes(w_v,R_v,C,1);
+    const std::vector<StorageCapability> qkv={cap_q,cap_k,cap_v};
+
+    // Cold execute_multi_gemm
+    const auto x1=random_x(C,K,1610);
+    const auto res1=store.execute_multi_gemm(qkv,1,x1,K);
+    check(res1.outputs.size()==3&&res1.routes.size()==3&&res1.stats.size()==3,"multi_gemm result size mismatch");
+    check(res1.cache_hits==0,"cold multi_gemm should report 0 cache hits");
+    check(res1.routes[0]==StructuredRoute::ExactLowRank,"Q projection route mismatch");
+    check(res1.routes[1]==StructuredRoute::SparseCSR,"K projection route mismatch");
+    check(res1.routes[2]==StructuredRoute::BytePlane,"V projection route mismatch");
+    check(res1.outputs[0]==gemm_oracle(w_q,R_q,C,x1,K),"Q cold multi_gemm output mismatch");
+    check(res1.outputs[1]==gemm_oracle(w_k,R_k,C,x1,K),"K cold multi_gemm output mismatch");
+    check(res1.outputs[2]==gemm_oracle(w_v,R_v,C,x1,K),"V cold multi_gemm output mismatch");
+    check(store.structured_stats().multi_gemm_calls==1&&store.structured_stats().multi_gemm_projections==3,
+          "multi_gemm stats mismatch after cold call");
+
+    // Hot execute_multi_gemm with fresh shared_input -> 3/3 cache hits + bit-exact parity vs independent submit_gemm
+    const auto x2=random_x(C,K,1611);
+    const auto res2=store.execute_multi_gemm(qkv,1,x2,K);
+    check(res2.cache_hits==3,"hot multi_gemm must hit all 3 cached projections");
+    check(res2.routes==res1.routes,"hot multi_gemm routes diverged");
+    check(store.structured_stats().multi_gemm_calls==2&&store.structured_stats().multi_gemm_projections==6,
+          "multi_gemm stats mismatch after hot call");
+
+    auto jq=store.submit_gemm(cap_q,1,x2,K);complete_structured(jq,res2.outputs[0],K);
+    auto jk=store.submit_gemm(cap_k,1,x2,K);complete_structured(jk,res2.outputs[1],K);
+    auto jv=store.submit_gemm(cap_v,1,x2,K);complete_structured(jv,res2.outputs[2],K);
+    check(jq->reused_preparation()&&jk->reused_preparation()&&jv->reused_preparation(),
+          "independent submit_gemm should also reuse multi_gemm cached plans");
+
+    // Validation & rejection checks
+    rejects([&]{(void)store.execute_multi_gemm({},1,x2,K);},"empty caps accepted");
+    rejects([&]{(void)store.execute_multi_gemm(qkv,1,x2,0);},"zero k_cols accepted");
+    rejects([&]{(void)store.execute_multi_gemm(qkv,1,std::vector<uint8_t>(C*K-1),K);},"short shared_input accepted");
+    rejects([&]{(void)store.execute_multi_gemm(qkv,99,x2,K);},"wrong caller ASID accepted");
+
+    // Dimension mismatch: 32x32 projection mixed with 64-col projections
+    auto w_bad=make_sparse_matrix(32,32,10,1604);
+    auto cap_bad=store.create_bytes(w_bad,32,32,1);
+    rejects([&]{(void)store.execute_multi_gemm({cap_q,cap_bad},1,x2,K);},"cols dimension mismatch accepted");
+
+    // Revoked / stale capability rejected
+    auto guest_k=store.grant(cap_k,1,7,nse::Compute);
+    auto guest_q=store.grant(cap_q,1,7,nse::Compute);
+    store.revoke(cap_k,1,7);
+    rejects([&]{(void)store.execute_multi_gemm({guest_q,guest_k},7,x2,K);},"revoked capability accepted in multi_gemm");
+    check(store.structured_stats().multi_gemm_calls==2,"rejected multi_gemm must not bump multi_gemm_calls");
+    std::cout<<"storage structured: H11a execute_multi_gemm shared-input QKV & validation PASS\n";
+}
+
 } // namespace
 
 int main(){
@@ -885,6 +1638,12 @@ int main(){
         test_selective_handle_invalidation();
         test_h9a_sparse_delta_primitives();
         test_h9a_incremental_plan_patching_lifecycle();
+        test_h10a_lowrank_factor_and_dense_delta_primitives();
+        test_h10a_online_lowrank_storage_lifecycle();
+        test_h11a_plan_serialization_all_six_routes();
+        test_h11a_persistent_plan_sidecar();
+        test_h11a_cross_handle_content_dedup();
+        test_h11a_execute_multi_gemm();
         std::cout<<"storage_structured PASS\n";
         return 0;
     }catch(const std::exception& e){
