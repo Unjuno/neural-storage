@@ -234,3 +234,17 @@ See [Lazy PreparedGemmInput & Shared-Basis LowRank Reuse report](docs/gno-lazy-p
 ```
 
 See [Dual-Compile Host/CUDA Warp-Cooperative Fused Direct GEMM report](docs/gno-cuda-warp-kernels.md) and [Warp-32 simulation results](docs/gno-warp-sim-results.json).
+
+### Zero-Bank-Conflict Swizzled Warp-32 Kernels, Cooperative `BlockLz` & Multi-Object Shared-Basis `LowRank` Batching (Track A)
+
+Stacked on the PR #34 dual-compile kernels, `include/nse/gno_device_kernels.h`, `cuda/gno_direct_gemm_kernels.cu`, and `include/nse/gno_warp_sim.h` add three backward-compatible Track A kernels (`gno_warp_byteplane_direct4_swizzled_gemm`, `gno_warp_fused_blocklz_coop_gemm`, and `gno_warp_shared_basis_lowrank_batch_gemm`) verified via `tests/test_gno_warp_swizzled_kernels.cpp`:
+- **Exact `0` shared-memory bank conflicts** across all `BytePlaneDirect4` workloads (`K=1, 8, 16`) and edge shapes (`cols=256..259`), eliminating `1,728–28,064` PR #34 conflicts.
+- **Warp-cooperative `BlockLz`** (`gno_warp_fused_blocklz_coop_gemm`) lifts active-lane efficiency from `18.1%–21.1%` to `44.0%–50.9%` at `K=1` (`70.4%–85.6%` at `K=8, 16`) and cuts deterministic HBM traffic by `45.7%–89.0%` vs. PR #34 with `0` bank conflicts.
+- **Multi-object shared-basis `LowRank` batching** (`gno_warp_shared_basis_lowrank_batch_gemm`) computes `T = V * X` and stages `X` once across `M=1, 4, 8` objects with coalesced 32-lane residual staging, cutting deterministic HBM traffic by `62.95%–92.54%` (`2.70x–13.40x`) vs. independent per-object low-rank execution (`77.74%–94.45%` vs. dense) with `0` bank conflicts, `0 B` HBM writeback, `<= 48 KiB` smem, and 100% bit-exact `int64_t` parity (physical GPU wall-clock validation remains pending Issue #1).
+
+```sh
+./build-rel/nse_gno_warp_swizzled_kernels_tests
+./build-rel/nse_gno_cuda_kernel_sim --swizzled-bench . docs/gno-warp-swizzled-results.json
+```
+
+See [Zero-Bank-Conflict Swizzled & Shared-Basis Batch report](docs/gno-cuda-zero-conflict-kernels.md) and [Track A simulation results](docs/gno-warp-swizzled-results.json).
