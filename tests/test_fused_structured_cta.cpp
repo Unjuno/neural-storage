@@ -1356,6 +1356,291 @@ void test_select_fused_sparse_csr_m_tiles_per_cta_and_errors() {
     std::cout << "[PASS] test_select_fused_sparse_csr_m_tiles_per_cta_and_errors\n";
 }
 
+// ============================================================================
+// H12b Epilogue-Fused int8_t Requantization & 2-Layer Compressed MLP CTA Tests
+// ============================================================================
+
+int8_t reference_epilogue_requant_i8(int64_t acc, uint32_t shift, bool apply_relu) {
+    if (apply_relu && acc < 0) {
+        acc = 0;
+    }
+    const int64_t shifted = (shift >= 63u) ? (acc < 0 ? int64_t(-1) : int64_t(0)) : (acc >> shift);
+    if (shifted > 127) return int8_t(127);
+    if (shifted < -128) return int8_t(-128);
+    return static_cast<int8_t>(shifted);
+}
+
+void test_fused_epilogue_requant_i8_parity() {
+    // 1) Direct unit checks of fused_epilogue_requant_i8
+    NSE_REQUIRE(nse::fused_epilogue_requant_i8(-500, {4, true}) == int8_t(0));
+    NSE_REQUIRE(nse::fused_epilogue_requant_i8(-500, {4, false}) == int8_t(-32));
+    NSE_REQUIRE(nse::fused_epilogue_requant_i8(-50000, {4, false}) == int8_t(-128));
+    NSE_REQUIRE(nse::fused_epilogue_requant_i8(50000, {4, true}) == int8_t(127));
+    NSE_REQUIRE(nse::fused_epilogue_requant_i8(127, {0, true}) == int8_t(127));
+    NSE_REQUIRE(nse::fused_epilogue_requant_i8(-128, {0, false}) == int8_t(-128));
+    NSE_REQUIRE(nse::fused_epilogue_requant_i8(-1, {63, false}) == int8_t(-1));
+    NSE_REQUIRE(nse::fused_epilogue_requant_i8(1000, {63, true}) == int8_t(0));
+
+    // 2) Bit-exact parity across shapes (including non-divisible M=73, N=97, K=19),
+    //    apply_relu={true, false}, requant_shift={0, 4, 8}, m_tiles_per_cta={1, 2, 4}.
+    const std::vector<std::tuple<uint32_t, uint32_t, int32_t, uint32_t>> shapes = {
+        {73, 97, 19, 4},
+        {128, 128, 64, 4},
+        {130, 97, 65, 2},
+    };
+
+    uint64_t seed = 202612;
+    for (const auto& [rows, cols, k, rank] : shapes) {
+        Rng rng(seed++);
+        const int bound = (rank <= 2) ? 6 : 4;
+        std::vector<int32_t> u(size_t(rows) * rank);
+        std::vector<int16_t> v(size_t(cols) * rank);
+        for (auto& e : u) e = rng.range_i8(-bound, bound);
+        for (auto& e : v) e = rng.range_i8(-bound, bound);
+
+        std::vector<uint32_t> rp(size_t(rows) + 1, 0);
+        std::vector<uint32_t> ci;
+        std::vector<int16_t> rv;
+        std::vector<uint8_t> dense_a(size_t(rows) * cols);
+        for (uint32_t i = 0; i < rows; ++i) {
+            for (uint32_t j = 0; j < cols; ++j) {
+                int32_t acc = 0;
+                for (uint32_t t = 0; t < rank; ++t) {
+                    acc += u[size_t(i) * rank + t] * int32_t(v[size_t(j) * rank + t]);
+                }
+                if ((i * 13 + j * 29) % 197 == 0) {
+                    const int16_t delta = (i % 2 == 0) ? int16_t(11) : int16_t(-13);
+                    ci.push_back(j);
+                    rv.push_back(delta);
+                    acc += delta;
+                }
+                NSE_REQUIRE(acc >= -128 && acc <= 127);
+                dense_a[size_t(i) * cols + j] = nse::struct_detail::from_i8(acc);
+            }
+            rp[size_t(i) + 1] = uint32_t(ci.size());
+        }
+
+        const auto blob = build_raw_exact_lowrank_blob(
+            rows, cols, rank, /*denominator=*/1, /*u_bytes=*/1, /*v_bytes=*/1,
+            /*col_u16=*/true, u, v, rp, ci, rv);
+        const ExactLowRankMatrix lr = ExactLowRankMatrix::deserialize(blob.data(), blob.size());
+
+        const auto x_u8 = make_random_x(cols, uint32_t(k), seed++, /*extremes=*/true);
+        const auto x_i8 = to_signed_x(x_u8);
+        const auto y_dense = naive_dense_gemm(dense_a.data(), rows, cols, x_u8.data(), uint32_t(k));
+
+        const uint32_t total_m_tiles = (rows + nse::kFusedLrTileM - 1) / nse::kFusedLrTileM;
+        const uint32_t expected_gx = (uint32_t(k) + nse::kFusedLrTileK - 1) / nse::kFusedLrTileK;
+
+        for (bool apply_relu : {true, false}) {
+            for (uint32_t shift : {0u, 4u, 8u}) {
+                const nse::FusedMlpEpilogueConfig ep{shift, apply_relu};
+                for (int32_t mt : {1, 2, 4}) {
+                    std::vector<int8_t> y_i8(size_t(rows) * size_t(k), int8_t(0x5a));
+                    FusedCtaStats stats{};
+                    nse::fused_exact_lowrank_epilogue_i8_cta_cpu_sim(
+                        lr, x_i8.data(), k, y_i8.data(), ep, mt, &stats);
+
+                    const uint32_t expected_gy =
+                        (total_m_tiles + uint32_t(mt) - 1) / uint32_t(mt);
+                    NSE_REQUIRE(stats.grid_x == expected_gx);
+                    NSE_REQUIRE(stats.grid_y == expected_gy);
+                    NSE_REQUIRE(stats.kernel_launches == 1);
+                    NSE_REQUIRE(stats.inter_kernel_syncs == 0);
+                    NSE_REQUIRE(stats.global_z_bytes == 0);
+                    NSE_REQUIRE(stats.smem_bytes_per_cta == 4096);
+                    NSE_REQUIRE(stats.m_tiles_per_cta == uint32_t(mt));
+                    NSE_REQUIRE(stats.z_projections_computed ==
+                                uint64_t(expected_gx) * uint64_t(expected_gy));
+
+                    for (size_t idx = 0; idx < y_i8.size(); ++idx) {
+                        const int8_t expected =
+                            reference_epilogue_requant_i8(y_dense[idx], shift, apply_relu);
+                        if (y_i8[idx] != expected) {
+                            std::cerr << "EPILOGUE I8 MISMATCH at idx=" << idx
+                                      << " rows=" << rows << " cols=" << cols << " k=" << k
+                                      << " relu=" << apply_relu << " shift=" << shift
+                                      << " mt=" << mt << " got=" << int(y_i8[idx])
+                                      << " expected=" << int(expected) << "\n";
+                            std::abort();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3) Invalid input rejection
+    ExactLowRankMatrix empty_lr;
+    std::vector<int8_t> dummy_x(16, 1);
+    std::vector<int8_t> dummy_y(16, 0);
+    expect_throws([&]() {
+        nse::fused_exact_lowrank_epilogue_i8_cta_cpu_sim(empty_lr, dummy_x.data(), 4, dummy_y.data());
+    }, "epilogue empty lr");
+
+    const auto a16 = make_lowrank_matrix(16, 16, 2, 121212, 0);
+    ExactLowRankMatrix valid_lr;
+    NSE_REQUIRE(ExactLowRankMatrix::try_encode(a16.data(), 16, 16, valid_lr, 2));
+    expect_throws([&]() {
+        nse::fused_exact_lowrank_epilogue_i8_cta_cpu_sim(valid_lr, nullptr, 4, dummy_y.data());
+    }, "epilogue null x");
+    expect_throws([&]() {
+        nse::fused_exact_lowrank_epilogue_i8_cta_cpu_sim(valid_lr, dummy_x.data(), 4, nullptr);
+    }, "epilogue null y");
+    expect_throws([&]() {
+        nse::fused_exact_lowrank_epilogue_i8_cta_cpu_sim(valid_lr, dummy_x.data(), 0, dummy_y.data());
+    }, "epilogue k <= 0");
+    expect_throws([&]() {
+        nse::fused_exact_lowrank_epilogue_i8_cta_cpu_sim(valid_lr, dummy_x.data(), 4, dummy_y.data(), {}, 0);
+    }, "epilogue m_tiles_per_cta <= 0");
+
+    std::cout << "[PASS] test_fused_epilogue_requant_i8_parity (M=73/N=97/K=19 & 128x128; relu=T/F; shift=0/4/8; m_tiles=1/2/4)\n";
+}
+
+void test_fused_mlp_2layer_cta_parity_and_stats() {
+    struct MlpCase {
+        uint32_t m1;
+        uint32_t n1;
+        uint32_t m2;
+        int32_t k;
+        uint32_t rank;
+    };
+    const std::vector<MlpCase> cases = {
+        {73, 97, 69, 19, 4},
+        {128, 128, 128, 64, 4},
+    };
+
+    uint64_t seed = 302612;
+    for (const auto& tc : cases) {
+        // Build Layer 1: ExactLowRank W1 (m1 x n1) with sparse residual
+        Rng rng(seed++);
+        std::vector<int32_t> u(size_t(tc.m1) * tc.rank);
+        std::vector<int16_t> v(size_t(tc.n1) * tc.rank);
+        for (auto& e : u) e = rng.range_i8(-4, 4);
+        for (auto& e : v) e = rng.range_i8(-4, 4);
+
+        std::vector<uint32_t> rp(size_t(tc.m1) + 1, 0);
+        std::vector<uint32_t> ci;
+        std::vector<int16_t> rv;
+        std::vector<uint8_t> dense_w1(size_t(tc.m1) * tc.n1);
+        for (uint32_t i = 0; i < tc.m1; ++i) {
+            for (uint32_t j = 0; j < tc.n1; ++j) {
+                int32_t acc = 0;
+                for (uint32_t t = 0; t < tc.rank; ++t) {
+                    acc += u[size_t(i) * tc.rank + t] * int32_t(v[size_t(j) * tc.rank + t]);
+                }
+                if ((i * 17 + j * 23) % 193 == 0) {
+                    const int16_t delta = (i % 2 == 0) ? int16_t(9) : int16_t(-11);
+                    ci.push_back(j);
+                    rv.push_back(delta);
+                    acc += delta;
+                }
+                NSE_REQUIRE(acc >= -128 && acc <= 127);
+                dense_w1[size_t(i) * tc.n1 + j] = nse::struct_detail::from_i8(acc);
+            }
+            rp[size_t(i) + 1] = uint32_t(ci.size());
+        }
+        const auto w1_blob = build_raw_exact_lowrank_blob(
+            tc.m1, tc.n1, tc.rank, 1, 1, 1, true, u, v, rp, ci, rv);
+        const ExactLowRankMatrix w1 = ExactLowRankMatrix::deserialize(w1_blob.data(), w1_blob.size());
+
+        // Build Layer 2: SparseCSR W2 (m2 x m1)
+        const auto dense_w2 = make_sparse_matrix(
+            tc.m2, tc.m1, seed++, /*nonzero_mod=*/20, /*empty_row_heavy=*/true, /*signed_extremes=*/true);
+        const nse::SparseCsrMatrix w2 = nse::SparseCsrMatrix::encode(dense_w2.data(), tc.m2, tc.m1);
+
+        const auto x_u8 = make_random_x(tc.n1, uint32_t(tc.k), seed++, /*extremes=*/true);
+        const auto x_i8 = to_signed_x(x_u8);
+        const auto h_dense_i64 = naive_dense_gemm(dense_w1.data(), tc.m1, tc.n1, x_u8.data(), uint32_t(tc.k));
+
+        for (bool apply_relu : {true, false}) {
+            for (uint32_t shift : {0u, 4u, 8u}) {
+                // Dense 2-layer MLP reference
+                std::vector<uint8_t> h_ref_u8(h_dense_i64.size());
+                for (size_t idx = 0; idx < h_dense_i64.size(); ++idx) {
+                    const int8_t q = reference_epilogue_requant_i8(h_dense_i64[idx], shift, apply_relu);
+                    h_ref_u8[idx] = nse::struct_detail::from_i8(q);
+                }
+                const auto y_ref = naive_dense_gemm(
+                    dense_w2.data(), tc.m2, tc.m1, h_ref_u8.data(), uint32_t(tc.k));
+
+                const nse::FusedMlpEpilogueConfig ep{shift, apply_relu};
+                for (int32_t mt : {1, 2, 4}) {
+                    std::vector<int64_t> y_sim(size_t(tc.m2) * size_t(tc.k), -999999);
+                    nse::FusedMlpCtaStats stats{};
+                    nse::fused_mlp_2layer_cta_cpu_sim(
+                        w1, w2, x_i8.data(), tc.k, y_sim.data(), ep, mt, &stats);
+
+                    const uint64_t expected_unfused_inter =
+                        uint64_t(tc.m1) * uint64_t(tc.k) * sizeof(int64_t);
+                    const uint64_t expected_fused_inter =
+                        uint64_t(tc.m1) * uint64_t(tc.k) * sizeof(int8_t);
+                    NSE_REQUIRE(stats.unfused_intermediate_bytes == expected_unfused_inter);
+                    NSE_REQUIRE(stats.fused_intermediate_bytes == expected_fused_inter);
+                    NSE_REQUIRE(stats.intermediate_traffic_reduction == 8.0);
+                    NSE_REQUIRE(stats.zero_global_weight_decompression);
+                    NSE_REQUIRE(stats.layer1_global_bytes_read > 0);
+                    NSE_REQUIRE(stats.layer1_global_bytes_written == expected_fused_inter);
+                    NSE_REQUIRE(stats.layer2_global_bytes_read > 0);
+                    NSE_REQUIRE(stats.layer2_global_bytes_written ==
+                                uint64_t(tc.m2) * uint64_t(tc.k) * sizeof(int64_t));
+
+                    NSE_REQUIRE(y_sim.size() == y_ref.size());
+                    for (size_t idx = 0; idx < y_sim.size(); ++idx) {
+                        if (y_sim[idx] != y_ref[idx]) {
+                            std::cerr << "2-LAYER MLP MISMATCH at idx=" << idx
+                                      << " m1=" << tc.m1 << " n1=" << tc.n1 << " m2=" << tc.m2
+                                      << " k=" << tc.k << " relu=" << apply_relu << " shift=" << shift
+                                      << " mt=" << mt << " sim=" << y_sim[idx]
+                                      << " ref=" << y_ref[idx] << "\n";
+                            std::abort();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Invalid input rejection
+    const auto a16 = make_lowrank_matrix(16, 16, 2, 404123, 0);
+    ExactLowRankMatrix w1_ok;
+    NSE_REQUIRE(ExactLowRankMatrix::try_encode(a16.data(), 16, 16, w1_ok, 2));
+    std::vector<uint8_t> sp_ok_dense(16 * 16, 0);
+    sp_ok_dense[0] = 1;
+    const auto w2_ok = nse::SparseCsrMatrix::encode(sp_ok_dense.data(), 16, 16);
+    std::vector<uint8_t> sp_bad_dense(16 * 8, 0);
+    sp_bad_dense[0] = 1;
+    const auto w2_mismatch = nse::SparseCsrMatrix::encode(sp_bad_dense.data(), 16, 8);
+    ExactLowRankMatrix empty_w1;
+    nse::SparseCsrMatrix empty_w2;
+    std::vector<int8_t> x16(16 * 4, 1);
+    std::vector<int64_t> y16(16 * 4, 0);
+
+    expect_throws([&]() {
+        nse::fused_mlp_2layer_cta_cpu_sim(empty_w1, w2_ok, x16.data(), 4, y16.data());
+    }, "mlp empty w1");
+    expect_throws([&]() {
+        nse::fused_mlp_2layer_cta_cpu_sim(w1_ok, empty_w2, x16.data(), 4, y16.data());
+    }, "mlp empty w2");
+    expect_throws([&]() {
+        nse::fused_mlp_2layer_cta_cpu_sim(w1_ok, w2_mismatch, x16.data(), 4, y16.data());
+    }, "mlp shape mismatch");
+    expect_throws([&]() {
+        nse::fused_mlp_2layer_cta_cpu_sim(w1_ok, w2_ok, nullptr, 4, y16.data());
+    }, "mlp null x");
+    expect_throws([&]() {
+        nse::fused_mlp_2layer_cta_cpu_sim(w1_ok, w2_ok, x16.data(), 4, nullptr);
+    }, "mlp null y");
+    expect_throws([&]() {
+        nse::fused_mlp_2layer_cta_cpu_sim(w1_ok, w2_ok, x16.data(), 0, y16.data());
+    }, "mlp k <= 0");
+    expect_throws([&]() {
+        nse::fused_mlp_2layer_cta_cpu_sim(w1_ok, w2_ok, x16.data(), 4, y16.data(), {}, 0);
+    }, "mlp m_tiles_per_cta <= 0");
+
+    std::cout << "[PASS] test_fused_mlp_2layer_cta_parity_and_stats (ExactLowRank W1 + SparseCSR W2, exact 8.0x intermediate cut, 0 weight decomp)\n";
+}
+
 } // namespace
 
 int main() {
@@ -1373,6 +1658,8 @@ int main() {
     test_fused_sparse_csr_parity_and_stats();
     test_fused_qkv_shared_x_parity_and_traffic();
     test_select_fused_sparse_csr_m_tiles_per_cta_and_errors();
-    std::cout << "ALL H8a/H9b/H10b/H11b FUSED STRUCTURED CTA TESTS PASSED!\n";
+    test_fused_epilogue_requant_i8_parity();
+    test_fused_mlp_2layer_cta_parity_and_stats();
+    std::cout << "ALL H8a/H9b/H10b/H11b/H12b FUSED STRUCTURED CTA TESTS PASSED!\n";
     return 0;
 }
