@@ -274,6 +274,109 @@ __global__ void fused_byteplane_gemm_kernel(
     }
 }
 
+
+// EXPERIMENTAL PROTOTYPE (Issue #1: not yet compiled or verified on physical GPU hardware):
+// H11b 1-Kernel Fused SparseCSR Shared-Memory X-Reuse Persistent-CTA kernel:
+//   Grid:  dim3(ceil(k_cols / 64), ceil(ceil(rows / 64) / m_tiles_per_cta), 1)
+//   Block: dim3(256, 1, 1)
+//   SMEM:  x_smem[64][64] of int8_t = 4,096 bytes per CTA (0 global decompression bytes)
+// Streams X in 64-row N-chunks into CTA shared memory and reuses x_smem across
+// `m_tiles_per_cta` row tiles while skipping empty CSR rows in O(1).
+__global__ void fused_sparse_csr_gemm_kernel(
+    SparseCsrDeviceView csr,
+    const int8_t* __restrict__ x_nk,
+    uint32_t k_cols,
+    int64_t* __restrict__ y_mk,
+    uint32_t m_tiles_per_cta) {
+    __shared__ int8_t x_smem[kFusedCsrTileN][kFusedCsrTileK];
+
+    const uint32_t k0 = blockIdx.x * kFusedCsrTileK;
+    const uint64_t r0_first64 =
+        static_cast<uint64_t>(blockIdx.y) * m_tiles_per_cta * kFusedCsrTileM;
+    if (k0 >= k_cols || r0_first64 >= csr.rows) return;
+
+    const uint32_t k_rem = k_cols - k0;
+    const uint32_t k_tile = (k_rem < kFusedCsrTileK) ? k_rem : kFusedCsrTileK;
+    const uint32_t tid = threadIdx.x;
+
+    // Zero-initialize output tile for all rows owned by this CTA.
+    for (uint32_t mt = 0; mt < m_tiles_per_cta; ++mt) {
+        const uint64_t r0_64 =
+            (static_cast<uint64_t>(blockIdx.y) * m_tiles_per_cta + mt) * kFusedCsrTileM;
+        if (r0_64 >= csr.rows) break;
+        const uint32_t r0 = static_cast<uint32_t>(r0_64);
+        const uint32_t m_rem = csr.rows - r0;
+        const uint32_t m_tile = (m_rem < kFusedCsrTileM) ? m_rem : kFusedCsrTileM;
+        const uint32_t out_elems = m_tile * k_tile;
+        for (uint32_t idx = tid; idx < out_elems; idx += blockDim.x) {
+            const uint32_t li = idx / k_tile;
+            const uint32_t lk = idx % k_tile;
+            y_mk[static_cast<size_t>(r0 + li) * k_cols + (k0 + lk)] = 0;
+        }
+    }
+    if (csr.nnz == 0) return;
+
+    for (uint32_t n0 = 0; n0 < csr.cols; n0 += kFusedCsrTileN) {
+        const uint32_t n_rem = csr.cols - n0;
+        const uint32_t n_tile = (n_rem < kFusedCsrTileN) ? n_rem : kFusedCsrTileN;
+        const uint32_t n_end = n0 + n_tile;
+
+        // 1) Cooperative load of x_smem[n_tile][k_tile].
+        const uint32_t x_elems = n_tile * k_tile;
+        for (uint32_t idx = tid; idx < x_elems; idx += blockDim.x) {
+            const uint32_t ln = idx / k_tile;
+            const uint32_t lk = idx % k_tile;
+            x_smem[ln][lk] = x_nk[static_cast<size_t>(n0 + ln) * k_cols + (k0 + lk)];
+        }
+        __syncthreads();
+
+        // 2) Persistent row-tile loop reusing x_smem across m_tiles_per_cta tiles.
+        for (uint32_t mt = 0; mt < m_tiles_per_cta; ++mt) {
+            const uint64_t r0_64 =
+                (static_cast<uint64_t>(blockIdx.y) * m_tiles_per_cta + mt) * kFusedCsrTileM;
+            if (r0_64 >= csr.rows) break;
+            const uint32_t r0 = static_cast<uint32_t>(r0_64);
+            const uint32_t m_rem = csr.rows - r0;
+            const uint32_t m_tile = (m_rem < kFusedCsrTileM) ? m_rem : kFusedCsrTileM;
+
+            const uint32_t out_elems = m_tile * k_tile;
+            for (uint32_t idx = tid; idx < out_elems; idx += blockDim.x) {
+                const uint32_t li = idx / k_tile;
+                const uint32_t lk = idx % k_tile;
+                const uint32_t i = r0 + li;
+                const uint32_t p_begin = csr.row_ptr[i];
+                const uint32_t p_end = csr.row_ptr[static_cast<size_t>(i) + 1];
+                if (p_begin == p_end) continue; // O(1) empty-row skip
+
+                // Binary search for first column >= n0 in sorted CSR row.
+                uint32_t lo = p_begin;
+                uint32_t hi = p_end;
+                while (lo < hi) {
+                    const uint32_t mid = lo + ((hi - lo) >> 1);
+                    if (csr.col_idx[mid] < n0) {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+
+                int64_t delta = 0;
+                for (uint32_t p = lo; p < p_end; ++p) {
+                    const uint32_t col = csr.col_idx[p];
+                    if (col >= n_end) break;
+                    const uint32_t ln = col - n0;
+                    delta += static_cast<int64_t>(csr.values[p]) *
+                             static_cast<int64_t>(x_smem[ln][lk]);
+                }
+                if (delta != 0) {
+                    y_mk[static_cast<size_t>(i) * k_cols + (k0 + lk)] += delta;
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
 } // namespace
 
 cudaError_t gemm_exact_lowrank_fused1k_cuda(
@@ -389,6 +492,38 @@ cudaError_t launch_fused_byteplane_gemm_cuda(
 
     fused_byteplane_gemm_kernel<<<grid, block, 0, stream>>>(
         bp, x_nk, k_cols, y_mk, m_tiles_per_cta);
+    return cudaGetLastError();
+}
+
+
+// EXPERIMENTAL PROTOTYPE (Issue #1: not yet compiled or verified on physical GPU hardware):
+cudaError_t launch_fused_sparse_csr_gemm_cuda(
+    SparseCsrDeviceView csr,
+    const int8_t* x_nk,
+    uint32_t k_cols,
+    int64_t* y_mk,
+    uint32_t m_tiles_per_cta,
+    cudaStream_t stream) {
+    if (m_tiles_per_cta == 0) {
+        return cudaErrorInvalidValue;
+    }
+    if (!csr.rows || !csr.cols || !k_cols || !x_nk || !y_mk || !csr.row_ptr) {
+        return cudaErrorInvalidValue;
+    }
+    if (csr.nnz > 0 && (!csr.col_idx || !csr.values)) {
+        return cudaErrorInvalidValue;
+    }
+
+    const uint32_t total_m_tiles = (csr.rows + kFusedCsrTileM - 1) / kFusedCsrTileM;
+    const uint32_t grid_y = (total_m_tiles + m_tiles_per_cta - 1) / m_tiles_per_cta;
+    const dim3 grid(
+        (k_cols + kFusedCsrTileK - 1) / kFusedCsrTileK,
+        grid_y,
+        1);
+    const dim3 block(kFusedLrBlockThreads, 1, 1);
+
+    fused_sparse_csr_gemm_kernel<<<grid, block, 0, stream>>>(
+        csr, x_nk, k_cols, y_mk, m_tiles_per_cta);
     return cudaGetLastError();
 }
 

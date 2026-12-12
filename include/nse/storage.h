@@ -39,6 +39,16 @@ struct StructuredStats {
     uint64_t lowrank_factor_patches=0;
     uint64_t lowrank_collinear_merges=0;
     uint64_t auto_dense_lowrank_patches=0;
+    uint64_t content_dedup_hits=0;
+    uint64_t sidecar_loaded_plans=0;
+    uint64_t multi_gemm_calls=0;
+    uint64_t multi_gemm_projections=0;
+};
+struct MultiGemmResult {
+    std::vector<std::vector<int64_t>> outputs;
+    std::vector<StructuredRoute> routes;
+    std::vector<StructuredGemmStats> stats;
+    uint32_t cache_hits=0;
 };
 enum class JobStatus { Queued, Prepared, Computed, Completed, Cancelled, Failed };
 namespace storage_detail { struct Control;struct Job; }
@@ -112,6 +122,15 @@ public:
     std::shared_ptr<ComputeJob> submit_gemm(const StorageCapability&,uint32_t caller_asid,
                                             const std::vector<uint8_t>& input,uint32_t k_cols,
                                             StructuredDispatchOptions options={});
+    // Shared-input multi-projection GEMM: validates all capabilities and dimensions
+    // upfront, pins versions under CoW, and runs all projections against shared_input
+    // with per-projection LRU and cross-handle content-addressed plan reuse.
+    MultiGemmResult execute_multi_gemm(const std::vector<StorageCapability>& caps,uint32_t caller_asid,
+                                       const std::vector<uint8_t>& shared_input,uint32_t k_cols,
+                                       StructuredDispatchOptions options={});
+    // Persistent CRC-32 verified binary plan sidecar (atomic write via .tmp + rename).
+    size_t save_plan_cache(const std::string& path) const;
+    size_t load_plan_cache(const std::string& path);
     uint64_t arena_used_bytes() const;
     uint64_t current_object_bytes() const;
     // Conservative logical charge of retained LRU cache entries, not allocation/RSS.

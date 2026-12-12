@@ -1096,6 +1096,266 @@ void test_select_fused_byteplane_m_tiles_per_cta_and_errors() {
     std::cout << "[PASS] test_select_fused_byteplane_m_tiles_per_cta_and_errors\n";
 }
 
+
+// ============================================================================
+// H11b Fused 1-Kernel SparseCSR + Fused QKV Shared-X CTA Simulator Tests
+// ============================================================================
+
+std::vector<uint8_t> make_sparse_matrix(
+    uint32_t rows,
+    uint32_t cols,
+    uint64_t seed,
+    uint32_t nonzero_mod,
+    bool empty_row_heavy,
+    bool signed_extremes) {
+    Rng rng(seed);
+    std::vector<uint8_t> dense(size_t(rows) * cols, 0);
+    for (uint32_t r = 0; r < rows; ++r) {
+        if (empty_row_heavy && (r % 3 != 0)) continue;
+        for (uint32_t c = 0; c < cols; ++c) {
+            if ((rng.next() % nonzero_mod) == 0) {
+                int8_t v = 0;
+                if (signed_extremes && ((r + c) % 2 == 0)) {
+                    v = ((r * 7 + c) % 2 == 0) ? int8_t(-128) : int8_t(127);
+                } else {
+                    do {
+                        v = rng.range_i8(-128, 127);
+                    } while (v == 0);
+                }
+                dense[size_t(r) * cols + c] = nse::struct_detail::from_i8(v);
+            }
+        }
+    }
+    return dense;
+}
+
+void verify_sparse_csr_cta_case(
+    const std::vector<uint8_t>& dense_a,
+    uint32_t rows,
+    uint32_t cols,
+    const std::vector<int32_t>& k_vals,
+    const std::vector<int32_t>& m_tiles_list,
+    uint64_t seed_base,
+    bool expect_empty_rows) {
+    const nse::SparseCsrMatrix csr = nse::SparseCsrMatrix::encode(dense_a.data(), rows, cols);
+    for (int32_t k : k_vals) {
+        const auto x_u8 = make_random_x(cols, uint32_t(k), seed_base + uint64_t(k) * 101ull, /*extremes=*/true);
+        const auto x_i8 = to_signed_x(x_u8);
+        const auto y_dense = naive_dense_gemm(dense_a.data(), rows, cols, x_u8.data(), uint32_t(k));
+        const auto y_csr = csr.gemm(x_u8.data(), uint32_t(k));
+
+        uint32_t prev_ctas = UINT32_MAX;
+        uint64_t prev_read = UINT64_MAX;
+        for (int32_t mt : m_tiles_list) {
+            std::vector<int64_t> y_sim(size_t(rows) * size_t(k), 0x5a5a5a5a5a5a5a5all);
+            nse::FusedSparseCsrCtaConfig cfg{64, 64, mt};
+            nse::FusedSparseCsrCtaStats stats{};
+            nse::fused_sparse_csr_cta_gemm_cpu_sim(csr, x_i8.data(), k, y_sim.data(), cfg, &stats);
+
+            const uint32_t expected_gx = (uint32_t(k) + 63u) / 64u;
+            NSE_REQUIRE(stats.zero_global_decompression_bytes);
+            NSE_REQUIRE(stats.global_bytes_written == uint64_t(rows) * uint64_t(k) * sizeof(int64_t));
+            NSE_REQUIRE(stats.smem_bytes_per_cta == uint64_t(nse::kFusedCsrTileN) * 64u * sizeof(int8_t));
+            NSE_REQUIRE(stats.nnz_processed == uint64_t(csr.nnz()) * expected_gx);
+            if (expect_empty_rows) {
+                NSE_REQUIRE(stats.empty_rows_skipped > 0);
+            }
+            NSE_REQUIRE(stats.cta_count <= prev_ctas);
+            NSE_REQUIRE(stats.global_bytes_read <= prev_read);
+            prev_ctas = stats.cta_count;
+            prev_read = stats.global_bytes_read;
+
+            NSE_REQUIRE(y_sim.size() == y_dense.size());
+            NSE_REQUIRE(y_sim.size() == y_csr.size());
+            for (size_t idx = 0; idx < y_sim.size(); ++idx) {
+                if (y_sim[idx] != y_dense[idx] || y_sim[idx] != y_csr[idx]) {
+                    std::cerr << "SPARSE CSR CTA MISMATCH at idx=" << idx
+                              << " rows=" << rows << " cols=" << cols << " k=" << k
+                              << " mt=" << mt << " sim=" << y_sim[idx]
+                              << " dense=" << y_dense[idx] << " csr=" << y_csr[idx] << "\n";
+                    std::abort();
+                }
+            }
+        }
+    }
+}
+
+void test_fused_sparse_csr_parity_and_stats() {
+    // 1) 98%-sparse matrix (128x128) with empty rows
+    {
+        const auto dense = make_sparse_matrix(128, 128, 111101, 50, /*empty_row_heavy=*/true, /*signed_extremes=*/false);
+        verify_sparse_csr_cta_case(dense, 128, 128, {1, 16, 64, 100}, {1, 2, 4}, 111201, /*expect_empty_rows=*/true);
+    }
+
+    // 2) Non-divisible shape (M=73, N=113, K=19) with empty-row heavy + signed extremes (-128, 127)
+    {
+        const auto dense = make_sparse_matrix(73, 113, 111102, 25, /*empty_row_heavy=*/true, /*signed_extremes=*/true);
+        verify_sparse_csr_cta_case(dense, 73, 113, {1, 19, 65}, {1, 2, 4}, 111202, /*expect_empty_rows=*/true);
+    }
+
+    // 3) All-zero sparse matrix (100% empty rows skipped, 0 X reads!)
+    {
+        const uint32_t rows = 73;
+        const uint32_t cols = 113;
+        const int32_t k = 19;
+        const std::vector<uint8_t> zeros(size_t(rows) * cols, 0);
+        const nse::SparseCsrMatrix csr = nse::SparseCsrMatrix::encode(zeros.data(), rows, cols);
+        const auto x_i8 = to_signed_x(make_random_x(cols, uint32_t(k), 111303, true));
+        std::vector<int64_t> y_sim(size_t(rows) * size_t(k), 777);
+        nse::FusedSparseCsrCtaStats stats{};
+        nse::fused_sparse_csr_cta_gemm_cpu_sim(csr, x_i8.data(), k, y_sim.data(), {64, 64, 2}, &stats);
+        NSE_REQUIRE(stats.empty_rows_skipped == rows);
+        NSE_REQUIRE(stats.nnz_processed == 0);
+        NSE_REQUIRE(stats.zero_global_decompression_bytes);
+        NSE_REQUIRE(stats.global_bytes_written == uint64_t(rows) * uint64_t(k) * sizeof(int64_t));
+        // Only row_ptr read, zero X bytes touched.
+        NSE_REQUIRE(stats.global_bytes_read == uint64_t(rows + 1) * sizeof(uint32_t));
+        for (int64_t v : y_sim) NSE_REQUIRE(v == 0);
+    }
+
+    // 4) Signed extreme values (-128 and 127) in both W and X on 256x128
+    {
+        const auto dense = make_sparse_matrix(256, 128, 111104, 40, /*empty_row_heavy=*/true, /*signed_extremes=*/true);
+        verify_sparse_csr_cta_case(dense, 256, 128, {19, 64, 128}, {1, 2, 4}, 111204, /*expect_empty_rows=*/true);
+    }
+
+    std::cout << "[PASS] test_fused_sparse_csr_parity_and_stats (98%-sparse, empty-row heavy, M=73/N=113/K=19, -128/127, m_tiles=1/2/4)\n";
+}
+
+void test_fused_qkv_shared_x_parity_and_traffic() {
+    const std::vector<std::tuple<uint32_t, uint32_t, int32_t>> cases = {
+        {73, 113, 19},
+        {128, 128, 64},
+        {192, 130, 100},
+    };
+    const std::vector<int32_t> m_tiles_list = {1, 2, 4};
+
+    uint64_t seed = 202611;
+    for (const auto& [rows, cols, k] : cases) {
+        const auto dense_q = make_sparse_matrix(rows, cols, seed++, 35, true, true);
+        const auto dense_k = make_sparse_matrix(rows, cols, seed++, 40, true, false);
+        const auto dense_v = make_sparse_matrix(rows, cols, seed++, 50, false, true);
+
+        const auto wq = nse::SparseCsrMatrix::encode(dense_q.data(), rows, cols);
+        const auto wk = nse::SparseCsrMatrix::encode(dense_k.data(), rows, cols);
+        const auto wv = nse::SparseCsrMatrix::encode(dense_v.data(), rows, cols);
+
+        const auto x_u8 = make_random_x(cols, uint32_t(k), seed++, /*extremes=*/true);
+        const auto x_i8 = to_signed_x(x_u8);
+
+        const auto ref_q = naive_dense_gemm(dense_q.data(), rows, cols, x_u8.data(), uint32_t(k));
+        const auto ref_k = naive_dense_gemm(dense_k.data(), rows, cols, x_u8.data(), uint32_t(k));
+        const auto ref_v = naive_dense_gemm(dense_v.data(), rows, cols, x_u8.data(), uint32_t(k));
+
+        for (int32_t mt : m_tiles_list) {
+            std::vector<int64_t> yq(size_t(rows) * size_t(k), -1);
+            std::vector<int64_t> yk(size_t(rows) * size_t(k), -2);
+            std::vector<int64_t> yv(size_t(rows) * size_t(k), -3);
+            nse::FusedQkvCtaStats stats{};
+            nse::fused_qkv_sparse_csr_cta_gemm_cpu_sim(
+                wq, wk, wv, x_i8.data(), k, yq.data(), yk.data(), yv.data(),
+                nse::FusedSparseCsrCtaConfig{64, 64, mt}, &stats);
+
+            NSE_REQUIRE(stats.shared_x_global_bytes_read > 0);
+            NSE_REQUIRE(stats.shared_x_global_bytes_read * 3u == stats.separate_x_global_bytes_read);
+            NSE_REQUIRE(stats.x_traffic_reduction_ratio == 3.0);
+            NSE_REQUIRE(stats.total_global_bytes_written == 3u * uint64_t(rows) * uint64_t(k) * sizeof(int64_t));
+            NSE_REQUIRE(stats.total_global_bytes_read >= stats.shared_x_global_bytes_read);
+            NSE_REQUIRE(stats.cta_count >= 1);
+
+            for (size_t idx = 0; idx < yq.size(); ++idx) {
+                NSE_REQUIRE(yq[idx] == ref_q[idx]);
+                NSE_REQUIRE(yk[idx] == ref_k[idx]);
+                NSE_REQUIRE(yv[idx] == ref_v[idx]);
+            }
+        }
+    }
+
+    std::cout << "[PASS] test_fused_qkv_shared_x_parity_and_traffic (bit-exact Q/K/V parity, exact 3.0x X traffic cut)\n";
+}
+
+void test_select_fused_sparse_csr_m_tiles_per_cta_and_errors() {
+    // POD view helper sanity check
+    const uint32_t rp[2] = {0, 0};
+    const auto view = nse::make_sparse_csr_view(1, 1, 0, rp, nullptr, nullptr);
+    NSE_REQUIRE(view.rows == 1 && view.cols == 1 && view.nnz == 0 && view.row_ptr == rp);
+
+    // Selector edge cases
+    NSE_REQUIRE(nse::select_fused_sparse_csr_m_tiles_per_cta(0, 64, 16) == 1);
+    NSE_REQUIRE(nse::select_fused_sparse_csr_m_tiles_per_cta(64, 0, 16) == 1);
+    NSE_REQUIRE(nse::select_fused_sparse_csr_m_tiles_per_cta(64, 64, 0) == 1);
+    NSE_REQUIRE(nse::select_fused_sparse_csr_m_tiles_per_cta(2048, 128, 16, 64, 64, 1) == 1);
+    NSE_REQUIRE(nse::select_fused_sparse_csr_m_tiles_per_cta(4096, 128, 16, 64, 64, 4) == 4);
+
+    // Hardware profile spot checks
+    NSE_REQUIRE(nse::select_fused_sparse_csr_m_tiles_per_cta(1024, 128, 16) == 2);
+    NSE_REQUIRE(nse::select_fused_sparse_csr_m_tiles_per_cta(2048, 128, 16) == 4);
+    NSE_REQUIRE(nse::select_fused_sparse_csr_m_tiles_per_cta(1024, 128, 108) == 1);
+
+    // Exhaustive bounds check
+    const std::vector<int32_t> m_vals = {1, 32, 64, 73, 256, 512, 1024, 2048};
+    const std::vector<int32_t> k_vals = {1, 16, 19, 64, 128, 256};
+    const std::vector<int32_t> sm_vals = {1, 16, 108, 132};
+    for (int32_t m : m_vals) {
+        const int32_t max_mt = std::min<int32_t>((m + 63) / 64, 8);
+        for (int32_t k : k_vals) {
+            for (int32_t sm : sm_vals) {
+                const int32_t mt = nse::select_fused_sparse_csr_m_tiles_per_cta(m, k, sm);
+                NSE_REQUIRE(mt >= 1 && mt <= max_mt);
+            }
+        }
+    }
+
+    // Invalid input rejection for SparseCSR and Fused QKV simulators
+    nse::SparseCsrMatrix empty_csr;
+    std::vector<uint8_t> a16(16 * 16, 0);
+    a16[0] = 1;
+    const auto csr16 = nse::SparseCsrMatrix::encode(a16.data(), 16, 16);
+    std::vector<uint8_t> a8(8 * 16, 0);
+    a8[0] = 1;
+    const auto csr8 = nse::SparseCsrMatrix::encode(a8.data(), 8, 16);
+
+    std::vector<int8_t> x(16 * 4, 1);
+    std::vector<int64_t> yq(16 * 4, 0), yk(16 * 4, 0), yv(16 * 4, 0);
+
+    expect_throws([&]() {
+        nse::fused_sparse_csr_cta_gemm_cpu_sim(empty_csr, x.data(), 4, yq.data());
+    }, "sparse_csr empty matrix");
+    expect_throws([&]() {
+        nse::fused_sparse_csr_cta_gemm_cpu_sim(csr16, nullptr, 4, yq.data());
+    }, "sparse_csr null x");
+    expect_throws([&]() {
+        nse::fused_sparse_csr_cta_gemm_cpu_sim(csr16, x.data(), 4, nullptr);
+    }, "sparse_csr null y");
+    expect_throws([&]() {
+        nse::fused_sparse_csr_cta_gemm_cpu_sim(csr16, x.data(), 0, yq.data());
+    }, "sparse_csr k <= 0");
+    expect_throws([&]() {
+        nse::fused_sparse_csr_cta_gemm_cpu_sim(csr16, x.data(), 4, yq.data(), {64, 64, 0});
+    }, "sparse_csr m_tiles_per_cta <= 0");
+
+    expect_throws([&]() {
+        nse::fused_qkv_sparse_csr_cta_gemm_cpu_sim(empty_csr, csr16, csr16, x.data(), 4, yq.data(), yk.data(), yv.data());
+    }, "qkv empty matrix");
+    expect_throws([&]() {
+        nse::fused_qkv_sparse_csr_cta_gemm_cpu_sim(csr16, csr8, csr16, x.data(), 4, yq.data(), yk.data(), yv.data());
+    }, "qkv shape mismatch");
+    expect_throws([&]() {
+        nse::fused_qkv_sparse_csr_cta_gemm_cpu_sim(csr16, csr16, csr16, nullptr, 4, yq.data(), yk.data(), yv.data());
+    }, "qkv null x");
+    expect_throws([&]() {
+        nse::fused_qkv_sparse_csr_cta_gemm_cpu_sim(csr16, csr16, csr16, x.data(), 4, yq.data(), nullptr, yv.data());
+    }, "qkv null yk");
+    expect_throws([&]() {
+        nse::fused_qkv_sparse_csr_cta_gemm_cpu_sim(csr16, csr16, csr16, x.data(), 0, yq.data(), yk.data(), yv.data());
+    }, "qkv k <= 0");
+    expect_throws([&]() {
+        nse::fused_qkv_sparse_csr_cta_gemm_cpu_sim(csr16, csr16, csr16, x.data(), 4, yq.data(), yk.data(), yv.data(), {0, 64, 1});
+    }, "qkv invalid tile_m");
+
+    std::cout << "[PASS] test_select_fused_sparse_csr_m_tiles_per_cta_and_errors\n";
+}
+
 } // namespace
 
 int main() {
@@ -1110,6 +1370,9 @@ int main() {
     test_fused_byteplane_mixed_constant_dense_and_stats();
     test_fused_byteplane_all_constant_all_dense_sparse_and_lowrank();
     test_select_fused_byteplane_m_tiles_per_cta_and_errors();
-    std::cout << "ALL H8a/H9b/H10b FUSED STRUCTURED CTA TESTS PASSED!\n";
+    test_fused_sparse_csr_parity_and_stats();
+    test_fused_qkv_shared_x_parity_and_traffic();
+    test_select_fused_sparse_csr_m_tiles_per_cta_and_errors();
+    std::cout << "ALL H8a/H9b/H10b/H11b FUSED STRUCTURED CTA TESTS PASSED!\n";
     return 0;
 }

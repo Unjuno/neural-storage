@@ -1,3 +1,4 @@
+#include <cstdio>
 #include "nse/storage.h"
 #include <algorithm>
 #include <chrono>
@@ -665,6 +666,168 @@ MutableLowRankRow bench_mutable_lowrank_auto_write(const Dataset& ds, uint32_t k
     };
 }
 
+
+struct SidecarRestartResult {
+    uint32_t layers;
+    size_t saved_plans;
+    size_t loaded_plans;
+    uint32_t first_call_hits;
+    double sidecar_restart_ms;
+    double cold_restart_ms;
+    double speedup_vs_cold_restart;
+};
+
+SidecarRestartResult bench_sidecar_restart(const std::vector<Dataset>& layers, uint32_t k_cols) {
+    nse::StorageOptions opt;
+    opt.arena_bytes = 16ull << 20;
+    opt.max_logical_bytes = 16ull << 20;
+    opt.max_prepared_cache_bytes = 16ull << 20;
+
+    std::mt19937 rng(91001u);
+    std::vector<uint8_t> x(size_t(layers[0].cols) * k_cols);
+    for (auto& b : x) b = uint8_t(rng() & 0xFFu);
+
+    const std::string sidecar_path = "/tmp/nse_h11_bench_sidecar.nses";
+
+    // 1. Warm service & save sidecar
+    nse::StorageService store_warm(opt);
+    std::vector<nse::StorageCapability> warm_caps;
+    std::vector<std::vector<int64_t>> ref_outputs;
+    for (const auto& ds : layers) {
+        auto cap = store_warm.create_bytes(ds.bytes, ds.rows, ds.cols, 1);
+        warm_caps.push_back(cap);
+        ref_outputs.push_back(run_job(store_warm.submit_gemm(cap, 1, x, k_cols)));
+    }
+    const size_t saved = store_warm.save_plan_cache(sidecar_path);
+
+    // 2. Restarted service WITH sidecar
+    nse::StorageService store_restarted(opt);
+    std::vector<nse::StorageCapability> restart_caps;
+    for (const auto& ds : layers) {
+        restart_caps.push_back(store_restarted.create_bytes(ds.bytes, ds.rows, ds.cols, 1));
+    }
+    auto t0 = Clock::now();
+    const size_t loaded = store_restarted.load_plan_cache(sidecar_path);
+    uint32_t hits = 0;
+    for (size_t i = 0; i < layers.size(); ++i) {
+        auto job = store_restarted.submit_gemm(restart_caps[i], 1, x, k_cols);
+        auto y = run_job(job);
+        if (job->reused_preparation()) ++hits;
+        if (y != ref_outputs[i]) {
+            throw std::runtime_error("H11a sidecar restart parity mismatch");
+        }
+    }
+    const double sidecar_ms = ms_since(t0);
+    std::remove(sidecar_path.c_str());
+
+    // 3. Restarted service WITHOUT sidecar (cold restart)
+    nse::StorageService store_cold(opt);
+    std::vector<nse::StorageCapability> cold_caps;
+    for (const auto& ds : layers) {
+        cold_caps.push_back(store_cold.create_bytes(ds.bytes, ds.rows, ds.cols, 1));
+    }
+    auto t1 = Clock::now();
+    for (size_t i = 0; i < layers.size(); ++i) {
+        auto y = run_job(store_cold.submit_gemm(cold_caps[i], 1, x, k_cols));
+        if (y != ref_outputs[i]) {
+            throw std::runtime_error("H11a cold restart parity mismatch");
+        }
+    }
+    const double cold_ms = ms_since(t1);
+
+    return {
+        uint32_t(layers.size()), saved, loaded, hits,
+        sidecar_ms, cold_ms, sidecar_ms > 0.0 ? cold_ms / sidecar_ms : 0.0
+    };
+}
+
+struct QkvMultiGemmResult {
+    uint32_t projections;
+    uint32_t iters;
+    uint32_t hot_cache_hits;
+    double multi_gemm_hot_ms;
+    double separate_submit_hot_ms;
+    double dense_hot_ms;
+    double speedup_vs_separate;
+    double speedup_vs_dense;
+};
+
+QkvMultiGemmResult bench_qkv_multi_gemm(const std::vector<Dataset>& projs, uint32_t k_cols, uint32_t iters) {
+    nse::StorageOptions opt;
+    opt.arena_bytes = 16ull << 20;
+    opt.max_logical_bytes = 16ull << 20;
+    opt.max_prepared_cache_bytes = 16ull << 20;
+
+    std::mt19937 rng(92001u);
+    std::vector<uint8_t> x(size_t(projs[0].cols) * k_cols);
+    for (auto& b : x) b = uint8_t(rng() & 0xFFu);
+
+    nse::StorageService store(opt);
+    std::vector<nse::StorageCapability> caps;
+    for (const auto& ds : projs) {
+        caps.push_back(store.create_bytes(ds.bytes, ds.rows, ds.cols, 1));
+    }
+    // Warm all 3 projections
+    auto warm_res = store.execute_multi_gemm(caps, 1, x, k_cols);
+
+    // 1. Hot execute_multi_gemm
+    uint32_t last_hits = 0;
+    auto t0 = Clock::now();
+    for (uint32_t i = 0; i < iters; ++i) {
+        auto res = store.execute_multi_gemm(caps, 1, x, k_cols);
+        last_hits = res.cache_hits;
+        if (i == 0 && res.outputs != warm_res.outputs) {
+            throw std::runtime_error("H11a multi_gemm hot parity mismatch");
+        }
+    }
+    const double multi_ms = ms_since(t0) / double(iters);
+
+    // 2. Hot 3x separate submit_gemm
+    auto t1 = Clock::now();
+    for (uint32_t i = 0; i < iters; ++i) {
+        for (size_t p = 0; p < caps.size(); ++p) {
+            auto y = run_job(store.submit_gemm(caps[p], 1, x, k_cols));
+            if (i == 0 && y != warm_res.outputs[p]) {
+                throw std::runtime_error("H11a multi_gemm vs separate parity mismatch");
+            }
+        }
+    }
+    const double sep_ms = ms_since(t1) / double(iters);
+
+    // 3. Hot 3x Dense baseline
+    nse::StructuredDispatchOptions dense_opt;
+    dense_opt.allow_lowrank = false;
+    dense_opt.allow_sparse = false;
+    dense_opt.allow_byte_plane = false;
+    dense_opt.allow_direct = false;
+    dense_opt.allow_dictionary = false;
+    nse::StorageService store_dense(opt);
+    std::vector<nse::StorageCapability> dense_caps;
+    for (const auto& ds : projs) {
+        dense_caps.push_back(store_dense.create_bytes(ds.bytes, ds.rows, ds.cols, 1));
+    }
+    for (size_t p = 0; p < dense_caps.size(); ++p) {
+        (void)run_job(store_dense.submit_gemm(dense_caps[p], 1, x, k_cols, dense_opt));
+    }
+    auto t2 = Clock::now();
+    for (uint32_t i = 0; i < iters; ++i) {
+        for (size_t p = 0; p < dense_caps.size(); ++p) {
+            auto y = run_job(store_dense.submit_gemm(dense_caps[p], 1, x, k_cols, dense_opt));
+            if (i == 0 && y != warm_res.outputs[p]) {
+                throw std::runtime_error("H11a multi_gemm vs dense parity mismatch");
+            }
+        }
+    }
+    const double dense_ms = ms_since(t2) / double(iters);
+
+    return {
+        uint32_t(projs.size()), iters, last_hits,
+        multi_ms, sep_ms, dense_ms,
+        multi_ms > 0.0 ? sep_ms / multi_ms : 0.0,
+        multi_ms > 0.0 ? dense_ms / multi_ms : 0.0
+    };
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -714,6 +877,11 @@ int main(int argc, char** argv) {
         bench_mutable_lowrank_explicit(lora_mutable, k_cols, 4),
         bench_mutable_lowrank_auto_write(lora_mutable, k_cols, 4),
     };
+
+    // H11a persistent sidecar restart & QKV shared-input execute_multi_gemm benchmarks
+    const auto sidecar_res = bench_sidecar_restart(interleaved_layers, k_cols);
+    const std::vector<Dataset> qkv_projs = {datasets[3], datasets[4], datasets[0]}; // ExactLowRank, SparseCSR, BytePlane
+    const auto qkv_res = bench_qkv_multi_gemm(qkv_projs, k_cols, hot_iters);
 
     if (json) {
         std::cout << "{\n  \"measurement_type\": \"CPU_MEASURED_SERVICE_END_TO_END\",\n"
@@ -786,7 +954,25 @@ int main(int argc, char** argv) {
                       << ", \"post_write_speedup_vs_dense\": " << m.post_write_speedup_vs_dense << "}"
                       << (i + 1 < lowrank_mutable_rows.size() ? "," : "") << "\n";
         }
-        std::cout << "  ]\n}\n";
+        std::cout << "  ],\n  \"sidecar_restart\": {\n"
+                  << "    \"layers\": " << sidecar_res.layers << ",\n"
+                  << "    \"saved_plans\": " << sidecar_res.saved_plans << ",\n"
+                  << "    \"loaded_plans\": " << sidecar_res.loaded_plans << ",\n"
+                  << "    \"first_call_hits\": " << sidecar_res.first_call_hits << ",\n"
+                  << std::fixed << std::setprecision(4)
+                  << "    \"sidecar_restart_ms\": " << sidecar_res.sidecar_restart_ms << ",\n"
+                  << "    \"cold_restart_ms\": " << sidecar_res.cold_restart_ms << ",\n"
+                  << "    \"speedup_vs_cold_restart\": " << sidecar_res.speedup_vs_cold_restart << "\n"
+                  << "  },\n  \"qkv_multi_gemm\": {\n"
+                  << "    \"projections\": " << qkv_res.projections << ",\n"
+                  << "    \"iters\": " << qkv_res.iters << ",\n"
+                  << "    \"hot_cache_hits\": " << qkv_res.hot_cache_hits << ",\n"
+                  << "    \"multi_gemm_hot_ms\": " << qkv_res.multi_gemm_hot_ms << ",\n"
+                  << "    \"separate_submit_hot_ms\": " << qkv_res.separate_submit_hot_ms << ",\n"
+                  << "    \"dense_hot_ms\": " << qkv_res.dense_hot_ms << ",\n"
+                  << "    \"speedup_vs_separate\": " << qkv_res.speedup_vs_separate << ",\n"
+                  << "    \"speedup_vs_dense\": " << qkv_res.speedup_vs_dense << "\n"
+                  << "  }\n}\n";
     } else {
         std::cout << "CPU MEASURED StorageService::submit_gemm Amortization (K=" << k_cols
                   << ", hot_iters=" << hot_iters << ")\n";
@@ -854,6 +1040,25 @@ int main(int argc, char** argv) {
                       << ", vs dense=" << std::setprecision(4) << m.dense_post_write_gemm_ms << " ms"
                       << " (" << std::setprecision(1) << m.post_write_speedup_vs_dense << "x)\n";
         }
+
+        std::cout << "\nCPU MEASURED H11a Persistent Binary Sidecar Restart (" << sidecar_res.layers
+                  << " layers, K=" << k_cols << ")\n"
+                  << std::fixed << std::setprecision(4)
+                  << "  saved=" << sidecar_res.saved_plans << ", loaded=" << sidecar_res.loaded_plans
+                  << ", first_call_hits=" << sidecar_res.first_call_hits << "/" << sidecar_res.layers
+                  << ", sidecar_restart=" << sidecar_res.sidecar_restart_ms << " ms"
+                  << " vs cold_restart=" << sidecar_res.cold_restart_ms << " ms ("
+                  << std::setprecision(1) << sidecar_res.speedup_vs_cold_restart << "x)\n";
+
+        std::cout << "\nCPU MEASURED H11a Shared-Input QKV execute_multi_gemm (" << qkv_res.projections
+                  << " projections, iters=" << qkv_res.iters << ", K=" << k_cols << ")\n"
+                  << std::fixed << std::setprecision(4)
+                  << "  hot_hits=" << qkv_res.hot_cache_hits << "/" << qkv_res.projections
+                  << ", multi_gemm=" << qkv_res.multi_gemm_hot_ms << " ms"
+                  << " vs 3x_separate=" << qkv_res.separate_submit_hot_ms << " ms ("
+                  << std::setprecision(2) << qkv_res.speedup_vs_separate << "x)"
+                  << ", vs 3x_dense=" << std::setprecision(4) << qkv_res.dense_hot_ms << " ms ("
+                  << std::setprecision(2) << qkv_res.speedup_vs_dense << "x)\n";
     }
     return 0;
 }

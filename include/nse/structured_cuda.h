@@ -54,4 +54,19 @@ cudaError_t launch_fused_byteplane_gemm_cuda(
     uint32_t m_tiles_per_cta,
     cudaStream_t stream = nullptr);
 
+
+// EXPERIMENTAL PROTOTYPE (Issue #1: not yet compiled or verified on physical GPU hardware):
+// H11b 1-Kernel Fused SparseCSR Shared-Memory X-Reuse Persistent-CTA GEMM API.
+// Each CTA owns `m_tiles_per_cta` row tiles (64 rows each) and one 64-col K-tile,
+// streaming X in 64-row N-chunks into CTA shared memory (`x_smem[64][64]`, 4 KiB)
+// and skipping empty CSR rows in O(1) with 0 global decompression buffer.
+// Requires m_tiles_per_cta >= 1 and valid device pointers in `csr`, `x_nk`, `y_mk`.
+cudaError_t launch_fused_sparse_csr_gemm_cuda(
+    SparseCsrDeviceView csr,
+    const int8_t* x_nk,
+    uint32_t k_cols,
+    int64_t* y_mk,
+    uint32_t m_tiles_per_cta,
+    cudaStream_t stream = nullptr);
+
 } // namespace nse
