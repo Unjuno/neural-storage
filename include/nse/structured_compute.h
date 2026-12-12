@@ -480,6 +480,46 @@ public:
 
     const ExactLowRankMatrix* lowrank_matrix() const noexcept { return lowrank_.get(); }
 
+    uint64_t lowrank_v_basis_hash64() const noexcept {
+        if (route_ != StructuredRoute::ExactLowRank || !lowrank_) return 0;
+        return lowrank_->v_basis_hash64();
+    }
+
+    bool shares_lowrank_v_basis(const StructuredDispatch& other) const noexcept {
+        if (route_ != StructuredRoute::ExactLowRank || other.route_ != StructuredRoute::ExactLowRank) return false;
+        if (!lowrank_ || !other.lowrank_) return false;
+        return lowrank_->v_basis_equals(*other.lowrank_);
+    }
+
+    void compute_lowrank_vx(const int8_t* x_nk, uint32_t k_cols, std::vector<int64_t>* z_rk) const {
+        if (route_ != StructuredRoute::ExactLowRank || !lowrank_) {
+            throw std::logic_error("StructuredDispatch::compute_lowrank_vx requires ExactLowRank route");
+        }
+        lowrank_->compute_vx_projection(x_nk, k_cols, z_rk);
+    }
+
+    void gemm_i8_i64_with_precomputed_z(const int8_t* x_nk, uint32_t k_cols,
+                                        const int64_t* z_rk, int64_t* y_mk,
+                                        StructuredGemmStats* stats = nullptr) const {
+        if (route_ != StructuredRoute::ExactLowRank || !lowrank_) {
+            throw std::logic_error("StructuredDispatch::gemm_i8_i64_with_precomputed_z requires ExactLowRank route");
+        }
+        if (!rows_ || !cols_ || !k_cols) {
+            throw std::invalid_argument("StructuredDispatch::gemm_i8_i64_with_precomputed_z invalid state");
+        }
+        if (runtime_working_bytes(k_cols) > max_working_bytes_) {
+            throw std::length_error("StructuredDispatch::gemm_i8_i64_with_precomputed_z working set exceeds max_working_bytes");
+        }
+        lowrank_->gemm_i8_i64_with_precomputed_z(x_nk, k_cols, z_rk, y_mk, stats);
+    }
+
+    bool is_plan_drifted(uint32_t max_rank_threshold = 8, double max_residual_ratio = 0.08) const noexcept {
+        if (route_ != StructuredRoute::ExactLowRank || !lowrank_) return false;
+        if (lowrank_->rank() > max_rank_threshold) return true;
+        const double total_elems = double(rows_) * double(cols_);
+        return double(lowrank_->nnz_residual()) > total_elems * max_residual_ratio;
+    }
+
     StructuredRoute route() const noexcept { return route_; }
     uint32_t rows() const noexcept { return rows_; }
     uint32_t cols() const noexcept { return cols_; }
