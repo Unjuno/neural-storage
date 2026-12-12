@@ -223,3 +223,14 @@ python3 tools/phase_d_hybrid_eval.py ./build/nse_gno_hybrid_bench .
 ```
 
 See [Lazy PreparedGemmInput & Shared-Basis LowRank Reuse report](docs/gno-lazy-prepared-lowrank.md) and [reproducible results](docs/gno-hybrid-results.json).
+
+### Dual-Compile Host/CUDA Warp-Cooperative Fused Direct GEMM Kernels & Warp-32 Profiler (Phase C/D)
+
+`include/nse/gno_device_kernels.h` and `cuda/gno_direct_gemm_kernels.cu` add flat-POD device ABI descriptors (`GnoDeviceGemmArgs`, `GnoDeviceLowRankDesc`) and three dual-compile (`NSE_HD`) 32-lane warp-cooperative fused direct GEMM kernels (`gno_warp_byteplane_direct4_gemm`, `gno_warp_lowrank_gemm`, `gno_warp_fused_blocklz_gemm`) that execute the exact same algorithmic code on CUDA warps (guarded under `-DNSE_ENABLE_CUDA=ON` for Issue #1) and in the deterministic Warp-32 / 128B-coalesced HBM / 32-bank shared-memory CPU simulator (`include/nse/gno_warp_sim.h`, `tools/gno_cuda_kernel_sim.cpp`). All three kernels maintain 100% bit-exact `int64_t` parity, **0 B** decompressed global-memory writeback, and `<= 48 KiB` shared memory per block; physical GPU wall-clock execution remains pending Issue #1.
+
+```sh
+./build/nse_gno_warp_kernels_tests
+./build/nse_gno_cuda_kernel_sim . docs/gno-warp-sim-results.json
+```
+
+See [Dual-Compile Host/CUDA Warp-Cooperative Fused Direct GEMM report](docs/gno-cuda-warp-kernels.md) and [Warp-32 simulation results](docs/gno-warp-sim-results.json).
