@@ -336,3 +336,72 @@ python3 tools/rd_benchmark.py ./build-rel/nse_rd_eval docs/phase-abc-results.jso
   1. **Single-Pass Batched-$K$ `page_shared_kernel`** for page-contained rows (eliminates $16 P_{\text{parts}} K$ HBM round-trip and second kernel launch).
   2. **Edit-Invariant Shared Huffman Training + Pooled `BLSH` Model Reuse** (restores $>85\%$ cross-object `dedup_saved_B` on `os_page_metadata_64k` and `real_doc_direct_compute` at $<1\%$ rate cost).
   3. **Warp-Parallel Block-LZ Inverse-Transform / 3-Stream Huffman Decode & $\rho$-Aware `PageFused` Dispatch**.
+
+---
+
+## 8. Cycle 7: Phase B.7 Edit-Invariant Shared Huffman + Pooled `BLSH` Reuse & Phase C.6 Single-Pass Batched-$K$ Kernel / Tiled `PageFused`
+
+### 8.1 Falsifiable Hypotheses (H12 & H13)
+
+#### H12 — Phase B.7 Edit-Invariant Shared Huffman Training + Pooled `BLSH` Model Reuse
+- **H (Falsifiable Hypothesis)**: Stabilizing `train_block_lz_shared_model` across minor edits and pooling validated 400 B `BLSH` shared Huffman models in `PagePool` (`register_blsh_model` / `match_blsh_model`, LRU capacity `kMaxPooledBlshModels = 64`, snapping freshly trained models to a pooled `BLSH` entry when sampled bit-cost is within `tolerance_permille`) will recover cross-object clone deduplication (`dedup_saved_B`) to $\ge 85\%$ of pooled arena footprint on `os_page_metadata_64k`, `real_doc_direct_compute`, `real_cpp_archive`, `tensor_fp16_64k`, and `tensor_bf16_64k` at $< 1\%$ compression-rate cost and $0\%$ regression on `random_incompressible_64k`.
+- **T (Minimal Verification)**: `test_cycle7_edit_invariant_shared_huff_dedup` in `tests/test_block_lz.cpp` and full 11-dataset benchmark sweep in `tools/rd_benchmark.py` (`docs/phase-abc-results.json`).
+- **D (Decision)**: **PASS** — Cross-object `dedup_saved_B` recovered from `0 B → 3,120 B` (**94.5%** of `paged_pinned_arena_B`) on `os_page_metadata_64k`, `0 B → 14,887 B` (**88.6%**) on `real_doc_direct_compute`, `163 B → 3,554 B` (**94.4%**) on `tensor_fp16_64k`, `2,868 B → 9,789 B` (**87.0%**) on `real_cpp_archive`, and `906 B → 2,291 B` (**94.5%**) on `tensor_bf16_64k`, while `nn_weights_int8_64k` improved rate by **-0.31%** (`46,159 → 46,015 B`, `45,166 B` dedup), `sparse_95_int8_64k` achieved `8,701 B` dedup (`+0.08%`), `lowrank_r4_int8_64k` achieved `55,067 B` dedup (`+0.11%`), and `random_incompressible_64k` remained exact at `65,984 B` (**0.00%** regression, `65,536 B` dedup).
+- **C (Counter-Hypothesis / Observed Trade-off)**: Pooled `BLSH` snapping introduces a tiny **+0.05% to +0.16%** rate overhead (`+2 B` to `+63 B`) on corpora whose fresh frequency table shifts slightly relative to the pooled model, trading a few bytes of archive size for **87.0%–94.5%** cross-object deduplication recovery.
+- **U (Uncertainty)**: Pool capacity (`kMaxPooledBlshModels = 64`) is evaluated on single-corpus 1-byte-modified clones; multi-tenant workloads with $>64$ distinct active `BLSH` distributions may experience LRU eviction and lower hit rates unless pool sizing is tuned.
+
+#### H13 — Phase C.6 Single-Pass Batched-$K$ GPU Kernel, `DecodeScratchUnion` & Register-Tiled CPU `PageFused`
+- **H (Falsifiable Hypothesis)**: Adding `is_single_pass_page_contained(rows, cols)` (`logical <= 4096 || (4096 % cols) == 0`), a single-pass batched-$K$ CUDA kernel (`page_shared_batched_single_pass_kernel`) backed by `DecodeScratchUnion` in `__shared__`, $\rho$-aware `page_fused_min_rho_permille` routing in `DispatchOptions`/`StorageOptions`, and register-tiled 8-way $K$-unrolled CPU `PageFused` accumulation will eliminate two-pass `partials` scratch (`69,392 B` saved for $256\times 256, K=32$), maintain up to **40.52×** matrix working-set reduction, and reduce CPU `PageFused` hot latency below Cycle 6's `2.00–2.11 ms` while preserving exact INT64 oracle parity.
+- **T (Minimal Verification)**: `test_cycle7_single_pass_page_fused_and_rho_dispatch` in `tests/test_block_lz.cpp` (including non-dividing $137\times 191$ fallback check) and `tools/rd_eval --page-fused` across 5 benchmark datasets (`docs/phase-abc-results.json`, `page_fused_cpu`).
+- **D (Decision)**: **PASS** — All 5 $256\times 256, K=32$ datasets report `single_pass = true` and `partials_saved_B = 69,392 B` (`271` partial slots $\times 8\text{ B} \times 32 + 16\text{ B}$ page status), matrix working-set reduction reaches **40.52×** (`129,632 → 3,199 B` on `tensor_bf16_64k`), and register-tiled 8-way $K$-unrolled CPU `PageFused` hot latency drops **-7.3% to -11.8%** vs Cycle 6 (`2.003–2.112 ms → 1.823–1.913 ms`).
+- **C (Counter-Hypothesis / Observed Trade-off)**: (1) On single-threaded CPU with unconstrained RAM, `PageFused` still incurs **~0.73–0.90 ms** (~0.8–0.9 ms) decode overhead vs pre-expanded `Dense`/`Dictionary` (`0.998–1.090 ms → 1.823–1.913 ms`), justifying opt-in working-set budget or `page_fused_min_rho_permille` routing rather than unconditional activation; (2) `is_single_pass_page_contained(rows, cols)` requires `logical <= 4096 || (4096 % cols) == 0`, so odd non-dividing column widths (e.g. `137×191`) still fall back cleanly to multi-page accumulation.
+- **U (Uncertainty)**: CUDA kernel occupancy (`DecodeScratchUnion`) and zero-`partials` HBM traffic scaling ($K^* \to \infty$) remain analytical models until physical CUDA hardware validation and Compute Sanitizer parity run (Issue #1).
+
+### 8.2 Phase B.7 Real CPU Comparison: Cycle 6 vs Cycle 7 (`docs/phase-abc-results.json`)
+
+| Dataset | Cycle 6 `stored_B` | **Cycle 7 `stored_B`** | Rate Delta | Cycle 6 `dedup_saved_B` | **Cycle 7 `dedup_saved_B`** | `paged_pinned_arena_B` (C7) | Dedup Recovery (`dedup / paged`) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `os_page_metadata_64k` | 3,965 | **3,969** | +0.10% (+4 B) | 0 | **3,120** | 3,302 | **94.5%** |
+| `real_doc_direct_compute` | 15,435 | **15,434** | -0.01% (-1 B) | 0 | **14,887** | 16,808 | **88.6%** |
+| `tensor_fp16_64k` | 4,399 | **4,401** | +0.05% (+2 B) | 163 | **3,554** | 3,765 | **94.4%** |
+| `real_cpp_archive` | 10,196 | **10,211** | +0.15% (+15 B) | 2,868 | **9,789** | 11,249 | **87.0%** |
+| `tensor_bf16_64k` | 3,130 | **3,135** | +0.16% (+5 B) | 906 | **2,291** | 2,425 | **94.5%** |
+| `nn_weights_int8_64k` | 46,159 | **46,015** | **-0.31%** (-144 B) | 45,310 | **45,166** | 47,983 | 94.1% |
+| `sparse_95_int8_64k` | 9,541 | **9,549** | +0.08% (+8 B) | 8,693 | **8,701** | 9,278 | 93.8% |
+| `lowrank_r4_int8_64k` | 55,853 | **55,916** | +0.11% (+63 B) | 55,004 | **55,067** | 58,505 | 94.1% |
+| `structured_ramp_64k` | 849 | **849** | 0.00% (0 B) | 4 | **4** | 4 | 100.0% |
+| `mixed_1rand_15ramp_64k` | 4,945 | **4,945** | 0.00% (0 B) | 4,096 | **4,096** | 8,192 | 50.0% |
+| `random_incompressible_64k` | 65,984 | **65,984** | **0.00%** (0 B) | 65,536 | **65,536** | 69,632 | 94.1% |
+
+### 8.3 Phase C.6 `ComputeRoute::PageFused` Real CPU Measurements ($256 \times 256, K=32$, `docs/phase-abc-results.json`)
+
+| Dataset | Unconstrained Route & Matrix WB | `PageFused` Matrix WB (0 B Dense) | Matrix WB Reduction | Total WB (`base → pf`) | `single_pass` / `partials_saved_B` | CPU Hot Latency (`base → C7 pf`, vs C6 pf) |
+|---|---|---:|---:|---:|---:|---|
+| `tensor_bf16_64k` | `dictionary`: 129,632 B | **3,199 B** | **40.52×** (-97.5%) | 203,360 → 76,927 B (2.64×) | `true` / **69,392 B** | 0.9987 → **1.8927 ms** (-7.5% vs 2.0457) |
+| `os_page_metadata_64k` | `dense`: 65,632 B | **4,033 B** | **16.27×** (-93.9%) | 139,360 → 77,761 B (1.79×) | `true` / **69,392 B** | 1.0157 → **1.8709 ms** (-7.3% vs 2.0192) |
+| `tensor_fp16_64k` | `dense`: 65,632 B | **4,465 B** | **14.70×** (-93.2%) | 139,360 → 78,193 B (1.78×) | `true` / **69,392 B** | 1.0656 → **1.9134 ms** (-8.6% vs 2.0925) |
+| `sparse_95_int8_64k` | `dense`: 65,632 B | **9,613 B** | **6.83×** (-85.4%) | 139,360 → 83,341 B (1.67×) | `true` / **69,392 B** | 0.9975 → **1.8624 ms** (-11.8% vs 2.1117) |
+| `nn_weights_int8_64k` | `dense`: 65,632 B | **46,079 B** | **1.42×** (-29.8%) | 139,360 → 119,807 B (1.16×) | `true` / **69,392 B** | 1.0902 → **1.8229 ms** (-9.0% vs 2.0035) |
+
+### 8.4 Honest Counter-Hypotheses & Operational Trade-Offs
+
+1. **Rate vs. Cross-Object Dedup Trade-Off (Phase B.7)**: Snapping a freshly trained `BLSH` table to a pooled model in `PagePool` adds a tiny **+0.05% to +0.16%** (`+2 B` to `+63 B`) rate overhead on some corpora (`tensor_fp16_64k`, `os_page_metadata_64k`, `sparse_95_int8_64k`, `lowrank_r4_int8_64k`, `real_cpp_archive`, `tensor_bf16_64k`) in exchange for **87.0%–94.5%** cross-object deduplication recovery.
+2. **Unconstrained-RAM CPU Decode Overhead (Phase C.6)**: Even with 8-way $K$-unrolled register tiling cutting CPU `PageFused` hot latency by **7.3%–11.8%** (`2.003–2.112 ms → 1.823–1.913 ms`), single-threaded CPU execution still pays **~0.8–0.9 ms** of per-call page decode overhead over pre-expanded `Dense`/`Dictionary` (`0.998–1.090 ms`). This justifies keeping `PageFused` opt-in via working-set budgets or `page_fused_min_rho_permille` routing.
+3. **Single-Pass Geometry Constraint**: `is_single_pass_page_contained(rows, cols)` requires `logical <= 4096 || (4096 % cols) == 0`. Odd non-dividing column widths (such as `137×191`) span page boundaries across rows and cleanly fall back to multi-page accumulation rather than using the single-pass kernel.
+
+### 8.5 Analytical GPU Model (Explicitly Labeled Hypothetical — NOT Physical GPU Measurement)
+
+> **Explicit disclaimer:** All GPU figures in this subsection are analytical calculations from `src/compute_cuda.cu`, `include/nse/compute.h`, and `include/nse/block_lz.h` under 64-bit CUDA LP64 ABI and standard Ampere/Hopper SM limits — **NOT** physical GPU measurements.
+
+- **Shared-Memory Footprint Reduction (`DecodeScratchUnion`)**: Overlapping mutually exclusive codec decode scratch in `DecodeScratchUnion` shrinks static CTA `__shared__` usage from `17,300 B` (Cycle 6) to **`16,436 B`** (**16.05 KiB**, rounding to **`16,640 B`** at 256 B SMEM allocation granularity).
+- **Theoretical SM Occupancy (`Threads = 128`, 4 warps/CTA)**:
+  - **SM 8.6 / 8.9 (100 KiB SMEM/SM, 48 warps/SM)**: **6 CTAs/SM (50.0% warp occupancy)** (up from 5 CTAs/SM, 41.7%).
+  - **SM 8.0 A100 (164 KiB SMEM/SM, 64 warps/SM)**: **10 CTAs/SM (62.5% warp occupancy)** (up from 9 CTAs/SM, 56.2%).
+  - **SM 9.0 H100 (228 KiB SMEM/SM, 64 warps/SM)**: **14 CTAs/SM (87.5% warp occupancy)** (up from 13 CTAs/SM, 81.2%).
+- **Elimination of Two-Pass HBM `partials` Traffic**: `page_shared_batched_single_pass_kernel` writes final `int64_t` outputs directly for page-contained matrices (`is_single_pass_page_contained(rows, cols) == true`), eliminating $16\,P_{\text{parts}}\,K$ bytes of HBM `partials` write/read traffic and the second reduction kernel launch. Analytically, the HBM traffic break-even batch width extends from $K^* \approx 13.5$ (Cycle 6, $N=256$) to **$K^* \to \infty$ whenever $\rho < 0.896$**.
+
+### 8.6 Ranked Cycle 8 Candidates
+
+1. **Physical CUDA Validation & Compute Sanitizer Parity (Issue #1)**: Compile and run `nse_cuda`, `page_shared_batched_single_pass_kernel`, and `nse_gpu_bench` on physical NVIDIA hardware with Compute Sanitizer (`memcheck`/`racecheck`) to verify CPU/GPU bit-exact parity and replace analytical GPU occupancy/bandwidth models with measured telemetry.
+2. **Warp-Parallel Block-LZ 3-Stream Huffman & Inverse-Transform Decode**: Parallelize 3-stream Huffman decoding and inverse bijective transforms across warps (and SIMD on CPU) to cut the remaining ~0.8–0.9 ms CPU / serial-tile GPU decode overhead in `PageFused`.
+3. **Unified Integration PR**: Consolidate CVAS (PR #23), Structured Compute (PR #24), and Cycle 6/7 optimizations (PR #25 / #26) onto a single validated mainline branch with full end-to-end multi-tenant storage + compute regression coverage.

@@ -103,7 +103,8 @@ struct Control {
     uint64_t cached_budget=0;
     uint32_t cached_batch=0;
     bool cached_allow_page_fused=false;
-    void clear_cache() noexcept {cached_version.reset();cached_plan.reset();cached_budget=0;cached_batch=0;cached_allow_page_fused=false;}
+    uint32_t cached_min_rho_permille=0;
+    void clear_cache() noexcept {cached_version.reset();cached_plan.reset();cached_budget=0;cached_batch=0;cached_allow_page_fused=false;cached_min_rho_permille=0;}
 };
 struct Job {
     std::weak_ptr<Control> control;
@@ -116,8 +117,8 @@ struct Job {
     std::vector<int64_t> staged,result;
     JobStatus status=JobStatus::Queued;
     ComputeRoute route=ComputeRoute::Dense;
-    uint64_t working_bytes=0;
-    bool has_route=false,reused=false;
+    uint64_t working_bytes=0,partials_bytes_saved=0;
+    bool has_route=false,reused=false,single_pass_eligible=false;
     std::string error;
     void release() noexcept {version.reset();prepared.reset();std::vector<uint8_t>().swap(input);std::vector<int64_t>().swap(staged);}
 };
@@ -203,6 +204,8 @@ std::shared_ptr<const Version> make_version_paged(Control& c,const PackedMatrix&
         const uint8_t* ptr=p.size?(packed.payload.data()+p.offset):nullptr;
         v->page_blocks.push_back(c.page_pool->intern(ptr,p.size));
     }
+    for(size_t mi=0;mi<packed.models.size()&&mi<packed.types.size();++mi)
+        if(packed.types[mi]==kBlockLzModel)c.page_pool->register_blsh_model(packed.models[mi]);
     return v;
 }
 std::shared_ptr<const Version> make_version(Control& c,const std::vector<uint8_t>& bytes,uint64_t number){
@@ -218,6 +221,8 @@ std::shared_ptr<const Version> make_version(Control& c,const std::vector<uint8_t
             const uint8_t* ptr=p.size?(image.packed.payload.data()+p.offset):nullptr;
             v->page_blocks.push_back(c.page_pool->intern(ptr,p.size));
         }
+        for(size_t mi=0;mi<image.packed.models.size()&&mi<image.packed.types.size();++mi)
+            if(image.packed.types[mi]==kBlockLzModel)c.page_pool->register_blsh_model(image.packed.models[mi]);
         std::vector<uint8_t>().swap(image.packed.payload);
         v->metadata=std::move(image.packed);
         return v;
@@ -322,7 +327,8 @@ uint64_t packed_pareto_cost(const PackedMatrix& pm,uint32_t bonus_permille){
     return cost;
 }
 PackedMatrix encode_bytes(const std::vector<uint8_t>& bytes,uint32_t rows,uint32_t cols,
-                          bool enable_entropy=false,uint32_t bonus_permille=0){
+                          bool enable_entropy=false,uint32_t bonus_permille=0,
+                          const PagePool* page_pool=nullptr,uint32_t blsh_reuse_tolerance_permille=0){
     if(!rows||!cols||uint64_t(rows)*cols!=bytes.size())throw std::invalid_argument("object byte shape mismatch");
     PackedMatrix raw;raw.logical_bytes=bytes.size();raw.payload=bytes;
     const uint64_t page_count=bytes.size()/kPageSize+(bytes.size()%kPageSize!=0);
@@ -356,7 +362,16 @@ PackedMatrix encode_bytes(const std::vector<uint8_t>& bytes,uint32_t rows,uint32
     }
     // 3) Page-local Transform + fast LZ77 block codec (zero training cost,
     // handles text, docs, OS metadata, FP16/BF16/INT8 tensors).
-    candidates.push_back({page_count>=2?train_block_lz_shared_model(bytes.data(),bytes.size()):Model{},kBlockLzModel});
+    {
+        Model blsh{};
+        if(page_count>=2){
+            SharedHuffTrainStats stats{};
+            blsh=train_block_lz_shared_model_with_stats(bytes.data(),bytes.size(),&stats);
+            if(page_pool&&blsh_reuse_tolerance_permille>0&&stats.valid_mask)
+                blsh=page_pool->match_blsh_model(blsh,stats,blsh_reuse_tolerance_permille);
+        }
+        candidates.push_back({blsh,kBlockLzModel});
+    }
     // 4) Optional integer neural entropy (rANS) model trained on up to 4 leading pages.
     if(enable_entropy){
         Model entropy{};
@@ -460,7 +475,8 @@ using namespace storage_detail;
 StorageService::StorageService(StorageOptions options,const std::filesystem::path& path){
     if(!options.arena_bytes||options.arena_bytes>1024ull*1024*1024||!options.max_logical_bytes||
        options.max_logical_bytes>1024ull*1024*1024||!options.max_objects||options.max_objects>4096||
-       !options.max_grants||options.max_grants>256||options.direct_compute_bonus_permille>1000||options.adaptive_compute_bonus_permille>1000)throw std::invalid_argument("unsupported storage simulation limits");
+       !options.max_grants||options.max_grants>256||options.direct_compute_bonus_permille>1000||
+       options.adaptive_compute_bonus_permille>1000||options.blsh_reuse_tolerance_permille>1000)throw std::invalid_argument("unsupported storage simulation limits");
     auto c=std::make_shared<Control>();c->options=options;c->session=fresh_session();
     c->arena=std::make_shared<StorageArena>(options.arena_bytes);
     if(options.enable_page_cow_dedup)c->page_pool=std::make_shared<PagePool>(c->arena);
@@ -495,7 +511,8 @@ StorageCapability StorageService::create(const PackedMatrix& packed,uint32_t row
 StorageCapability StorageService::create_bytes(const std::vector<uint8_t>& bytes,uint32_t rows,uint32_t cols,uint32_t owner){
     auto& c=healthy(control_);
     if(bytes.size()>c.options.max_logical_bytes)throw std::invalid_argument("object exceeds logical limit");
-    return create(encode_bytes(bytes,rows,cols,c.options.enable_entropy_codec,c.options.direct_compute_bonus_permille),rows,cols,owner);
+    return create(encode_bytes(bytes,rows,cols,c.options.enable_entropy_codec,c.options.direct_compute_bonus_permille,
+                               c.page_pool.get(),c.options.blsh_reuse_tolerance_permille),rows,cols,owner);
 }
 StorageCapability StorageService::capability(uint64_t h,uint32_t caller) const{return issue(healthy(control_),h,caller);}
 std::vector<StorageCapability> StorageService::list(uint32_t caller) const{
@@ -617,7 +634,8 @@ StorageCapability StorageService::optimize(const StorageCapability& cap,uint32_t
     auto& c=healthy(control_);const auto& slot=authorize(c,cap,caller,Write);const auto& v=*slot.current;
     const uint32_t eff_bonus=effective_bonus_permille(c,slot);
     const auto bytes=read_version(v,0,v.metadata.logical_bytes);
-    const auto packed=encode_bytes(bytes,v.rows,v.cols,c.options.enable_entropy_codec,eff_bonus);
+    const auto packed=encode_bytes(bytes,v.rows,v.cols,c.options.enable_entropy_codec,eff_bonus,
+                                   c.page_pool.get(),c.options.blsh_reuse_tolerance_permille);
     if(eff_bonus==0){
         const auto old=plan_matvec(v.rows,v.cols,v.payload_bytes,uint32_t(v.metadata.models.size()));
         if(plan_upload(packed,v.rows,v.cols).packed_bytes>=old.packed_bytes)return issue(c,cap.handle,caller);
@@ -664,6 +682,8 @@ std::shared_ptr<ComputeJob> StorageService::submit_gemm(const StorageCapability&
     if(!batch_cols||x.size()!=uint64_t(v->cols)*batch_cols)throw std::invalid_argument("compute input shape mismatch");
     options.batch_cols=batch_cols;
     if(c.options.enable_page_fused_compute)options.allow_page_fused=true;
+    if(c.options.page_fused_min_rho_permille&&!options.page_fused_min_rho_permille)
+        options.page_fused_min_rho_permille=c.options.page_fused_min_rho_permille;
     auto& st=c.state.slots[uint32_t(cap.handle)].stats;
     ++st.compute_jobs;st.compute_cols+=batch_cols;
     auto job=std::make_shared<Job>();job->control=control_;job->version=v;job->cap=cap;
@@ -710,6 +730,8 @@ bool ComputeJob::reused_preparation() const noexcept{return job_->reused;}
 uint32_t ComputeJob::batch_cols() const noexcept{return job_->batch_cols;}
 ComputeRoute ComputeJob::route() const{if(!job_->has_route)throw std::logic_error("job not prepared");return job_->route;}
 uint64_t ComputeJob::working_bytes() const{if(!job_->has_route)throw std::logic_error("job not prepared");return job_->working_bytes;}
+bool ComputeJob::single_pass_eligible() const{if(!job_->has_route)throw std::logic_error("job not prepared");return job_->single_pass_eligible;}
+uint64_t ComputeJob::partials_bytes_saved() const{if(!job_->has_route)throw std::logic_error("job not prepared");return job_->partials_bytes_saved;}
 const std::vector<int64_t>& ComputeJob::result() const{
     if(status()!=JobStatus::Completed)throw std::logic_error("job output is not published");
     return job_->result;
@@ -728,7 +750,8 @@ void ComputeJob::step(){
             if(control.cached_plan&&control.cached_version.lock()==job_->version&&
                control.cached_budget==job_->options.max_working_bytes&&
                control.cached_batch==job_->options.batch_cols&&
-               control.cached_allow_page_fused==job_->options.allow_page_fused){
+               control.cached_allow_page_fused==job_->options.allow_page_fused&&
+               control.cached_min_rho_permille==job_->options.page_fused_min_rho_permille){
                 job_->prepared=control.cached_plan;job_->reused=true;
             }else{
                 auto packed=job_->version->packed();
@@ -741,10 +764,14 @@ void ComputeJob::step(){
                     control.cached_budget=job_->options.max_working_bytes;
                     control.cached_batch=job_->options.batch_cols;
                     control.cached_allow_page_fused=job_->options.allow_page_fused;
+                    control.cached_min_rho_permille=job_->options.page_fused_min_rho_permille;
                     control.cached_plan=job_->prepared;
                 }
             }
-            job_->route=job_->prepared->route();job_->working_bytes=job_->prepared->working_bytes();job_->has_route=true;job_->status=JobStatus::Prepared;
+            job_->route=job_->prepared->route();job_->working_bytes=job_->prepared->working_bytes();
+            job_->single_pass_eligible=job_->prepared->single_pass_eligible();
+            job_->partials_bytes_saved=job_->prepared->partials_bytes_saved();
+            job_->has_route=true;job_->status=JobStatus::Prepared;
         }else if(status()==JobStatus::Prepared){
             job_->staged=job_->batch_cols==1
                 ?job_->prepared->matvec(job_->input)

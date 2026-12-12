@@ -214,6 +214,8 @@ def run_page_fused_c5(eval_bin: Path, name: str, path: Path, cols: int) -> dict[
             "pf_wb_B": int(kv["pf_wb_B"]),
             "pf_mat_wb_B": int(kv["pf_mat_wb_B"]),
             "pf_hot_ms": float(kv["pf_hot_ms"]),
+            "single_pass": bool(int(kv.get("single_pass", "0"))),
+            "partials_saved_B": int(kv.get("partials_saved_B", "0")),
         }
     return None
 

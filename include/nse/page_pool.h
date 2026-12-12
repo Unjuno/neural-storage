@@ -1,5 +1,6 @@
 #pragma once
 #include "storage_arena.h"
+#include "block_lz.h"
 #include "codec.h"
 #include <cstring>
 #include <map>
@@ -57,6 +58,16 @@ private:
     uint64_t compactions_=0;
     uint64_t compacted_chunks_=0;
     uint64_t compacted_bytes_=0;
+    static constexpr size_t kMaxPooledBlshModels=64;
+    struct BlshEntry {
+        Model model{};
+        uint8_t len[3][256]={};
+        uint8_t valid_mask=0;
+        uint32_t table_crc=0;
+        uint64_t last_used_seq=0;
+    };
+    mutable std::vector<BlshEntry> blsh_pool_;
+    mutable uint64_t blsh_seq_=0;
 
     static uint64_t fnv1a_64(const uint8_t* data,size_t n) noexcept{
         uint64_t h=UINT64_C(14695981039346656037);
@@ -175,5 +186,69 @@ public:
     uint64_t compacted_bytes() const noexcept{return compacted_bytes_;}
     uint64_t unique_blocks() const noexcept{return unique_blocks_;}
     uint64_t arena_used_bytes() const noexcept{return arena_->used_bytes();}
+
+    // Phase B.7: register a validated 400 B BLSH shared Huffman model in the pool.
+    void register_blsh_model(const Model& m){
+        BlshEntry e{};
+        if(!block_lz_detail::unpack_shared_huff_all(&m,e.valid_mask,e.table_crc,e.len))return;
+        e.model=m;
+        for(auto& existing:blsh_pool_){
+            if(existing.table_crc==e.table_crc&&existing.valid_mask==e.valid_mask&&
+               std::memcmp(&existing.model,&m,sizeof(Model))==0){
+                existing.last_used_seq=++blsh_seq_;
+                return;
+            }
+        }
+        e.last_used_seq=++blsh_seq_;
+        if(blsh_pool_.size()<kMaxPooledBlshModels){
+            blsh_pool_.push_back(e);
+            return;
+        }
+        size_t victim=0;
+        for(size_t i=1;i<blsh_pool_.size();++i)
+            if(blsh_pool_[i].last_used_seq<blsh_pool_[victim].last_used_seq)victim=i;
+        blsh_pool_[victim]=e;
+    }
+
+    // Phase B.7: snap a freshly trained BLSH model to a pooled model when its
+    // sampled bit-cost is within tolerance_permille (e.g. 10 = 1.0%) of fresh.
+    Model match_blsh_model(const Model& fresh,const SharedHuffTrainStats& stats,
+                           uint32_t tolerance_permille) const{
+        if(blsh_pool_.empty()||!tolerance_permille)return fresh;
+        uint8_t fresh_mask=0;
+        uint32_t fresh_crc=0;
+        uint8_t fresh_len[3][256]={};
+        if(!block_lz_detail::unpack_shared_huff_all(&fresh,fresh_mask,fresh_crc,fresh_len))return fresh;
+        for(auto& e:blsh_pool_){
+            if(e.table_crc==fresh_crc&&e.valid_mask==fresh_mask&&
+               std::memcmp(&e.model,&fresh,sizeof(Model))==0){
+                e.last_used_seq=++blsh_seq_;
+                return e.model;
+            }
+        }
+        uint64_t fresh_bits=0;
+        if(!block_lz_detail::eval_shared_huff_bits(stats,fresh_mask,fresh_len,fresh_bits)||!fresh_bits)
+            return fresh;
+        const uint64_t max_bits=(fresh_bits<=UINT64_MAX/2000ull)
+            ?((fresh_bits*(1000ull+uint64_t(tolerance_permille)))/1000ull)
+            :fresh_bits;
+        size_t best_idx=blsh_pool_.size();
+        uint64_t best_bits=UINT64_MAX;
+        for(size_t i=0;i<blsh_pool_.size();++i){
+            uint64_t cand_bits=0;
+            if(!block_lz_detail::eval_shared_huff_bits(stats,blsh_pool_[i].valid_mask,blsh_pool_[i].len,cand_bits))
+                continue;
+            if(cand_bits<=max_bits&&cand_bits<best_bits){
+                best_bits=cand_bits;
+                best_idx=i;
+            }
+        }
+        if(best_idx<blsh_pool_.size()){
+            blsh_pool_[best_idx].last_used_seq=++blsh_seq_;
+            return blsh_pool_[best_idx].model;
+        }
+        return fresh;
+    }
+    size_t pooled_blsh_models() const noexcept{return blsh_pool_.size();}
 };
 }

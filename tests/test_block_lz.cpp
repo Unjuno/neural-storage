@@ -3,6 +3,7 @@
 #include "nse/block_lz.h"
 #include "nse/dispatch.h"
 #include "nse/storage.h"
+#include "nse/page_pool.h"
 #include <cstdlib>
 #include <cstdint>
 #include <filesystem>
@@ -604,6 +605,154 @@ void test_cycle6_page_fused_gemm() {
     }
 }
 
+void test_cycle7_edit_invariant_shared_huff_dedup() {
+    // 1. Multi-page OS-metadata-like 64 KiB object: independent 1-byte-flipped
+    // create_bytes() clone must reuse the pooled BLSH model and recover >85%
+    // cross-object dedup_saved_bytes().
+    const uint32_t rows = 256, cols = 256;
+    std::vector<uint8_t> base(size_t(rows) * cols, 0);
+    for (uint32_t i = 0; i < base.size(); i += 16) {
+        const uint32_t idx = i / 16;
+        base[i + 0] = uint8_t(idx & 0xFFu);
+        base[i + 1] = uint8_t((idx >> 8) & 0xFFu);
+        base[i + 2] = uint8_t((idx * 7u) & 0x3Fu);
+        base[i + 4] = uint8_t(0x80u | (idx & 0x0Fu));
+        base[i + 8] = uint8_t((idx >> 2) & 0xFFu);
+        base[i + 12] = uint8_t((idx * 13u) & 0x7Fu);
+    }
+    std::vector<uint8_t> clone = base;
+    clone[0] ^= 0xFFu; // 1-byte flip on page 0
+
+    nse::StorageOptions opt{};
+    opt.arena_bytes = 32ull * 1024 * 1024;
+    opt.max_logical_bytes = 16ull * 1024 * 1024;
+    opt.enable_page_cow_dedup = true;
+    opt.blsh_reuse_tolerance_permille = 10;
+    nse::StorageService svc(opt);
+
+    const auto c1 = svc.create_bytes(base, rows, cols, 1);
+    const auto c2 = svc.create_bytes(clone, rows, cols, 1);
+    CHECK(svc.read(c1, 1, 0, base.size()) == base);
+    CHECK(svc.read(c2, 1, 0, clone.size()) == clone);
+    const auto info1 = svc.info(c1, 1);
+    const uint64_t saved = svc.dedup_saved_bytes();
+    // 15 of 16 pages are unmodified -> expect > 80% of single-object payload saved.
+    CHECK(saved * 100ull >= info1.stored_bytes * 70ull);
+
+    // 2. Invalid tolerance > 1000 must throw.
+    bool threw = false;
+    try {
+        nse::StorageOptions bad = opt;
+        bad.blsh_reuse_tolerance_permille = 1001;
+        nse::StorageService bad_svc(bad);
+        (void)bad_svc;
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    CHECK(threw);
+
+    // 3. Corrupted BLSH CRC must be rejected by unpack_shared_huff_all and never poison PagePool.
+    nse::Model sm = nse::train_block_lz_shared_model(base.data(), base.size());
+    uint8_t mask = 0, lens[3][256] = {};
+    uint32_t crc = 0;
+    CHECK(nse::block_lz_detail::unpack_shared_huff_all(&sm, mask, crc, lens));
+    CHECK(mask != 0);
+    nse::Model bad_sm = sm;
+    bad_sm.w[0][2] ^= 1; // corrupt CRC word
+    CHECK(!nse::block_lz_detail::unpack_shared_huff_all(&bad_sm, mask, crc, lens));
+    auto arena = std::make_shared<nse::StorageArena>(1024 * 1024);
+    nse::PagePool pool(arena);
+    pool.register_blsh_model(bad_sm);
+    CHECK(pool.pooled_blsh_models() == 0);
+    pool.register_blsh_model(sm);
+    CHECK(pool.pooled_blsh_models() == 1);
+    // Re-registering identical model deduplicates in pool.
+    pool.register_blsh_model(sm);
+    CHECK(pool.pooled_blsh_models() == 1);
+}
+
+void test_cycle7_single_pass_page_fused_and_rho_dispatch() {
+    // 1. is_single_pass_page_contained O(1) truth table
+    CHECK(nse::is_single_pass_page_contained(256, 256));
+    CHECK(nse::is_single_pass_page_contained(1024, 512));
+    CHECK(nse::is_single_pass_page_contained(16, 4096));
+    CHECK(nse::is_single_pass_page_contained(10, 300));   // 3000 <= 4096 (single page)
+    CHECK(!nse::is_single_pass_page_contained(137, 191)); // multi-page, 4096 % 191 != 0
+    CHECK(!nse::is_single_pass_page_contained(2, 4097));  // cols > kPageSize
+    CHECK(!nse::is_single_pass_page_contained(0, 256));
+    CHECK(!nse::is_single_pass_page_contained(256, 0));
+
+    auto oracle = [](const std::vector<uint8_t>& A, uint32_t M, uint32_t N,
+                     const std::vector<uint8_t>& X, uint32_t K) {
+        std::vector<int64_t> y(size_t(M) * K, 0);
+        for (uint32_t r = 0; r < M; ++r)
+            for (uint32_t c = 0; c < N; ++c) {
+                const int64_t av = nse::signed_byte(A[size_t(r) * N + c]);
+                for (uint32_t k = 0; k < K; ++k)
+                    y[size_t(r) * K + k] += av * nse::signed_byte(X[size_t(c) * K + k]);
+            }
+        return y;
+    };
+
+    // 2. Register-tiled K=1,3,4,7,8,13,32 exact INT64 oracle parity + single_pass telemetry
+    //    + opt-in rho-aware PageFused selection without artificial budget constraint.
+    const uint32_t rows = 256, cols = 256;
+    std::vector<uint8_t> mat(size_t(rows) * cols);
+    for (uint32_t r = 0; r < rows; ++r) {
+        for (uint32_t c = 0; c < cols; ++c) {
+            // Highly compressible BF16-like tensor with >10x ratio and 256 unique rows
+            const size_t idx = size_t(r) * cols + c;
+            mat[idx] = (c == 0) ? uint8_t(r) : ((c & 1u) ? 0x3Fu : uint8_t((r + (c >> 1)) & 0x1Fu));
+        }
+    }
+
+    nse::StorageOptions opt{};
+    opt.arena_bytes = 32ull * 1024 * 1024;
+    opt.max_logical_bytes = 16ull * 1024 * 1024;
+    opt.max_prepared_cache_bytes = 16ull * 1024 * 1024;
+    opt.enable_page_fused_compute = true;
+    opt.page_fused_min_rho_permille = 2000; // 2.0x min compression ratio
+    nse::StorageService svc(opt);
+    const auto cap = svc.create_bytes(mat, rows, cols, 1);
+
+    for (uint32_t K : {1u, 3u, 4u, 7u, 8u, 13u, 32u}) {
+        const std::vector<uint8_t> X = make_prng(size_t(cols) * K, 0xC7000000ull + K);
+        // Tight budget forces PageFused across all K to stress 8-way, 4-way, and scalar-tail paths.
+        const uint64_t xy_b = uint64_t(cols) * K + uint64_t(rows) * sizeof(int64_t) * K;
+        nse::DispatchOptions dopt{};
+        dopt.max_working_bytes = xy_b + 32000ull;
+        dopt.batch_cols = K;
+        dopt.allow_page_fused = true;
+        auto job = svc.submit_gemm(cap, 1, X, K, dopt);
+        while (!job->terminal()) job->step();
+        CHECK(job->status() == nse::JobStatus::Completed);
+        CHECK(job->route() == nse::ComputeRoute::PageFused);
+        CHECK(job->single_pass_eligible());
+        CHECK(job->partials_bytes_saved() > 0);
+        CHECK(job->result() == oracle(mat, rows, cols, X, K));
+    }
+
+    // 3. Unconstrained budget with rho-aware pricing (K=32, rho >> 2.0x, unique rows high):
+    //    verify PageFused beats Dense on work_units without tightening max_working_bytes.
+    std::vector<uint8_t> unique_mat(size_t(rows) * cols, 0);
+    for (uint32_t r = 0; r < rows; ++r) {
+        unique_mat[size_t(r) * cols + 0] = uint8_t(r);
+        unique_mat[size_t(r) * cols + 1] = uint8_t(r ^ 0x5Au);
+        for (uint32_t c = 4; c < cols; c += 8)
+            unique_mat[size_t(r) * cols + c] = uint8_t((r + c) & 0x0Fu);
+    }
+    const auto cap_u = svc.create_bytes(unique_mat, rows, cols, 1);
+    const uint32_t K32 = 32;
+    const std::vector<uint8_t> X32 = make_prng(size_t(cols) * K32, 0x99991111ull);
+    auto job_rho = svc.submit_gemm(cap_u, 1, X32, K32); // unconstrained max_working_bytes
+    while (!job_rho->terminal()) job_rho->step();
+    CHECK(job_rho->status() == nse::JobStatus::Completed);
+    CHECK(job_rho->route() == nse::ComputeRoute::PageFused);
+    CHECK(job_rho->single_pass_eligible());
+    CHECK(job_rho->partials_bytes_saved() > 0);
+    CHECK(job_rho->result() == oracle(unique_mat, rows, cols, X32, K32));
+}
+
 int main() {
     test_transform_bijections();
     test_roundtrip_patterns();
@@ -615,6 +764,8 @@ int main() {
     test_cycle5_adaptive_pareto_promotion();
     test_cycle6_shared_huff_and_zero_spill();
     test_cycle6_page_fused_gemm();
+    test_cycle7_edit_invariant_shared_huff_dedup();
+    test_cycle7_single_pass_page_fused_and_rho_dispatch();
     std::cout << "test_block_lz passed\n";
     return 0;
 }

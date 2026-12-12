@@ -62,6 +62,12 @@ struct StorageOptions {
     // tight working-set budgets stream 4 KiB tile decodes directly into INT64
     // GEMM accumulation without O(M*N) dense materialization.
     bool enable_page_fused_compute=false;
+    // Phase B.7: max sampled bit-cost overhead (permille, 0..1000) for reusing a
+    // pooled BLSH shared Huffman model across objects when enable_page_cow_dedup is true.
+    // Default 10 (1.0%); 0 disables pooled BLSH reuse.
+    uint32_t blsh_reuse_tolerance_permille=10;
+    // Phase C.6: opt-in rho-aware PageFused pricing threshold (permille, 0 = disabled).
+    uint32_t page_fused_min_rho_permille=0;
 };
 enum class JobStatus { Queued, Prepared, Computed, Completed, Cancelled, Failed };
 namespace storage_detail { struct Control;struct Job; }
@@ -84,6 +90,8 @@ public:
     const std::string& error() const noexcept;
     ComputeRoute route() const;
     uint64_t working_bytes() const;
+    bool single_pass_eligible() const;
+    uint64_t partials_bytes_saved() const;
     uint64_t content_version() const noexcept;
     bool reused_preparation() const noexcept;
     uint32_t batch_cols() const noexcept;

@@ -235,7 +235,9 @@ void run_page_fused_bench(const std::string& path,const std::vector<uint8_t>& by
              <<" dense_hot_ms="<<std::fixed<<std::setprecision(4)<<dense_hot_ms
              <<" pf_route="<<nse::compute_route_name(jp2->route())
              <<" pf_wb_B="<<pf_wb<<" pf_mat_wb_B="<<pf_mat_wb
-             <<" pf_hot_ms="<<pf_hot_ms<<"\n";
+             <<" pf_hot_ms="<<pf_hot_ms
+             <<" single_pass="<<(jp2->single_pass_eligible()?1:0)
+             <<" partials_saved_B="<<jp2->partials_bytes_saved()<<"\n";
 }
 
 int main(int argc,char** argv){

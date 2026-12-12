@@ -10,6 +10,10 @@ struct DispatchOptions {
     // Opt-in Phase C.5 fused 4 KiB tile-decode + batched GEMM route.
     // Default false preserves exact 3-route estimates/budgets for legacy callers.
     bool allow_page_fused=false;
+    // Opt-in Phase C.6 rho-aware PageFused pricing threshold in permille
+    // (e.g., 1500 = 1.5x compression ratio logical_bytes / compressed_bytes).
+    // Default 0 disables rho-aware pricing and preserves exact Phase C.5 behavior.
+    uint32_t page_fused_min_rho_permille=0;
 };
 struct RouteEstimate {
     ComputeRoute route;
@@ -54,9 +58,9 @@ inline uint64_t direct_work(const DirectStats& s,uint32_t batch_cols=1){
 // a full dense buffer is allocated ONLY if ComputeRoute::Dense is selected.
 class PreparedDispatch {
     ComputeRoute route_=ComputeRoute::Dense;
-    uint32_t rows_=0,cols_=0,unique_rows_=0;
-    uint64_t working_bytes_=0;
-    bool materialized_dense_=false;
+    uint32_t rows_=0,cols_=0,unique_rows_=0,batch_cols_=1;
+    uint64_t working_bytes_=0,page_count_=0,compressed_bytes_=0,partials_bytes_saved_=0;
+    bool materialized_dense_=false,single_pass_eligible_=false;
     std::vector<RouteEstimate> estimates_;
     std::unique_ptr<PreparedMatvec> direct_;
     std::unique_ptr<PackedMatrix> fused_packed_;
@@ -70,12 +74,18 @@ public:
     PreparedDispatch& operator=(PreparedDispatch&& other) noexcept{
         if(this!=&other){
             route_=other.route_;rows_=other.rows_;cols_=other.cols_;unique_rows_=other.unique_rows_;
-            working_bytes_=other.working_bytes_;materialized_dense_=other.materialized_dense_;
+            batch_cols_=other.batch_cols_;working_bytes_=other.working_bytes_;
+            page_count_=other.page_count_;compressed_bytes_=other.compressed_bytes_;
+            partials_bytes_saved_=other.partials_bytes_saved_;
+            materialized_dense_=other.materialized_dense_;
+            single_pass_eligible_=other.single_pass_eligible_;
             estimates_=std::move(other.estimates_);direct_=std::move(other.direct_);
             fused_packed_=std::move(other.fused_packed_);
             values_=std::move(other.values_);row_ids_=std::move(other.row_ids_);
-            other.rows_=0;other.cols_=0;other.unique_rows_=0;other.working_bytes_=0;
-            other.materialized_dense_=false;
+            other.rows_=0;other.cols_=0;other.unique_rows_=0;other.batch_cols_=1;
+            other.working_bytes_=0;other.page_count_=0;other.compressed_bytes_=0;
+            other.partials_bytes_saved_=0;other.materialized_dense_=false;
+            other.single_pass_eligible_=false;
         }
         return *this;
     }
@@ -162,21 +172,32 @@ public:
                             multiply(multiply(unique,sizeof(int64_t)),K),x_bytes,y_bytes})
             dictionary_bytes=add(dictionary_bytes,bytes);
 
-        PreparedDispatch out;out.rows_=rows;out.cols_=cols;
+        uint64_t compressed_bytes=owned.payload.size();
+        compressed_bytes=add(compressed_bytes,multiply(owned.models.size(),sizeof(Model)));
+        compressed_bytes=add(compressed_bytes,owned.types.size());
+        compressed_bytes=add(compressed_bytes,multiply(owned.pages.size(),sizeof(PackedPage)));
+        PreparedDispatch out;out.rows_=rows;out.cols_=cols;out.batch_cols_=K;
+        out.page_count_=allocation.page_count;out.compressed_bytes_=compressed_bytes;
+        out.single_pass_eligible_=is_single_pass_page_contained(rows,cols);
         out.estimates_={
             {ComputeRoute::Direct,direct_bytes,dispatch_detail::direct_work(work,K),false},
             {ComputeRoute::Dictionary,dictionary_bytes,multiply(add(dictionary_values,rows),K),false},
             {ComputeRoute::Dense,dense_bytes,multiply(add(allocation.logical_bytes,rows),K),false}
         };
         if(options.allow_page_fused){
-            uint64_t compressed_bytes=owned.payload.size();
-            compressed_bytes=add(compressed_bytes,multiply(owned.models.size(),sizeof(Model)));
-            compressed_bytes=add(compressed_bytes,owned.types.size());
-            compressed_bytes=add(compressed_bytes,multiply(owned.pages.size(),sizeof(PackedPage)));
             // Same resident-memory basis as Direct (ephemeral 16 KiB tile+scratch
             // lives on stack/SMEM, not resident VRAM); zero DirectPlan overhead.
             const uint64_t pf_bytes=add(compressed_bytes,add(add(x_bytes,y_bytes),records));
-            const uint64_t pf_work=add(allocation.logical_bytes,multiply(allocation.logical_bytes,K));
+            bool rho_ok=false;
+            if(options.page_fused_min_rho_permille>0&&compressed_bytes>0){
+                const uint64_t lhs_q=allocation.logical_bytes/compressed_bytes;
+                const uint64_t lhs_r=allocation.logical_bytes%compressed_bytes;
+                const uint64_t min_q=uint64_t(options.page_fused_min_rho_permille)/1000ull;
+                const uint64_t min_r=uint64_t(options.page_fused_min_rho_permille)%1000ull;
+                rho_ok=(lhs_q>min_q)||(lhs_q==min_q&&lhs_r*1000ull>=min_r*compressed_bytes);
+            }
+            const uint64_t pf_decode_cost=rho_ok?compressed_bytes:allocation.logical_bytes;
+            const uint64_t pf_work=add(pf_decode_cost,multiply(allocation.logical_bytes,K));
             out.estimates_.push_back({ComputeRoute::PageFused,pf_bytes,pf_work,false});
         }
         const RouteEstimate* best=nullptr;
@@ -193,6 +214,11 @@ public:
         if(out.route_==ComputeRoute::Direct){
             out.direct_=std::move(direct);
         }else if(out.route_==ComputeRoute::PageFused){
+            if(out.single_pass_eligible_){
+                out.partials_bytes_saved_=add(
+                    multiply(multiply(partial_slots(rows,allocation.page_count),sizeof(int64_t)),K),
+                    allocation.page_count);
+            }
             out.fused_packed_=std::make_unique<PackedMatrix>(std::move(owned));
         }else if(out.route_==ComputeRoute::Dense){
             // Materialize dense matrix ONLY when Dense is actually selected,
@@ -219,6 +245,9 @@ public:
     uint32_t rows() const noexcept{return rows_;}
     uint32_t cols() const noexcept{return cols_;}
     bool materialized_dense() const noexcept{return materialized_dense_;}
+    bool single_pass_eligible() const noexcept{return single_pass_eligible_;}
+    uint64_t partials_bytes_saved() const noexcept{return partials_bytes_saved_;}
+    uint64_t compressed_bytes() const noexcept{return compressed_bytes_;}
     std::vector<int64_t> matvec(const std::vector<uint8_t>& x) const{
         if(!rows_||!cols_||x.size()!=cols_)throw std::invalid_argument("invalid dispatch input or moved-from object");
         if(route_==ComputeRoute::Direct)return direct_->matvec(x);
@@ -237,10 +266,19 @@ public:
                     const uint64_t row_start=r*cols_;
                     const uint64_t lo=row_start>a.address?row_start:a.address;
                     const uint64_t hi=(row_start+cols_)<end?(row_start+cols_):end;
-                    int64_t acc=output[size_t(r)];
-                    for(uint64_t pos=lo;pos<hi;++pos)
-                        acc+=int64_t(signed_byte(tile[pos-a.address]))*signed_byte(x[size_t(pos-row_start)]);
-                    output[size_t(r)]=acc;
+                    const uint8_t* tptr=tile+(lo-a.address);
+                    const uint8_t* xptr=x.data()+size_t(lo-row_start);
+                    const size_t seg_len=size_t(hi-lo);
+                    int64_t a0=single_pass_eligible_?0:output[size_t(r)],a1=0,a2=0,a3=0;
+                    size_t i=0;
+                    for(;i+4<=seg_len;i+=4){
+                        a0+=int64_t(signed_byte(tptr[i]))*signed_byte(xptr[i]);
+                        a1+=int64_t(signed_byte(tptr[i+1]))*signed_byte(xptr[i+1]);
+                        a2+=int64_t(signed_byte(tptr[i+2]))*signed_byte(xptr[i+2]);
+                        a3+=int64_t(signed_byte(tptr[i+3]))*signed_byte(xptr[i+3]);
+                    }
+                    for(;i<seg_len;++i)a0+=int64_t(signed_byte(tptr[i]))*signed_byte(xptr[i]);
+                    output[size_t(r)]=a0+a1+a2+a3;
                 }
             }
             return output;
@@ -286,11 +324,50 @@ public:
                     const uint64_t row_start=r*cols_;
                     const uint64_t lo=row_start>a.address?row_start:a.address;
                     const uint64_t hi=(row_start+cols_)<end?(row_start+cols_):end;
+                    const uint8_t* tptr=tile+(lo-a.address);
+                    const size_t seg_len=size_t(hi-lo);
+                    const size_t c0=size_t(lo-row_start);
                     int64_t* yrow=output.data()+size_t(r)*K;
-                    for(uint64_t pos=lo;pos<hi;++pos){
-                        const int64_t av=signed_byte(tile[pos-a.address]);
-                        const uint8_t* xrow=X.data()+size_t(pos-row_start)*K;
-                        for(uint32_t k=0;k<K;++k)yrow[k]+=av*signed_byte(xrow[k]);
+                    uint32_t k0=0;
+                    for(;k0+8<=K;k0+=8){
+                        int64_t a0=single_pass_eligible_?0:yrow[k0];
+                        int64_t a1=single_pass_eligible_?0:yrow[k0+1];
+                        int64_t a2=single_pass_eligible_?0:yrow[k0+2];
+                        int64_t a3=single_pass_eligible_?0:yrow[k0+3];
+                        int64_t a4=single_pass_eligible_?0:yrow[k0+4];
+                        int64_t a5=single_pass_eligible_?0:yrow[k0+5];
+                        int64_t a6=single_pass_eligible_?0:yrow[k0+6];
+                        int64_t a7=single_pass_eligible_?0:yrow[k0+7];
+                        const uint8_t* xr=X.data()+c0*size_t(K)+k0;
+                        for(size_t i=0;i<seg_len;++i,xr+=K){
+                            const int64_t av=signed_byte(tptr[i]);
+                            a0+=av*signed_byte(xr[0]);a1+=av*signed_byte(xr[1]);
+                            a2+=av*signed_byte(xr[2]);a3+=av*signed_byte(xr[3]);
+                            a4+=av*signed_byte(xr[4]);a5+=av*signed_byte(xr[5]);
+                            a6+=av*signed_byte(xr[6]);a7+=av*signed_byte(xr[7]);
+                        }
+                        yrow[k0]=a0;yrow[k0+1]=a1;yrow[k0+2]=a2;yrow[k0+3]=a3;
+                        yrow[k0+4]=a4;yrow[k0+5]=a5;yrow[k0+6]=a6;yrow[k0+7]=a7;
+                    }
+                    for(;k0+4<=K;k0+=4){
+                        int64_t a0=single_pass_eligible_?0:yrow[k0];
+                        int64_t a1=single_pass_eligible_?0:yrow[k0+1];
+                        int64_t a2=single_pass_eligible_?0:yrow[k0+2];
+                        int64_t a3=single_pass_eligible_?0:yrow[k0+3];
+                        const uint8_t* xr=X.data()+c0*size_t(K)+k0;
+                        for(size_t i=0;i<seg_len;++i,xr+=K){
+                            const int64_t av=signed_byte(tptr[i]);
+                            a0+=av*signed_byte(xr[0]);a1+=av*signed_byte(xr[1]);
+                            a2+=av*signed_byte(xr[2]);a3+=av*signed_byte(xr[3]);
+                        }
+                        yrow[k0]=a0;yrow[k0+1]=a1;yrow[k0+2]=a2;yrow[k0+3]=a3;
+                    }
+                    for(;k0<K;++k0){
+                        int64_t a0=single_pass_eligible_?0:yrow[k0];
+                        const uint8_t* xr=X.data()+c0*size_t(K)+k0;
+                        for(size_t i=0;i<seg_len;++i,xr+=K)
+                            a0+=int64_t(signed_byte(tptr[i]))*signed_byte(xr[0]);
+                        yrow[k0]=a0;
                     }
                 }
             }
