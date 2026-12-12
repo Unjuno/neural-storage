@@ -26,6 +26,237 @@ __device__ uint32_t block_crc(const uint8_t* tile,uint32_t n,uint32_t* parts){
     }
     return parts[0];
 }
+// Phase C.7: Zero-extra-SMEM 128-thread cooperative canonical Huffman LUT builder.
+// Places 316 B HuffCanonMeta transiently inside dead tile[0..319] before tile output.
+struct HuffCanonMeta {
+    uint16_t first_code_11[block_lz_detail::kHuffMaxBits + 1u];
+    uint16_t limit_11[block_lz_detail::kHuffMaxBits + 1u];
+    uint8_t first_rank[block_lz_detail::kHuffMaxBits + 1u];
+    uint8_t sym_by_rank[256];
+};
+static_assert(sizeof(HuffCanonMeta) <= kPageSize, "HuffCanonMeta fits in dead tile buffer");
+
+__device__ bool huff_build_lut_coop(const uint8_t len[256], uint16_t* lut, uint8_t* dead_tile, int& ok) {
+    HuffCanonMeta* meta = reinterpret_cast<HuffCanonMeta*>(dead_tile);
+    if (threadIdx.x == 0) {
+        uint32_t bl_count[block_lz_detail::kHuffMaxBits + 1u];
+        for (uint32_t b = 0; b <= block_lz_detail::kHuffMaxBits; ++b) bl_count[b] = 0;
+        uint32_t kraft = 0, used = 0;
+        bool valid = true;
+        for (uint32_t s = 0; s < 256u; ++s) {
+            if (!len[s]) continue;
+            if (len[s] > block_lz_detail::kHuffMaxBits) { valid = false; break; }
+            ++bl_count[len[s]];
+            kraft += (1u << (block_lz_detail::kHuffMaxBits - len[s]));
+            ++used;
+        }
+        if (!valid || used < 2u || kraft != block_lz_detail::kHuffLutSize) {
+            ok = 0;
+        } else {
+            uint32_t code_val = 0, rank = 0;
+            uint8_t write_rank[block_lz_detail::kHuffMaxBits + 1u];
+            meta->first_code_11[0] = 0;
+            meta->limit_11[0] = 0;
+            meta->first_rank[0] = 0;
+            write_rank[0] = 0;
+            for (uint32_t b = 1u; b <= block_lz_detail::kHuffMaxBits; ++b) {
+                code_val = (code_val + bl_count[b - 1u]) << 1;
+                const uint32_t shift = block_lz_detail::kHuffMaxBits - b;
+                meta->first_code_11[b] = uint16_t(code_val << shift);
+                meta->limit_11[b] = uint16_t((code_val + bl_count[b]) << shift);
+                meta->first_rank[b] = uint8_t(rank);
+                write_rank[b] = uint8_t(rank);
+                rank += bl_count[b];
+            }
+            for (uint32_t s = 0; s < 256u; ++s) {
+                const uint32_t l = len[s];
+                if (l) meta->sym_by_rank[write_rank[l]++] = uint8_t(s);
+            }
+            ok = 1;
+        }
+    }
+    __syncthreads();
+    if (!ok) return false;
+    for (uint32_t idx = threadIdx.x; idx < block_lz_detail::kHuffLutSize; idx += Threads) {
+        const uint32_t code11 = __brev(idx) >> (32u - block_lz_detail::kHuffMaxBits);
+        uint32_t b = 1u;
+        while (b < block_lz_detail::kHuffMaxBits && code11 >= meta->limit_11[b]) ++b;
+        const uint32_t offset = (code11 - meta->first_code_11[b]) >> (block_lz_detail::kHuffMaxBits - b);
+        const uint8_t sym = meta->sym_by_rank[meta->first_rank[b] + offset];
+        lut[idx] = uint16_t((uint32_t(sym) << 4) | b);
+    }
+    __syncthreads();
+    return true;
+}
+
+// Phase C.7: 128-thread cooperative inverse byte transform (all 8 non-identity transforms).
+// Uses stage_8k[kPageSize .. kPageSize + Threads - 1] transiently for chunk prefix sums (0 extra SMEM).
+__device__ void invert_transform_coop(uint8_t tid, const uint8_t* src, uint8_t* dst, uint32_t n, uint8_t* chunk_sums) {
+    if (tid == kBlockTransformIdentity) {
+        for (uint32_t i = threadIdx.x; i < n; i += Threads) dst[i] = src[i];
+        __syncthreads();
+        return;
+    }
+    if (tid == kBlockTransformShuffle2 || tid == kBlockTransformShuffle4 || tid == kBlockTransformShuffle8) {
+        const uint32_t s = tid == kBlockTransformShuffle2 ? 2u : (tid == kBlockTransformShuffle4 ? 4u : 8u);
+        const uint32_t m = n / s;
+        const uint32_t ms = m * s;
+        for (uint32_t idx = threadIdx.x; idx < n; idx += Threads) {
+            if (idx < ms) {
+                const uint32_t r = idx / m;
+                const uint32_t k = idx - r * m;
+                dst[k * s + r] = src[idx];
+            } else {
+                dst[idx] = src[idx];
+            }
+        }
+        __syncthreads();
+        return;
+    }
+    if (tid == kBlockTransformZigZagBitplane8) {
+        const uint32_t m = n / 8u;
+        const uint32_t ms = m * 8u;
+        for (uint32_t idx = threadIdx.x; idx < n; idx += Threads) {
+            if (idx < ms) {
+                const uint32_t k = idx >> 3;
+                const uint32_t j = idx & 7u;
+                uint8_t z = 0;
+                for (uint32_t bp = 0; bp < 8u; ++bp)
+                    z |= uint8_t(((src[bp * m + k] >> j) & 1u) << (7u - bp));
+                dst[idx] = block_lz_detail::zigzag_decode_u8(z);
+            } else {
+                dst[idx] = block_lz_detail::zigzag_decode_u8(src[idx]);
+            }
+        }
+        __syncthreads();
+        return;
+    }
+    // Delta1 and Shuffle{2,4,8}Delta: 3-phase 128-thread parallel prefix sum + optional scatter.
+    const uint32_t chunk = (n + Threads - 1u) / Threads;
+    const uint32_t start = threadIdx.x * chunk;
+    const uint32_t end = (start + chunk) < n ? (start + chunk) : n;
+    uint8_t local_sum = 0;
+    for (uint32_t i = start; i < end; ++i) local_sum = uint8_t(local_sum + src[i]);
+    chunk_sums[threadIdx.x] = local_sum;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        uint8_t running = 0;
+        for (uint32_t t = 0; t < Threads; ++t) {
+            const uint8_t v = chunk_sums[t];
+            chunk_sums[t] = running;
+            running = uint8_t(running + v);
+        }
+    }
+    __syncthreads();
+    uint8_t acc = chunk_sums[threadIdx.x];
+    if (tid == kBlockTransformDelta1) {
+        for (uint32_t i = start; i < end; ++i) {
+            acc = uint8_t(acc + src[i]);
+            dst[i] = acc;
+        }
+    } else {
+        const uint32_t s = tid == kBlockTransformShuffle2Delta ? 2u : (tid == kBlockTransformShuffle4Delta ? 4u : 8u);
+        const uint32_t m = n / s;
+        const uint32_t ms = m * s;
+        for (uint32_t i = start; i < end; ++i) {
+            acc = uint8_t(acc + src[i]);
+            if (i < ms) {
+                const uint32_t r = i / m;
+                const uint32_t k = i - r * m;
+                dst[k * s + r] = acc;
+            } else {
+                dst[i] = acc;
+            }
+        }
+    }
+    __syncthreads();
+}
+
+// Phase C.7: 128-thread cooperative BlockLZ page decoder (0 extra SMEM).
+// Parallelizes canonical Huffman LUT construction and inverse byte transforms
+// across all 128 CTA threads while keeping bitstream/LZ77 sequential in thread 0.
+__device__ bool load_tile_block_lz_coop(const TileAccess& a, uint8_t* tile, BlockLzDecodeScratch* scratch, int& ok) {
+    const uint8_t* in = a.payload;
+    const PageMeta meta = a.meta;
+    const uint32_t n = a.length;
+    uint16_t* lut = scratch->huff_lut;
+    uint8_t* stage_8k = scratch->stage;
+    if (!n || n > kPageSize || meta.size < 2u || meta.size >= n || !in) return false;
+    const uint8_t hdr = in[0];
+    const bool use_huff = (hdr & kBlockFlagHuffman) != 0u;
+    const bool no_lz = (hdr & kBlockFlagNoLz) != 0u;
+    const bool split_lz = (hdr & kBlockFlagSplitLz) != 0u;
+    const uint8_t tid = uint8_t(hdr & kBlockTransformMask);
+    if (tid >= kBlockTransformCount || (!use_huff && (no_lz || split_lz))) return false;
+
+    if (!use_huff) {
+        if (threadIdx.x == 0) {
+            ok = block_lz_detail::lz_decompress_stream(
+                     in + 1, meta.size - 1u, tid == kBlockTransformIdentity ? tile : stage_8k, n) ? 1 : 0;
+        }
+        __syncthreads();
+        if (!ok) return false;
+        if (tid != kBlockTransformIdentity) invert_transform_coop(tid, stage_8k, tile, n, stage_8k + kPageSize);
+        return true;
+    }
+
+    if (no_lz) {
+        uint8_t* len_buf = stage_8k + kPageSize;
+        uint32_t hdr_bytes = 0;
+        if (threadIdx.x == 0) {
+            if (split_lz) {
+                ok = block_lz_detail::unpack_shared_huff_table(a.model, 0u, len_buf) ? 1 : 0;
+            } else {
+                ok = block_lz_detail::huff_parse_local_lengths(in + 1, meta.size - 1u, len_buf, hdr_bytes) ? 1 : 0;
+                len_buf[256] = uint8_t(hdr_bytes & 0xFFu);
+                len_buf[257] = uint8_t((hdr_bytes >> 8) & 0xFFu);
+            }
+        }
+        __syncthreads();
+        if (!ok) return false;
+        if (!huff_build_lut_coop(len_buf, lut, tile, ok)) return false;
+        if (threadIdx.x == 0) {
+            const uint32_t off = split_lz ? 1u : (1u + (uint32_t(len_buf[256]) | (uint32_t(len_buf[257]) << 8)));
+            ok = block_lz_detail::huff_decompress_with_lut(
+                     in + off, meta.size - off, tid == kBlockTransformIdentity ? tile : stage_8k, n, lut) ? 1 : 0;
+        }
+        __syncthreads();
+        if (!ok) return false;
+        if (tid != kBlockTransformIdentity) invert_transform_coop(tid, stage_8k, tile, n, stage_8k + kPageSize);
+        return true;
+    }
+
+    // For 3-stream split-LZ, 2-stream split-LZ, and unified LZ+Huff, thread 0 decodes
+    // into stage_8k/tile and all 128 threads cooperatively run invert_transform_coop.
+    if (threadIdx.x == 0) {
+        if (tid == kBlockTransformIdentity) {
+            ok = decode_block_lz_body_scratch(in, meta, tile, n, lut, stage_8k, a.model) ? 1 : 0;
+        } else {
+            // Decode with identity header override would mutate const in, so decode into tile
+            // when identity, or decode full body via thread 0 and parallelize transform when
+            // split3/legacy/unified paths are active.
+            PageMeta id_meta = meta;
+            if (!split_lz) {
+                if (meta.size < 4u) { ok = 0; }
+                else {
+                    const uint32_t lz_len = uint32_t(in[1]) | (uint32_t(in[2]) << 8);
+                    ok = (lz_len && lz_len < n &&
+                          block_lz_detail::huff_decompress_stream_lut(in + 3, meta.size - 3u, stage_8k + kPageSize, lz_len, lut) &&
+                          block_lz_detail::lz_decompress_stream(stage_8k + kPageSize, lz_len, stage_8k, n)) ? 1 : 0;
+                }
+            } else {
+                ok = decode_block_lz_body_scratch(in, id_meta, tile, n, lut, stage_8k, a.model) ? 1 : 0;
+            }
+        }
+    }
+    __syncthreads();
+    if (!ok) return false;
+    if (tid != kBlockTransformIdentity && !split_lz) {
+        invert_transform_coop(tid, stage_8k, tile, n, stage_8k + kPageSize);
+    }
+    return true;
+}
+
 // All lanes enter and leave together. Structural decoding and CRC checking
 // are separated, but no consumer sees the tile until both have passed.
 __device__ bool load_tile(PackedView v,uint64_t page,uint8_t* tile,TileAccess& a,int& ok,
@@ -45,7 +276,8 @@ __device__ bool load_tile(PackedView v,uint64_t page,uint8_t* tile,TileAccess& a
         __syncthreads();
         if(threadIdx.x==0)ok=apply_coordinate_residual(a.payload,a.meta,tile,a.length)?1:0;
     }else if(a.type==kBlockLzModel){
-        if(threadIdx.x==0)ok=decode_block_lz_body(a.payload,a.meta,tile,a.length,blz_scratch,a.model)?1:0;
+        const bool blz_ok=load_tile_block_lz_coop(a,tile,blz_scratch,ok);
+        if(threadIdx.x==0)ok=blz_ok?1:0;
     }else if(threadIdx.x==0)ok=decode_page_body(*a.model,a.payload,a.meta,tile,a.length)?1:0;
     __syncthreads();
     const bool decoded=ok!=0;
@@ -88,11 +320,9 @@ __global__ void unpack_kernel(PackedView v,uint8_t* dense,uint8_t* status){
     __shared__ uint8_t tile[kPageSize];
     __shared__ TileAccess access;
     __shared__ int ok;
-    __shared__ PageHead heads[kBits];
-    __shared__ uint32_t crc_parts[kCrcLanes];
-    __shared__ BlockLzDecodeScratch blz_scratch;
+    __shared__ DecodeScratchUnion scratch;
     for(uint64_t p=blockIdx.x;p<v.page_count;p+=gridDim.x){
-        const bool valid=load_tile(v,p,tile,access,ok,heads,crc_parts,&blz_scratch);
+        const bool valid=load_tile(v,p,tile,access,ok,scratch.heads,scratch.crc_parts,&scratch.blz_scratch);
         if(valid)for(uint32_t i=threadIdx.x;i<access.length;i+=Threads)dense[access.address+i]=tile[i];
         if(threadIdx.x==0)status[p]=valid?1:0;
         __syncthreads();
@@ -116,12 +346,10 @@ __global__ void page_shared_kernel(PackedView v,const uint8_t* x,uint32_t cols,
     __shared__ uint8_t tile[kPageSize];
     __shared__ TileAccess access;
     __shared__ int ok;
-    __shared__ PageHead heads[kBits];
-    __shared__ uint32_t crc_parts[kCrcLanes];
-    __shared__ BlockLzDecodeScratch blz_scratch;
+    __shared__ DecodeScratchUnion scratch;
     const uint32_t lane=threadIdx.x%32,warp=threadIdx.x/32;
     for(uint64_t p=blockIdx.x;p<v.page_count;p+=gridDim.x){
-        const bool valid=load_tile(v,p,tile,access,ok,heads,crc_parts,&blz_scratch);
+        const bool valid=load_tile(v,p,tile,access,ok,scratch.heads,scratch.crc_parts,&scratch.blz_scratch);
         if(valid){
             const uint64_t end=access.address+access.length,last=(end-1)/cols;
             for(uint64_t row=access.address/cols+warp;row<=last;row+=kPageComputeWarps){
