@@ -3,12 +3,12 @@
   "batch_cols": 16,
   "hot_iters": 100,
   "results": [
-    {"dataset": "bf16_dense_mantissa_heldout", "route": "BytePlane", "rows": 256, "cols": 256, "cache_bytes": 72016, "auto_cold_ms": 38.5123, "auto_hot_ms": 0.3270, "dense_cold_ms": 16.8902, "dense_hot_ms": 1.1175, "hot_speedup": 3.4170, "breakeven_calls": 28, "cache_hits": 100, "hot_calls": 100},
-    {"dataset": "bf16_structured_heldout", "route": "ExactLowRank", "rows": 256, "cols": 256, "cache_bytes": 51904, "auto_cold_ms": 29.6712, "auto_hot_ms": 0.0161, "dense_cold_ms": 14.4443, "dense_hot_ms": 1.0098, "hot_speedup": 62.5643, "breakeven_calls": 16, "cache_hits": 100, "hot_calls": 100},
-    {"dataset": "int32_structured_heldout", "route": "SparseCSR", "rows": 256, "cols": 256, "cache_bytes": 50412, "auto_cold_ms": 18.2000, "auto_hot_ms": 0.0546, "dense_cold_ms": 11.9559, "dense_hot_ms": 1.0316, "hot_speedup": 18.8976, "breakeven_calls": 7, "cache_hits": 100, "hot_calls": 100},
-    {"dataset": "nn_lora_r4_out3_heldout", "route": "ExactLowRank", "rows": 256, "cols": 256, "cache_bytes": 46086, "auto_cold_ms": 32.6337, "auto_hot_ms": 0.0824, "dense_cold_ms": 8.3337, "dense_hot_ms": 1.0926, "hot_speedup": 13.2526, "breakeven_calls": 25, "cache_hits": 100, "hot_calls": 100},
-    {"dataset": "nn_pruned_98_heldout", "route": "SparseCSR", "rows": 256, "cols": 256, "cache_bytes": 44607, "auto_cold_ms": 17.5762, "auto_hot_ms": 0.0467, "dense_cold_ms": 16.0567, "dense_hot_ms": 1.1624, "hot_speedup": 24.8933, "breakeven_calls": 2, "cache_hits": 100, "hot_calls": 100},
-    {"dataset": "random_incompressible_neg", "route": "Dense", "rows": 256, "cols": 256, "cache_bytes": 102640, "auto_cold_ms": 24.5625, "auto_hot_ms": 1.1760, "dense_cold_ms": 7.6822, "dense_hot_ms": 1.1915, "hot_speedup": 1.0131, "breakeven_calls": 1094, "cache_hits": 100, "hot_calls": 100}
+    {"dataset": "bf16_dense_mantissa_heldout", "route": "BytePlane", "rows": 256, "cols": 256, "cache_bytes": 72016, "auto_cold_ms": 19.0088, "auto_hot_ms": 0.1354, "dense_cold_ms": 10.7806, "dense_hot_ms": 0.5243, "hot_speedup": 3.8735, "breakeven_calls": 22, "cache_hits": 100, "hot_calls": 100},
+    {"dataset": "bf16_structured_heldout", "route": "ExactLowRank", "rows": 256, "cols": 256, "cache_bytes": 51904, "auto_cold_ms": 8.7523, "auto_hot_ms": 0.0131, "dense_cold_ms": 4.1220, "dense_hot_ms": 0.2593, "hot_speedup": 19.8625, "breakeven_calls": 19, "cache_hits": 100, "hot_calls": 100},
+    {"dataset": "int32_structured_heldout", "route": "SparseCSR", "rows": 256, "cols": 256, "cache_bytes": 50412, "auto_cold_ms": 12.0025, "auto_hot_ms": 0.0137, "dense_cold_ms": 3.7699, "dense_hot_ms": 0.2681, "hot_speedup": 19.5776, "breakeven_calls": 33, "cache_hits": 100, "hot_calls": 100},
+    {"dataset": "nn_lora_r4_out3_heldout", "route": "ExactLowRank", "rows": 256, "cols": 256, "cache_bytes": 46086, "auto_cold_ms": 8.5382, "auto_hot_ms": 0.0222, "dense_cold_ms": 2.2012, "dense_hot_ms": 0.3220, "hot_speedup": 14.5320, "breakeven_calls": 22, "cache_hits": 100, "hot_calls": 100},
+    {"dataset": "nn_pruned_98_heldout", "route": "SparseCSR", "rows": 256, "cols": 256, "cache_bytes": 44607, "auto_cold_ms": 9.9963, "auto_hot_ms": 0.0284, "dense_cold_ms": 7.7698, "dense_hot_ms": 0.2597, "hot_speedup": 9.1425, "breakeven_calls": 10, "cache_hits": 100, "hot_calls": 100},
+    {"dataset": "random_incompressible_neg", "route": "Dense", "rows": 256, "cols": 256, "cache_bytes": 102640, "auto_cold_ms": 5.8604, "auto_hot_ms": 0.2609, "dense_cold_ms": 2.2132, "dense_hot_ms": 0.3580, "hot_speedup": 1.3721, "breakeven_calls": 38, "cache_hits": 100, "hot_calls": 100}
   ],
   "interleaved_lru": {
     "layers": 4,
@@ -19,37 +19,54 @@
     "lru_cache_bytes": 218939,
     "single_slot_budget_bytes": 73040,
     "lru_cache_entries": 4,
-    "lru_total_ms": 176.2635,
-    "single_slot_total_ms": 8451.8440,
-    "dense_total_ms": 389.6801,
-    "speedup_vs_single_slot": 47.9500,
-    "speedup_vs_dense": 2.2108
+    "lru_total_ms": 39.6887,
+    "single_slot_total_ms": 3459.1833,
+    "dense_total_ms": 249.2773,
+    "speedup_vs_single_slot": 87.1579,
+    "speedup_vs_dense": 6.2808
   },
   "mutable_sparse_updates": [
-    {"dataset": "nn_lora_r4_out3_heldout", "route": "ExactLowRank", "mutations": 4, "mutated_entries_per_write": 328, "incremental_patches": 4, "post_write_hits": 4, "patched_post_write_gemm_ms": 0.0360, "cold_reprepare_gemm_ms": 31.6544, "dense_post_write_gemm_ms": 7.7827, "post_write_speedup_vs_cold": 878.6982, "post_write_speedup_vs_dense": 216.0405},
-    {"dataset": "nn_pruned_98_heldout", "route": "SparseCSR", "mutations": 4, "mutated_entries_per_write": 328, "incremental_patches": 4, "post_write_hits": 4, "patched_post_write_gemm_ms": 0.0442, "cold_reprepare_gemm_ms": 16.5859, "dense_post_write_gemm_ms": 12.4499, "post_write_speedup_vs_cold": 375.5881, "post_write_speedup_vs_dense": 281.9277}
+    {"dataset": "nn_lora_r4_out3_heldout", "route": "ExactLowRank", "mutations": 4, "mutated_entries_per_write": 328, "incremental_patches": 4, "post_write_hits": 4, "patched_post_write_gemm_ms": 0.5412, "cold_reprepare_gemm_ms": 17.7331, "dense_post_write_gemm_ms": 4.2683, "post_write_speedup_vs_cold": 32.7638, "post_write_speedup_vs_dense": 7.8861},
+    {"dataset": "nn_pruned_98_heldout", "route": "SparseCSR", "mutations": 4, "mutated_entries_per_write": 328, "incremental_patches": 4, "post_write_hits": 4, "patched_post_write_gemm_ms": 0.0173, "cold_reprepare_gemm_ms": 5.9520, "dense_post_write_gemm_ms": 4.8025, "post_write_speedup_vs_cold": 344.3689, "post_write_speedup_vs_dense": 277.8644}
   ],
   "mutable_lowrank_updates": [
-    {"dataset": "nn_lora_r4_mutable", "mode": "write_lowrank_delta", "steps": 4, "mutated_entries_per_step": 65536, "patches": 4, "collinear_merges": 3, "post_write_hits": 4, "patched_post_write_gemm_ms": 0.0376, "cold_reprepare_gemm_ms": 36.4748, "dense_post_write_gemm_ms": 6.2660, "post_write_speedup_vs_cold": 969.0038, "post_write_speedup_vs_dense": 166.4648},
-    {"dataset": "nn_lora_r4_mutable", "mode": "plain_write_auto_lowrank", "steps": 4, "mutated_entries_per_step": 65536, "patches": 4, "collinear_merges": 1, "post_write_hits": 4, "patched_post_write_gemm_ms": 0.0434, "cold_reprepare_gemm_ms": 40.8401, "dense_post_write_gemm_ms": 5.5222, "post_write_speedup_vs_cold": 941.2871, "post_write_speedup_vs_dense": 127.2757}
+    {"dataset": "nn_lora_r4_mutable", "mode": "write_lowrank_delta", "steps": 4, "mutated_entries_per_step": 65536, "patches": 4, "collinear_merges": 3, "post_write_hits": 4, "patched_post_write_gemm_ms": 0.0277, "cold_reprepare_gemm_ms": 24.0993, "dense_post_write_gemm_ms": 2.1928, "post_write_speedup_vs_cold": 868.7861, "post_write_speedup_vs_dense": 79.0522},
+    {"dataset": "nn_lora_r4_mutable", "mode": "plain_write_auto_lowrank", "steps": 4, "mutated_entries_per_step": 65536, "patches": 4, "collinear_merges": 1, "post_write_hits": 4, "patched_post_write_gemm_ms": 0.0356, "cold_reprepare_gemm_ms": 18.3565, "dense_post_write_gemm_ms": 4.2548, "post_write_speedup_vs_cold": 515.6235, "post_write_speedup_vs_dense": 119.5145}
   ],
   "sidecar_restart": {
     "layers": 4,
     "saved_plans": 4,
     "loaded_plans": 4,
     "first_call_hits": 4,
-    "sidecar_restart_ms": 18.8094,
-    "cold_restart_ms": 88.9669,
-    "speedup_vs_cold_restart": 4.7299
+    "sidecar_restart_ms": 6.7400,
+    "cold_restart_ms": 61.0914,
+    "speedup_vs_cold_restart": 9.0640
   },
   "qkv_multi_gemm": {
     "projections": 3,
     "iters": 100,
     "hot_cache_hits": 3,
-    "multi_gemm_hot_ms": 0.3138,
-    "separate_submit_hot_ms": 0.3079,
-    "dense_hot_ms": 2.3820,
-    "speedup_vs_separate": 0.9812,
-    "speedup_vs_dense": 7.5898
+    "multi_gemm_hot_ms": 0.1054,
+    "separate_submit_hot_ms": 0.1065,
+    "dense_hot_ms": 1.5880,
+    "speedup_vs_separate": 1.0105,
+    "speedup_vs_dense": 15.0631
+  },
+  "fused_mlp_2layer": {
+    "route_w1": "ExactLowRank",
+    "route_w2": "SparseCSR",
+    "iters": 100,
+    "hot_cache_hits": 2,
+    "fused_mlp_hot_ms": 0.0306,
+    "dense_mlp_hot_ms": 0.7439,
+    "speedup_vs_dense": 24.2800
+  },
+  "shared_vx_multi_gemm": {
+    "projections": 3,
+    "iters": 100,
+    "shared_vx_hits": 2,
+    "multi_gemm_hot_ms": 0.0569,
+    "dense_hot_ms": 0.8223,
+    "speedup_vs_dense": 14.4407
   }
 }
