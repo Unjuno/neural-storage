@@ -212,3 +212,25 @@ python3 tools/phase_d_hybrid_eval.py ./build/nse_gno_hybrid_bench .
 ```
 
 See [Cross-ASID Page Dedup & PreparedGemmInput Reuse report](docs/gno-dedup-input-reuse.md) and [reproducible results](docs/gno-hybrid-results.json).
+
+### Lazy `PreparedGemmInput` Plane Materialization, Shared-Basis `ExactLowRank` `V * X` Cache & K-Tiled `BytePlaneDirect` GEMM (Phase C.2)
+
+`include/nse/gno_cvas.h` refactors `PreparedGemmInput` so `prepare_gemm_input` performs zero prefix-sum work upfront and lazily materializes only the prefix planes actually touched (`full` for `Neural`, stride-2 for `BytePlaneDirect`, stride-4 for `BytePlaneDirect4`, and 0 planes for `ExactLowRankPage`/`SparsePage`/`BlockLz`/`Raw`), while adding a zero-collision shared-basis `ExactLowRank` `V * X` projection cache (`lowrank_vx_cache`, keyed by `(rank, cols, denom, raw_denom, crc32(V))` + exact `V` equality) with `lowrank_vx_hits` / `lowrank_vx_misses` telemetry. `include/nse/gno_hybrid_codec.h` adds compiler-vectorizable `K = 8`-blocked inner accumulation helpers in `BytePlaneDirect` and `BytePlaneDirect4` preserving exact `int32_t`/`int64_t` parity.
+
+```sh
+./build/nse_gno_lazy_prepared_lowrank_tests
+python3 tools/phase_d_hybrid_eval.py ./build/nse_gno_hybrid_bench .
+```
+
+See [Lazy PreparedGemmInput & Shared-Basis LowRank Reuse report](docs/gno-lazy-prepared-lowrank.md) and [reproducible results](docs/gno-hybrid-results.json).
+
+### Dual-Compile Host/CUDA Warp-Cooperative Fused Direct GEMM Kernels & Warp-32 Profiler (Phase C/D)
+
+`include/nse/gno_device_kernels.h` and `cuda/gno_direct_gemm_kernels.cu` add flat-POD device ABI descriptors (`GnoDeviceGemmArgs`, `GnoDeviceLowRankDesc`) and three dual-compile (`NSE_HD`) 32-lane warp-cooperative fused direct GEMM kernels (`gno_warp_byteplane_direct4_gemm`, `gno_warp_lowrank_gemm`, `gno_warp_fused_blocklz_gemm`) that execute the exact same algorithmic code on CUDA warps (guarded under `-DNSE_ENABLE_CUDA=ON` for Issue #1) and in the deterministic Warp-32 / 128B-coalesced HBM / 32-bank shared-memory CPU simulator (`include/nse/gno_warp_sim.h`, `tools/gno_cuda_kernel_sim.cpp`). All three kernels maintain 100% bit-exact `int64_t` parity, **0 B** decompressed global-memory writeback, and `<= 48 KiB` shared memory per block; physical GPU wall-clock execution remains pending Issue #1.
+
+```sh
+./build/nse_gno_warp_kernels_tests
+./build/nse_gno_cuda_kernel_sim . docs/gno-warp-sim-results.json
+```
+
+See [Dual-Compile Host/CUDA Warp-Cooperative Fused Direct GEMM report](docs/gno-cuda-warp-kernels.md) and [Warp-32 simulation results](docs/gno-warp-sim-results.json).
