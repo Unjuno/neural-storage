@@ -828,6 +828,190 @@ QkvMultiGemmResult bench_qkv_multi_gemm(const std::vector<Dataset>& projs, uint3
     };
 }
 
+
+struct FusedMlpBenchResult {
+    std::string route_w1;
+    std::string route_w2;
+    uint32_t iters;
+    uint32_t hot_cache_hits;
+    double fused_mlp_hot_ms;
+    double dense_mlp_hot_ms;
+    double speedup_vs_dense;
+};
+
+FusedMlpBenchResult bench_fused_mlp_2layer(const Dataset& w1, const Dataset& w2, uint32_t k_cols, uint32_t iters) {
+    nse::StorageOptions opt;
+    opt.arena_bytes = 16ull << 20;
+    opt.max_logical_bytes = 16ull << 20;
+    opt.max_prepared_cache_bytes = 16ull << 20;
+
+    std::mt19937 rng(93001u);
+    std::vector<uint8_t> x(size_t(w1.cols) * k_cols);
+    for (auto& b : x) b = uint8_t(rng() & 0xFFu);
+
+    nse::StorageService store(opt);
+    auto cap_w1 = store.create_bytes(w1.bytes, w1.rows, w1.cols, 1);
+    auto cap_w2 = store.create_bytes(w2.bytes, w2.rows, w2.cols, 1);
+    auto warm = store.execute_fused_mlp(cap_w1, cap_w2, 1, x, k_cols, 4, true);
+
+    uint32_t last_hits = 0;
+    auto t0 = Clock::now();
+    for (uint32_t i = 0; i < iters; ++i) {
+        auto res = store.execute_fused_mlp(cap_w1, cap_w2, 1, x, k_cols, 4, true);
+        last_hits = res.cache_hits;
+        if (i == 0 && res.output != warm.output) {
+            throw std::runtime_error("H12a fused_mlp hot parity mismatch");
+        }
+    }
+    const double fused_ms = ms_since(t0) / double(iters);
+
+    nse::StructuredDispatchOptions dense_opt;
+    dense_opt.allow_lowrank = false;
+    dense_opt.allow_sparse = false;
+    dense_opt.allow_byte_plane = false;
+    dense_opt.allow_direct = false;
+    dense_opt.allow_dictionary = false;
+
+    nse::StorageService store_dense(opt);
+    auto dcap_w1 = store_dense.create_bytes(w1.bytes, w1.rows, w1.cols, 1);
+    auto dcap_w2 = store_dense.create_bytes(w2.bytes, w2.rows, w2.cols, 1);
+    auto dwarm = store_dense.execute_fused_mlp(dcap_w1, dcap_w2, 1, x, k_cols, 4, true, dense_opt);
+    if (dwarm.output != warm.output) {
+        throw std::runtime_error("H12a fused_mlp vs dense parity mismatch");
+    }
+    auto t1 = Clock::now();
+    for (uint32_t i = 0; i < iters; ++i) {
+        auto res = store_dense.execute_fused_mlp(dcap_w1, dcap_w2, 1, x, k_cols, 4, true, dense_opt);
+        if (i == 0 && res.output != warm.output) {
+            throw std::runtime_error("H12a fused_mlp dense iter parity mismatch");
+        }
+    }
+    const double dense_ms = ms_since(t1) / double(iters);
+
+    return {
+        route_name(warm.route_w1), route_name(warm.route_w2), iters, last_hits,
+        fused_ms, dense_ms, fused_ms > 0.0 ? dense_ms / fused_ms : 0.0
+    };
+}
+
+struct SharedVxBenchResult {
+    uint32_t projections;
+    uint32_t iters;
+    uint32_t shared_vx_hits;
+    double multi_gemm_hot_ms;
+    double dense_hot_ms;
+    double speedup_vs_dense;
+};
+
+SharedVxBenchResult bench_shared_vx_multi_gemm(uint32_t rows, uint32_t cols, uint32_t k_cols, uint32_t iters) {
+    // 3 ExactLowRank handles sharing the exact same rank-4 right basis V (distinct U, distinct sparse residuals)
+    std::mt19937 rng(94001u);
+    const uint32_t rank = 4;
+    std::vector<int32_t> shared_v(size_t(rank) * cols, 0);
+    for (auto& e : shared_v) e = int32_t(int(rng() % 5) - 2);
+    // Strong orthogonal pivots on first `rank` columns so all 3 skeletons lock onto the exact same V basis
+    for (uint32_t r = 0; r < rank; ++r) {
+        for (uint32_t c = 0; c < rank; ++c) {
+            shared_v[size_t(r) * cols + c] = (r == c) ? int32_t(5 + r) : 0;
+        }
+    }
+
+    std::vector<std::vector<uint8_t>> mats(3, std::vector<uint8_t>(size_t(rows) * cols));
+    for (size_t p = 0; p < 3; ++p) {
+        std::vector<int32_t> u(size_t(rows) * rank, 0);
+        for (uint32_t r = 0; r < rows; ++r) {
+            for (uint32_t c = 0; c < rank; ++c) {
+                if (r < rank) {
+                    u[size_t(r) * rank + c] = (r == c) ? 10 : 0;
+                } else {
+                    u[size_t(r) * rank + c] = int32_t(int(rng() % 5) - 2);
+                }
+            }
+        }
+        for (uint32_t r = 0; r < rows; ++r) {
+            for (uint32_t c = 0; c < cols; ++c) {
+                int32_t acc = 0;
+                for (uint32_t k = 0; k < rank; ++k) acc += u[size_t(r) * rank + k] * shared_v[size_t(k) * cols + c];
+                acc = std::clamp<int32_t>(acc, -128, 127);
+                mats[p][size_t(r) * cols + c] = uint8_t(int8_t(acc));
+            }
+        }
+        // Distinct sparse residuals on rows >= rank so each handle is unique while preserving shared V
+        for (uint32_t t = 0; t < 24; ++t) {
+            const uint32_t r = rank + ((t * 7 + uint32_t(p) * 13) % (rows - rank));
+            const uint32_t c = (t * 11 + uint32_t(p) * 17) % cols;
+            const int32_t cur = int32_t(int8_t(mats[p][size_t(r) * cols + c]));
+            const int32_t delta = (t % 2 == 0) ? 9 : -9;
+            mats[p][size_t(r) * cols + c] = uint8_t(int8_t(std::clamp<int32_t>(cur + delta, -128, 127)));
+        }
+    }
+
+    std::vector<uint8_t> x(size_t(cols) * k_cols);
+    for (auto& b : x) b = uint8_t(rng() & 0xFFu);
+
+    nse::StorageOptions opt;
+    opt.arena_bytes = 16ull << 20;
+    opt.max_logical_bytes = 16ull << 20;
+    opt.max_prepared_cache_bytes = 16ull << 20;
+
+    nse::StorageService store(opt);
+    std::vector<nse::StorageCapability> caps;
+    // Start 3 handles from the same ExactLowRank base, warm plans, then apply distinct sparse residuals
+    // to handles 1 and 2 via H9a incremental patching (preserves shared V basis while making all 3 handles distinct).
+    for (size_t p = 0; p < 3; ++p) caps.push_back(store.create_bytes(mats[0], rows, cols, 1));
+    (void)store.execute_multi_gemm(caps, 1, x, k_cols);
+    for (size_t p = 1; p < 3; ++p) {
+        std::vector<uint8_t> patched = mats[0];
+        for (uint32_t t = 0; t < 24; ++t) {
+            const uint32_t r = rank + ((t * 7 + uint32_t(p) * 13) % (rows - rank));
+            const uint32_t c = (t * 11 + uint32_t(p) * 17) % cols;
+            const int32_t cur = int32_t(int8_t(patched[size_t(r) * cols + c]));
+            const int32_t delta = (t % 2 == 0) ? 9 : -9;
+            patched[size_t(r) * cols + c] = uint8_t(int8_t(std::clamp<int32_t>(cur + delta, -128, 127)));
+        }
+        mats[p] = patched;
+        caps[p] = store.write(caps[p], 1, 0, mats[p]);
+    }
+    auto warm = store.execute_multi_gemm(caps, 1, x, k_cols);
+    if (warm.shared_vx_hits != 2u) {
+        throw std::runtime_error("H12a shared_vx benchmark expected 2/2 shared_vx_hits, got " +
+                                 std::to_string(warm.shared_vx_hits));
+    }
+
+    uint32_t vx_hits = 0;
+    auto t0 = Clock::now();
+    for (uint32_t i = 0; i < iters; ++i) {
+        auto res = store.execute_multi_gemm(caps, 1, x, k_cols);
+        vx_hits = res.shared_vx_hits;
+        if (i == 0 && res.outputs != warm.outputs) {
+            throw std::runtime_error("H12a shared_vx hot parity mismatch");
+        }
+    }
+    const double multi_ms = ms_since(t0) / double(iters);
+
+    nse::StructuredDispatchOptions dense_opt;
+    dense_opt.allow_lowrank = false;
+    dense_opt.allow_sparse = false;
+    dense_opt.allow_byte_plane = false;
+    dense_opt.allow_direct = false;
+    dense_opt.allow_dictionary = false;
+
+    nse::StorageService store_dense(opt);
+    std::vector<nse::StorageCapability> dcaps;
+    for (size_t p = 0; p < 3; ++p) dcaps.push_back(store_dense.create_bytes(mats[p], rows, cols, 1));
+    auto dwarm = store_dense.execute_multi_gemm(dcaps, 1, x, k_cols, dense_opt);
+    if (dwarm.outputs != warm.outputs) {
+        throw std::runtime_error("H12a shared_vx vs dense parity mismatch");
+    }
+    auto t1 = Clock::now();
+    for (uint32_t i = 0; i < iters; ++i) {
+        (void)store_dense.execute_multi_gemm(dcaps, 1, x, k_cols, dense_opt);
+    }
+    const double dense_ms = ms_since(t1) / double(iters);
+
+    return {3, iters, vx_hits, multi_ms, dense_ms, multi_ms > 0.0 ? dense_ms / multi_ms : 0.0};
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -882,6 +1066,10 @@ int main(int argc, char** argv) {
     const auto sidecar_res = bench_sidecar_restart(interleaved_layers, k_cols);
     const std::vector<Dataset> qkv_projs = {datasets[3], datasets[4], datasets[0]}; // ExactLowRank, SparseCSR, BytePlane
     const auto qkv_res = bench_qkv_multi_gemm(qkv_projs, k_cols, hot_iters);
+
+    // H12a 2-layer fused MLP & shared-basis V*X multi-GEMM benchmarks
+    const auto mlp_res = bench_fused_mlp_2layer(datasets[3], datasets[4], k_cols, hot_iters);
+    const auto svx_res = bench_shared_vx_multi_gemm(256, 256, k_cols, hot_iters);
 
     if (json) {
         std::cout << "{\n  \"measurement_type\": \"CPU_MEASURED_SERVICE_END_TO_END\",\n"
@@ -972,6 +1160,21 @@ int main(int argc, char** argv) {
                   << "    \"dense_hot_ms\": " << qkv_res.dense_hot_ms << ",\n"
                   << "    \"speedup_vs_separate\": " << qkv_res.speedup_vs_separate << ",\n"
                   << "    \"speedup_vs_dense\": " << qkv_res.speedup_vs_dense << "\n"
+                  << "  },\n  \"fused_mlp_2layer\": {\n"
+                  << "    \"route_w1\": \"" << mlp_res.route_w1 << "\",\n"
+                  << "    \"route_w2\": \"" << mlp_res.route_w2 << "\",\n"
+                  << "    \"iters\": " << mlp_res.iters << ",\n"
+                  << "    \"hot_cache_hits\": " << mlp_res.hot_cache_hits << ",\n"
+                  << "    \"fused_mlp_hot_ms\": " << mlp_res.fused_mlp_hot_ms << ",\n"
+                  << "    \"dense_mlp_hot_ms\": " << mlp_res.dense_mlp_hot_ms << ",\n"
+                  << "    \"speedup_vs_dense\": " << mlp_res.speedup_vs_dense << "\n"
+                  << "  },\n  \"shared_vx_multi_gemm\": {\n"
+                  << "    \"projections\": " << svx_res.projections << ",\n"
+                  << "    \"iters\": " << svx_res.iters << ",\n"
+                  << "    \"shared_vx_hits\": " << svx_res.shared_vx_hits << ",\n"
+                  << "    \"multi_gemm_hot_ms\": " << svx_res.multi_gemm_hot_ms << ",\n"
+                  << "    \"dense_hot_ms\": " << svx_res.dense_hot_ms << ",\n"
+                  << "    \"speedup_vs_dense\": " << svx_res.speedup_vs_dense << "\n"
                   << "  }\n}\n";
     } else {
         std::cout << "CPU MEASURED StorageService::submit_gemm Amortization (K=" << k_cols
@@ -1059,6 +1262,23 @@ int main(int argc, char** argv) {
                   << std::setprecision(2) << qkv_res.speedup_vs_separate << "x)"
                   << ", vs 3x_dense=" << std::setprecision(4) << qkv_res.dense_hot_ms << " ms ("
                   << std::setprecision(2) << qkv_res.speedup_vs_dense << "x)\n";
+
+        std::cout << "\nCPU MEASURED H12a Zero-Decompression 2-Layer Fused MLP ("
+                  << mlp_res.route_w1 << " -> " << mlp_res.route_w2 << ", iters=" << mlp_res.iters
+                  << ", K=" << k_cols << ")\n"
+                  << std::fixed << std::setprecision(4)
+                  << "  hot_hits=" << mlp_res.hot_cache_hits << "/2"
+                  << ", fused_mlp=" << mlp_res.fused_mlp_hot_ms << " ms"
+                  << " vs dense_mlp=" << mlp_res.dense_mlp_hot_ms << " ms ("
+                  << std::setprecision(2) << mlp_res.speedup_vs_dense << "x)\n";
+
+        std::cout << "\nCPU MEASURED H12a Shared-Basis V*X Multi-GEMM (" << svx_res.projections
+                  << " ExactLowRank projections, iters=" << svx_res.iters << ", K=" << k_cols << ")\n"
+                  << std::fixed << std::setprecision(4)
+                  << "  shared_vx_hits=" << svx_res.shared_vx_hits << "/" << (svx_res.projections - 1)
+                  << ", multi_gemm=" << svx_res.multi_gemm_hot_ms << " ms"
+                  << " vs 3x_dense=" << svx_res.dense_hot_ms << " ms ("
+                  << std::setprecision(2) << svx_res.speedup_vs_dense << "x)\n";
     }
     return 0;
 }
