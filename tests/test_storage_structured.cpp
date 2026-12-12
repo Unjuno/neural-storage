@@ -1627,6 +1627,305 @@ void test_h11a_execute_multi_gemm(){
     std::cout<<"storage structured: H11a execute_multi_gemm shared-input QKV & validation PASS\n";
 }
 
+std::vector<int64_t> fused_mlp_oracle(const std::vector<uint8_t>& w1,uint32_t m1,uint32_t n1,
+                                      const std::vector<uint8_t>& w2,uint32_t m2,
+                                      const std::vector<uint8_t>& x,uint32_t k_cols,
+                                      uint32_t requant_shift,bool apply_relu){
+    const auto h_i64=gemm_oracle(w1,m1,n1,x,k_cols);
+    std::vector<uint8_t> h_u8(h_i64.size());
+    for(size_t i=0;i<h_i64.size();++i){
+        int64_t v=h_i64[i];
+        if(apply_relu&&v<0)v=0;
+        const int64_t q=v>>requant_shift;
+        const int64_t clamped=std::clamp<int64_t>(q,int64_t(-128),int64_t(127));
+        h_u8[i]=static_cast<uint8_t>(static_cast<int8_t>(clamped));
+    }
+    return gemm_oracle(w2,m2,m1,h_u8,k_cols);
+}
+
+void test_h12a_shared_basis_vx_cache(){
+    const uint32_t R=64,C=64,K=8;
+    // Shared rank-2 right basis V (C x 2) with bounded entries in [-4, 4] and strong orthogonal pivots at cols 0, 1
+    std::mt19937 rng(2101);
+    std::vector<int32_t> v_shared(size_t(C)*2,0);
+    for(uint32_t j=0;j<C;++j){
+        v_shared[size_t(j)*2]=int32_t(int(rng()%9)-4);
+        v_shared[size_t(j)*2+1]=int32_t(int(rng()%9)-4);
+    }
+    v_shared[0]=5;v_shared[1]=0;
+    v_shared[2]=0;v_shared[3]=5;
+
+    // Build 3 distinct ExactLowRank matrices sharing the exact same V basis, with distinct U and distinct sparse residuals R
+    auto make_shared_v_matrix=[&](uint32_t u_seed,uint32_t res_row_base){
+        std::mt19937 ur(u_seed);
+        std::vector<uint8_t> a(size_t(R)*C,0);
+        for(uint32_t i=0;i<R;++i){
+            int32_t u0=0,u1=0;
+            if(i==0){u0=10;u1=0;}
+            else if(i==1){u0=0;u1=10;}
+            else{
+                u0=int32_t(int(ur()%5)-2);
+                u1=int32_t(int(ur()%5)-2);
+            }
+            for(uint32_t j=0;j<C;++j){
+                const int32_t val=u0*v_shared[size_t(j)*2]+u1*v_shared[size_t(j)*2+1];
+                a[size_t(i)*C+j]=nse::struct_detail::from_i8(val);
+            }
+        }
+        // Distinct sparse residuals on rows >= 2 (small magnitude so rows 0, 1 remain the exact pivots)
+        for(uint32_t t=0;t<12;++t){
+            const uint32_t r=res_row_base+(t*3)%(R-2);
+            const uint32_t c=(t*5+res_row_base)%C;
+            const int32_t cur=int32_t(nse::struct_detail::to_i8(a[size_t(r)*C+c]));
+            const int32_t delta=(t%2==0)?11:-11;
+            a[size_t(r)*C+c]=nse::struct_detail::from_i8(std::clamp<int32_t>(cur+delta,-128,127));
+        }
+        return a;
+    };
+
+    const auto w0=make_shared_v_matrix(2102,2);
+    const auto w1=make_shared_v_matrix(2103,5);
+    const auto w2=make_shared_v_matrix(2104,9);
+    check(w0!=w1&&w1!=w2&&w0!=w2,"shared-V fixtures must be distinct matrices");
+
+    StructuredDispatchOptions opts;
+    opts.max_rank=2;
+    opts.batch_cols=K;
+
+    // Unit-level verification on StructuredDispatch & ExactLowRankMatrix
+    {
+        auto d0=nse::StructuredDispatch::prepare_raw(w0,R,C,opts);
+        auto d1=nse::StructuredDispatch::prepare_raw(w1,R,C,opts);
+        check(d0.route()==StructuredRoute::ExactLowRank&&d1.route()==StructuredRoute::ExactLowRank,
+              "shared-V unit fixtures must select ExactLowRank");
+        check(d0.lowrank_v_basis_hash64()!=0,"ExactLowRank v_basis_hash64 must be non-zero");
+        check(d0.lowrank_v_basis_hash64()==d1.lowrank_v_basis_hash64(),"shared-V hashes must match");
+        check(d0.shares_lowrank_v_basis(d1),"shared-V plans must satisfy shares_lowrank_v_basis");
+
+        auto sp=nse::StructuredDispatch::prepare_raw(make_sparse_matrix(R,C,40,2105),R,C,opts);
+        check(sp.lowrank_v_basis_hash64()==0,"non-ExactLowRank v_basis_hash64 must be 0");
+        check(!d0.shares_lowrank_v_basis(sp),"ExactLowRank must not share basis with SparseCSR");
+
+        for(uint32_t kk:{1u,K}){
+            const auto x=random_x(C,kk,2110+kk);
+            std::vector<int64_t> z_rk;
+            d0.compute_lowrank_vx(reinterpret_cast<const int8_t*>(x.data()),kk,&z_rk);
+            std::vector<int64_t> y1_pre(size_t(R)*kk,0);
+            d1.gemm_i8_i64_with_precomputed_z(reinterpret_cast<const int8_t*>(x.data()),kk,z_rk.data(),y1_pre.data());
+            check(y1_pre==d1.gemm(x.data(),kk),"precomputed-Z GEMM must be bit-exact with standard gemm");
+            check(y1_pre==gemm_oracle(w1,R,C,x,kk),"precomputed-Z GEMM must match dense oracle");
+        }
+    }
+
+    // Service E2E verification in execute_multi_gemm
+    StorageService store(make_options(4ull<<20,4ull<<20,2ull<<20));
+    auto cap0=store.create_bytes(w0,R,C,1);
+    auto cap1=store.create_bytes(w1,R,C,1);
+    auto cap2=store.create_bytes(w2,R,C,1);
+    const std::vector<StorageCapability> caps={cap0,cap1,cap2};
+
+    const auto x1=random_x(C,K,2120);
+    const auto res1=store.execute_multi_gemm(caps,1,x1,K,opts);
+    check(res1.routes[0]==StructuredRoute::ExactLowRank&&
+          res1.routes[1]==StructuredRoute::ExactLowRank&&
+          res1.routes[2]==StructuredRoute::ExactLowRank,
+          "all 3 shared-V projections must use ExactLowRank");
+    check(res1.shared_vx_hits==2,"expected shared_vx_hits == 2 across 3 shared-V projections");
+    check(store.structured_stats().shared_vx_cache_hits==2,"expected structured_stats().shared_vx_cache_hits == 2");
+    check(res1.stats[0].factor_proj_macs>0&&res1.stats[1].factor_proj_macs==0&&res1.stats[2].factor_proj_macs==0,
+          "reused projections must skip V*X projection MACs");
+    check(res1.outputs[0]==gemm_oracle(w0,R,C,x1,K),"proj 0 shared-V output mismatch");
+    check(res1.outputs[1]==gemm_oracle(w1,R,C,x1,K),"proj 1 shared-V output mismatch");
+    check(res1.outputs[2]==gemm_oracle(w2,R,C,x1,K),"proj 2 shared-V output mismatch");
+
+    // Hot call with fresh input: both plan cache hits == 3 and shared_vx_hits == 2
+    const auto x2=random_x(C,K,2121);
+    const auto res2=store.execute_multi_gemm(caps,1,x2,K,opts);
+    check(res2.cache_hits==3,"hot shared-V multi_gemm must hit all 3 plans");
+    check(res2.shared_vx_hits==2,"hot shared-V multi_gemm must hit shared V*X cache twice");
+    check(store.structured_stats().shared_vx_cache_hits==4,"cumulative shared_vx_cache_hits mismatch");
+    check(res2.outputs[0]==gemm_oracle(w0,R,C,x2,K),"hot proj 0 output mismatch");
+    check(res2.outputs[1]==gemm_oracle(w1,R,C,x2,K),"hot proj 1 output mismatch");
+    check(res2.outputs[2]==gemm_oracle(w2,R,C,x2,K),"hot proj 2 output mismatch");
+    std::cout<<"storage structured: H12a shared-basis low-rank V*X cache in execute_multi_gemm PASS\n";
+}
+
+void test_h12a_execute_fused_mlp(){
+    StorageService store(make_options(4ull<<20,4ull<<20,2ull<<20));
+    const uint32_t N_in=64,N_hid=48,N_out=32,K=8;
+
+    // Case 1: ExactLowRank W1 (48x64) + SparseCSR W2 (32x48)
+    const auto w1_lr=make_lowrank_matrix(N_hid,N_in,2201);
+    const auto w2_sp=make_sparse_matrix(N_out,N_hid,40,2202);
+    auto cap_w1_lr=store.create_bytes(w1_lr,N_hid,N_in,1);
+    auto cap_w2_sp=store.create_bytes(w2_sp,N_out,N_hid,1);
+
+    const auto x1=random_x(N_in,K,2210);
+    const auto r_cold_relu=store.execute_fused_mlp(cap_w1_lr,cap_w2_sp,1,x1,K,4,true);
+    check(r_cold_relu.route_w1==StructuredRoute::ExactLowRank,"MLP case 1 W1 route mismatch");
+    check(r_cold_relu.route_w2==StructuredRoute::SparseCSR,"MLP case 1 W2 route mismatch");
+    check(r_cold_relu.cache_hits==0,"cold fused_mlp must report 0 cache hits");
+    check(r_cold_relu.output==fused_mlp_oracle(w1_lr,N_hid,N_in,w2_sp,N_out,x1,K,4,true),
+          "MLP case 1 (ReLU=true) output mismatch vs dense oracle");
+    check(store.structured_stats().fused_mlp_calls==1,"fused_mlp_calls mismatch after call 1");
+
+    // Hot call with apply_relu = false and different requant_shift
+    const auto x2=random_x(N_in,K,2211);
+    const auto r_hot_norelu=store.execute_fused_mlp(cap_w1_lr,cap_w2_sp,1,x2,K,2,false);
+    check(r_hot_norelu.cache_hits==2,"hot fused_mlp must hit both cached weight plans");
+    check(r_hot_norelu.route_w1==StructuredRoute::ExactLowRank&&r_hot_norelu.route_w2==StructuredRoute::SparseCSR,
+          "hot MLP case 1 routes diverged");
+    check(r_hot_norelu.output==fused_mlp_oracle(w1_lr,N_hid,N_in,w2_sp,N_out,x2,K,2,false),
+          "MLP case 1 (ReLU=false) output mismatch vs dense oracle");
+    check(store.structured_stats().fused_mlp_calls==2,"fused_mlp_calls mismatch after call 2");
+
+    // Case 2: BytePlane W1 (48x64) + ExactLowRank W2 (32x48)
+    std::vector<uint8_t> w1_bp(size_t(N_hid)*N_in,0);
+    {
+        std::mt19937 rng(2203);
+        for(uint32_t r=0;r<N_hid;++r){
+            for(uint32_t e=0;e<N_in/2;++e){
+                w1_bp[size_t(r)*N_in+2*e]=uint8_t(1+(rng()%250));
+                w1_bp[size_t(r)*N_in+2*e+1]=0x3Fu;
+            }
+        }
+    }
+    const auto w2_lr=make_lowrank_matrix(N_out,N_hid,2204);
+    auto cap_w1_bp=store.create_bytes(w1_bp,N_hid,N_in,1);
+    auto cap_w2_lr=store.create_bytes(w2_lr,N_out,N_hid,1);
+
+    const auto r2_relu=store.execute_fused_mlp(cap_w1_bp,cap_w2_lr,1,x1,K,4,true);
+    check(r2_relu.route_w1==StructuredRoute::BytePlane,"MLP case 2 W1 route mismatch");
+    check(r2_relu.route_w2==StructuredRoute::ExactLowRank,"MLP case 2 W2 route mismatch");
+    check(r2_relu.cache_hits==0,"cold MLP case 2 must report 0 cache hits");
+    check(r2_relu.output==fused_mlp_oracle(w1_bp,N_hid,N_in,w2_lr,N_out,x1,K,4,true),
+          "MLP case 2 (ReLU=true) output mismatch vs dense oracle");
+
+    const auto r2_norelu=store.execute_fused_mlp(cap_w1_bp,cap_w2_lr,1,x2,K,3,false);
+    check(r2_norelu.cache_hits==2,"hot MLP case 2 must hit both cached weight plans");
+    check(r2_norelu.output==fused_mlp_oracle(w1_bp,N_hid,N_in,w2_lr,N_out,x2,K,3,false),
+          "MLP case 2 (ReLU=false) output mismatch vs dense oracle");
+    check(store.structured_stats().fused_mlp_calls==4,"fused_mlp_calls mismatch after call 4");
+
+    // Validation & shape-mismatch rejection checks
+    auto cap_bad_w2=store.create_bytes(make_sparse_matrix(16,32,12,2205),16,32,1); // cols=32 != w1.rows=48
+    rejects([&]{(void)store.execute_fused_mlp(cap_w1_lr,cap_bad_w2,1,x1,K);},"w2.cols != w1.rows accepted");
+    rejects([&]{(void)store.execute_fused_mlp(cap_w1_lr,cap_w2_sp,1,std::vector<uint8_t>(N_in*K-1),K);},
+            "input_x size mismatch accepted");
+    rejects([&]{(void)store.execute_fused_mlp(cap_w1_lr,cap_w2_sp,1,x1,0);},"zero k_cols accepted");
+    rejects([&]{(void)store.execute_fused_mlp(cap_w1_lr,cap_w2_sp,1,x1,K,63);},"requant_shift >= 63 accepted");
+    rejects([&]{(void)store.execute_fused_mlp(cap_w1_lr,cap_w2_sp,99,x1,K);},"wrong caller ASID accepted");
+    check(store.structured_stats().fused_mlp_calls==4,"rejected fused_mlp must not bump fused_mlp_calls");
+    std::cout<<"storage structured: H12a zero-decompression 2-layer execute_fused_mlp PASS\n";
+}
+
+void test_h12a_compact_drifted_plans(){
+    const uint32_t R=64,C=64,K=8;
+    StorageService store(make_options(4ull<<20,4ull<<20,2ull<<20));
+
+    // Create a bounded rank-2 ExactLowRank matrix
+    std::mt19937 rng(2301);
+    std::vector<int32_t> u0(R),u1(R),v0(C),v1(C);
+    for(auto& e:u0)e=int32_t(int(rng()%3)-1);
+    for(auto& e:u1)e=int32_t(int(rng()%3)-1);
+    for(auto& e:v0)e=int32_t(int(rng()%3)-1);
+    for(auto& e:v1)e=int32_t(int(rng()%3)-1);
+    u0[0]=2;v0[0]=2;u1[1]=2;v1[1]=2;
+    std::vector<uint8_t> a(size_t(R)*C);
+    for(uint32_t i=0;i<R;++i){
+        for(uint32_t j=0;j<C;++j){
+            a[size_t(i)*C+j]=nse::struct_detail::from_i8(u0[i]*v0[j]+u1[i]*v1[j]);
+        }
+    }
+
+    auto cap=store.create_bytes(a,R,C,1);
+    const auto x0=random_x(C,K,2302);
+    auto j0=store.submit_gemm(cap,1,x0,K);
+    complete_structured(j0,gemm_oracle(a,R,C,x0,K),K);
+    check(j0->structured_route()==StructuredRoute::ExactLowRank,"drift test fixture must start ExactLowRank");
+    check(store.compact_drifted_plans(8,0.08)==0,"clean rank-2 plan must not be compacted");
+    check(store.structured_stats().drift_compactions==0,"drift_compactions must stay 0 when nothing drifted");
+
+    // Apply 7 non-collinear rank-1 updates so cached plan rank drifts past threshold (2 + 7 = 9 > 8)
+    for(uint32_t step=0;step<7;++step){
+        std::vector<int32_t> du(R,0),dv(C,0);
+        for(uint32_t i=0;i<R;++i)du[i]=((i+step)%5==0)?1:(((i+step)%7==0)?-1:0);
+        for(uint32_t j=0;j<C;++j)dv[j]=((j+step*2)%5==0)?1:(((j+step*2)%7==0)?-1:0);
+        du[2+step]=1;
+        dv[2+step]=1;
+        for(uint32_t i=0;i<R;++i){
+            for(uint32_t j=0;j<C;++j){
+                const int32_t v=int32_t(nse::struct_detail::to_i8(a[size_t(i)*C+j]))+du[i]*dv[j];
+                check(v>=-128&&v<=127,"drift fixture overflow");
+                a[size_t(i)*C+j]=nse::struct_detail::from_i8(v);
+            }
+        }
+        nse::ExactLowRankLowRankPatchConfig cfg{};
+        cfg.max_rank=16;
+        cap=store.write_lowrank_delta(cap,1,1,du.data(),dv.data(),cfg);
+    }
+
+    // Verify rank actually drifted > 8 before compaction
+    const auto x_pre=random_x(C,K,2310);
+    auto j_pre=store.submit_gemm(cap,1,x_pre,K);
+    complete_structured(j_pre,gemm_oracle(a,R,C,x_pre,K),K);
+    check(j_pre->reused_preparation(),"drifted patched plan should still be in cache before compaction");
+    const uint64_t pre_rank=j_pre->gemm_stats().factor_proj_macs/(uint64_t(C)*K);
+    check(pre_rank>8,"expected rank to drift > 8 before compaction");
+
+    // Pin a Prepared job on the pre-compaction plan to verify CoW immutability during compaction
+    const auto x_cow=random_x(C,K,2311);
+    auto j_cow=store.submit_gemm(cap,1,x_cow,K);
+    j_cow->step();
+    check(j_cow->status()==JobStatus::Prepared&&j_cow->reused_preparation(),
+          "j_cow must prepare on drifted plan before compaction");
+
+    // Run adaptive plan-cache drift compaction
+    const size_t compacted=store.compact_drifted_plans(8,0.08);
+    check(compacted>=1,"compact_drifted_plans must compact drifted plan");
+    check(store.structured_stats().drift_compactions>=1,"drift_compactions stat must increment");
+    check(store.prepared_cache_entries()==1,"compacted plan must remain in cache");
+    check(store.prepared_cache_charge()>0,"prepared_cache_charge must remain positive after compaction");
+
+    // Post-compaction submit_gemm must be a cache hit and 100% bit-exact
+    const auto x_post=random_x(C,K,2312);
+    auto j_post=store.submit_gemm(cap,1,x_post,K);
+    complete_structured(j_post,gemm_oracle(a,R,C,x_post,K),K);
+    check(j_post->reused_preparation(),"post-compaction submit_gemm must be a cache hit");
+
+    // Pinned pre-compaction job must still finish cleanly with bit-exact output (CoW immutability)
+    j_cow->step();
+    check(j_cow->status()==JobStatus::Computed,"j_cow compute failed after compaction");
+    j_cow->step();
+    check(j_cow->status()==JobStatus::Completed&&j_cow->result()==gemm_oracle(a,R,C,x_cow,K),
+          "j_cow output corrupted by compaction");
+
+    // Also test residual-ratio drift trigger on a fresh ExactLowRank handle
+    {
+        auto b=make_lowrank_matrix(R,C,2320);
+        auto cap_b=store.create_bytes(b,R,C,1);
+        auto jb0=store.submit_gemm(cap_b,1,x0,K);
+        complete_structured(jb0,gemm_oracle(b,R,C,x0,K),K);
+        check(jb0->structured_route()==StructuredRoute::ExactLowRank,"residual drift fixture must be ExactLowRank");
+
+        // Mutate 60 entries (~1.46% > 1% threshold) via sparse write
+        std::vector<uint8_t> sp_patch(60);
+        for(size_t i=0;i<sp_patch.size();++i)sp_patch[i]=uint8_t(b[128+i]^0x1Fu);
+        std::copy(sp_patch.begin(),sp_patch.end(),b.begin()+128);
+        cap_b=store.write(cap_b,1,128,sp_patch);
+
+        const uint64_t prev_comp=store.structured_stats().drift_compactions;
+        const size_t res_comp=store.compact_drifted_plans(8,0.01);
+        check(res_comp>=1,"compact_drifted_plans must trigger on residual ratio drift");
+        check(store.structured_stats().drift_compactions==prev_comp+res_comp,"drift_compactions mismatch");
+
+        auto jb1=store.submit_gemm(cap_b,1,x_post,K);
+        complete_structured(jb1,gemm_oracle(b,R,C,x_post,K),K);
+        check(jb1->reused_preparation(),"post residual-compaction submit_gemm must be a cache hit");
+    }
+    std::cout<<"storage structured: H12a adaptive plan-cache drift compaction PASS\n";
+}
+
 } // namespace
 
 int main(){
@@ -1644,6 +1943,9 @@ int main(){
         test_h11a_persistent_plan_sidecar();
         test_h11a_cross_handle_content_dedup();
         test_h11a_execute_multi_gemm();
+        test_h12a_shared_basis_vx_cache();
+        test_h12a_execute_fused_mlp();
+        test_h12a_compact_drifted_plans();
         std::cout<<"storage_structured PASS\n";
         return 0;
     }catch(const std::exception& e){
