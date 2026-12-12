@@ -69,4 +69,21 @@ cudaError_t launch_fused_sparse_csr_gemm_cuda(
     uint32_t m_tiles_per_cta,
     cudaStream_t stream = nullptr);
 
+// EXPERIMENTAL PROTOTYPE (Issue #1: not yet compiled or verified on physical GPU hardware):
+// H12b 1-Kernel Persistent-CTA ExactLowRank GEMM with Register-Fused int8_t Epilogue.
+// Each CTA computes Z_smem[8][64] (4,096 B) ONCE, synchronizes ONCE, loops across
+// `m_tiles_per_cta` row tiles (64 rows each), and applies ReLU + arithmetic right shift
+// + [-128, 127] clamp directly in registers before writing `int8_t` output (`M * K * 1 B`
+// instead of `M * K * 8 B`), so no `int64_t` intermediate buffer is ever written to global
+// memory (8.0x intermediate writeback reduction, 0 global Z bytes).
+// Requires m_tiles_per_cta >= 1, 1 <= v.rank <= kFusedLrMaxRank (8), and v.denominator > 0.
+cudaError_t launch_fused_exact_lowrank_epilogue_i8_cuda(
+    ExactLowRankDeviceView v,
+    const int8_t* x_nk,
+    uint32_t k_cols,
+    int8_t* y_mk_i8,
+    FusedMlpEpilogueConfig ep,
+    uint32_t m_tiles_per_cta,
+    cudaStream_t stream = nullptr);
+
 } // namespace nse
