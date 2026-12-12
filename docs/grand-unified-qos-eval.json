@@ -1,0 +1,139 @@
+{
+  "benchmark": "grand_unified_qos_cuda_v2",
+  "methodology_note": "Tile wait bounds, preemption counts, writeback bytes (0 B), and 128B-coalesced Warp-32 HBM traffic ratios are deterministic analytical/simulator metrics. Host latency percentiles are indicative x86_64 CPU timings. Physical GPU wall-clock validation is tracked in Issue #1.",
+  "workload": {
+    "tenants": 4,
+    "jobs": 8,
+    "cols": 256,
+    "K": 8,
+    "tile_rows": 16
+  },
+  "non_preemptive_fifo": {
+    "policy": "NonPreemptiveFifo",
+    "all_bit_exact": true,
+    "total_jobs": 8,
+    "total_tiles_executed": 44,
+    "preemptions_count": 0,
+    "max_realtime_wait_tiles": 27,
+    "max_interactive_wait_tiles": 26,
+    "max_batch_wait_tiles": 16,
+    "hbm_bytes_fused": 4876544,
+    "hbm_bytes_baseline": 12755712,
+    "writeback_bytes": 0,
+    "analytical_hbm_speedup": 2.6157,
+    "max_smem_footprint_bytes": 34824,
+    "smem_bank_conflicts": 6059,
+    "indicative_host_cpu_p50_job_us": 68496.85,
+    "indicative_host_cpu_p99_job_us": 71136.37,
+    "tiers": {
+      "Realtime": {
+        "jobs_completed": 4,
+        "tiles_executed": 8,
+        "max_wait_tiles": 27,
+        "max_turnaround_tiles": 29,
+        "preemptions_suffered": 0,
+        "indicative_host_p50_us": 69818.04,
+        "indicative_host_p99_us": 71183.36
+      },
+      "Interactive": {
+        "jobs_completed": 2,
+        "tiles_executed": 8,
+        "max_wait_tiles": 26,
+        "max_turnaround_tiles": 30,
+        "preemptions_suffered": 0,
+        "indicative_host_p50_us": 68496.85,
+        "indicative_host_p99_us": 69322.48
+      },
+      "Batch": {
+        "jobs_completed": 2,
+        "tiles_executed": 28,
+        "max_wait_tiles": 16,
+        "max_turnaround_tiles": 28,
+        "preemptions_suffered": 0,
+        "indicative_host_p50_us": 47172.77,
+        "indicative_host_p99_us": 61654.25
+      }
+    }
+  },
+  "preemptive_qos": {
+    "policy": "PreemptiveQoS",
+    "all_bit_exact": true,
+    "total_jobs": 8,
+    "total_tiles_executed": 44,
+    "preemptions_count": 5,
+    "max_realtime_wait_tiles": 0,
+    "max_interactive_wait_tiles": 0,
+    "max_batch_wait_tiles": 32,
+    "hbm_bytes_fused": 5382912,
+    "hbm_bytes_baseline": 13226240,
+    "writeback_bytes": 0,
+    "analytical_hbm_speedup": 2.4571,
+    "max_smem_footprint_bytes": 34824,
+    "smem_bank_conflicts": 6059,
+    "indicative_host_cpu_p50_job_us": 5738.91,
+    "indicative_host_cpu_p99_job_us": 91099.03,
+    "tiers": {
+      "Realtime": {
+        "jobs_completed": 4,
+        "tiles_executed": 8,
+        "max_wait_tiles": 0,
+        "max_turnaround_tiles": 2,
+        "preemptions_suffered": 0,
+        "indicative_host_p50_us": 2364.38,
+        "indicative_host_p99_us": 4105.48
+      },
+      "Interactive": {
+        "jobs_completed": 2,
+        "tiles_executed": 8,
+        "max_wait_tiles": 0,
+        "max_turnaround_tiles": 6,
+        "preemptions_suffered": 2,
+        "indicative_host_p50_us": 8998.66,
+        "indicative_host_p99_us": 10594.43
+      },
+      "Batch": {
+        "jobs_completed": 2,
+        "tiles_executed": 28,
+        "max_wait_tiles": 32,
+        "max_turnaround_tiles": 44,
+        "preemptions_suffered": 3,
+        "indicative_host_p50_us": 78554.28,
+        "indicative_host_p99_us": 92849.46
+      }
+    }
+  },
+  "per_codec_warp32": {
+    "WarpBytePlaneDirect4": {
+      "jobs": 3,
+      "hbm_bytes_fused": 1518336,
+      "hbm_bytes_baseline": 5809664,
+      "analytical_hbm_speedup": 3.8263,
+      "writeback_bytes": 0,
+      "max_smem_footprint_bytes": 34824,
+      "smem_bank_conflicts": 6008
+    },
+    "WarpLowRank": {
+      "jobs": 3,
+      "hbm_bytes_fused": 1179392,
+      "hbm_bytes_baseline": 2310656,
+      "analytical_hbm_speedup": 1.9592,
+      "writeback_bytes": 0,
+      "max_smem_footprint_bytes": 1544,
+      "smem_bank_conflicts": 51
+    },
+    "WarpFusedBlockLZ": {
+      "jobs": 2,
+      "hbm_bytes_fused": 2685184,
+      "hbm_bytes_baseline": 5105920,
+      "analytical_hbm_speedup": 1.9015,
+      "writeback_bytes": 0,
+      "max_smem_footprint_bytes": 8488,
+      "smem_bank_conflicts": 0
+    }
+  },
+  "envelope_recovery": {
+    "committed_envelope_bytes": 15567,
+    "indicative_warm_recovery_ms": 0.838,
+    "post_recovery_bit_exact": true
+  }
+}

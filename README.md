@@ -299,3 +299,28 @@ Host CPU measurements and deterministic counters only; no physical GPU execution
 - **Full-Envelope Compaction & Folded PR #26 Metrics**: `compact_all()` shrinks the full 4-tenant + 4-layer envelope **4.91×** (`1,834,468 B → 373,599 B`; `cvas.gnoj` `62,353 → 55,064 B`, `service.nsj` `1,717,872 → 264,292 B`, `plans.sidecar` `54,151 B`, `manifest.nseenv` `92 B`) with `81` restored CVAS dedup hits and `400/400` warm plan hits; lazy `PreparedGemmInput` achieves `ready_mask = 0/0` and `7/1` (`87.5%`) shared-basis `ExactLowRank` `V*X` reuse across 8 objects on 4 tenants.
 
 See [Unified Storage Envelope report](docs/unified-storage-envelope.md) and `docs/unified-gpu-os-eval.json`.
+
+### Dual-Compile Host/CUDA Warp-Cooperative Fused Direct GEMM Kernels & Warp-32 Profiler (Phase C/D)
+
+`include/nse/gno_device_kernels.h` and `cuda/gno_direct_gemm_kernels.cu` add flat-POD device ABI descriptors (`GnoDeviceGemmArgs`, `GnoDeviceLowRankDesc`) and three dual-compile (`NSE_HD`) 32-lane warp-cooperative fused direct GEMM kernels (`gno_warp_byteplane_direct4_gemm`, `gno_warp_lowrank_gemm`, `gno_warp_fused_blocklz_gemm`) that execute the exact same algorithmic code on CUDA warps (guarded under `-DNSE_ENABLE_CUDA=ON` for Issue #1) and in the deterministic Warp-32 / 128B-coalesced HBM / 32-bank shared-memory CPU simulator (`include/nse/gno_warp_sim.h`, `tools/gno_cuda_kernel_sim.cpp`). All three kernels maintain 100% bit-exact `int64_t` parity, **0 B** decompressed global-memory writeback, and `<= 48 KiB` shared memory per block; physical GPU wall-clock execution remains pending Issue #1.
+
+```sh
+./build/nse_gno_warp_kernels_tests
+./build/nse_gno_cuda_kernel_sim . docs/gno-warp-sim-results.json
+```
+
+See [Dual-Compile Host/CUDA Warp-Cooperative Fused Direct GEMM report](docs/gno-cuda-warp-kernels.md) and [Warp-32 simulation results](docs/gno-warp-sim-results.json).
+
+### Preemptive Multi-Tenant QoS/SLA Tile Scheduler & Analytical Roofline Dispatcher (`GnoQoSScheduler`, Stack v2)
+
+`include/nse/gno_qos_scheduler.h` folds PR #34's dual-compile Host/CUDA Warp-32 kernels (`gno_device_kernels.h`, `gno_warp_sim.h`) into `UnifiedStorageEnvelope` (`unified_envelope.h`) and `GnoCvasAdapter` (`gno_cvas.h`) under a deterministic, header-only preemptive multi-tenant tile scheduler (`QoSTier::Realtime`, `Interactive`, `Batch`) with a zero-overhead analytical roofline route selector (`select_optimal_kernel` routing across `WarpBytePlaneDirect4`, `WarpLowRank`, `WarpFusedBlockLZ`, and `HostFallback` with **0 B** decompressed HBM writeback).
+
+```sh
+./build-rel/nse_grand_unified_qos_cuda_tests
+./build-rel/nse_grand_unified_qos_bench --json docs/grand-unified-qos-eval.json
+```
+
+- **Deterministic Head-of-Line Blocking Elimination (4 Tenants, 8 Jobs, 44 Tiles)**: Across mixed `BytePlaneDirect4`, `ExactLowRank`, and `BlockLZ` workloads, `PreemptiveQoS` reduces `Realtime` max queue wait from **27 → 0 tiles** (`<= 1` tile bound; turnaround **29 → 2 tiles**) and `Interactive` max queue wait from **26 → 0 tiles** across **5** deterministic tile-boundary preemptions with **100% bit-exact `int64_t` parity** on all jobs and **0 B** decompressed HBM writeback.
+- **Analytical Warp-32 HBM Roofline & Envelope Continuity**: Achieves **2.46×** aggregate analytical 128B-coalesced HBM traffic speedup (**3.83×** `WarpBytePlaneDirect4`, **1.96×** `WarpLowRank`, **1.90×** `WarpFusedBlockLZ`; max shared memory **34,824 B** `<= 48 KiB`), indicative host CPU `Realtime` P50/P99 latency reduction from **69.82 / 71.18 ms → 2.36 / 4.11 ms**, and **0.838 ms** warm `UnifiedStorageEnvelope` crash recovery with 100% bit-exact post-recovery QoS scheduling. Physical GPU wall-clock validation remains tracked in Issue #1.
+
+See [Grand Unified QoS + CUDA Warp-32 Architecture Report](docs/grand-unified-qos-architecture.md) and [reproducible evaluation JSON](docs/grand-unified-qos-eval.json).
