@@ -837,6 +837,37 @@ PlanCacheLoadStats StorageService::load_plan_cache(const std::filesystem::path& 
 }
 uint64_t StorageService::journal_sequence() const{const auto& c=healthy(control_);return c.journal?c.journal->sequence():0;}
 bool StorageService::repaired_tail() const{const auto& c=healthy(control_);return c.journal&&c.journal->repaired_tail();}
+StorageOptions StorageService::options() const{return healthy(control_).options;}
+std::vector<uint8_t> StorageService::serialize_state() const{return serialize(healthy(control_).state);}
+void StorageService::detach_journal(){healthy(control_).journal.reset();}
+void StorageService::attach_journal(const std::filesystem::path& path){
+    auto& c=healthy(control_);
+    if(path.empty())return;
+    const uint64_t metadata=64+uint64_t(c.options.max_objects)*(40+uint64_t(c.options.max_grants)*16);
+    c.journal=std::make_unique<SnapshotJournal>(path,checked_byte_add(c.options.arena_bytes,metadata));
+}
+void StorageService::recover_from_journal(const std::filesystem::path& path, uint64_t expected_sequence){
+    auto& c=healthy(control_);
+    const uint64_t metadata=64+uint64_t(c.options.max_objects)*(40+uint64_t(c.options.max_grants)*16);
+    auto j=std::make_unique<SnapshotJournal>(path,checked_byte_add(c.options.arena_bytes,metadata));
+    if(expected_sequence!=UINT64_MAX && j->sequence()!=expected_sequence){
+        throw std::runtime_error("StorageService: recovered journal sequence mismatch");
+    }
+    const bool reuse_arena=(c.arena->used_bytes()==0 && c.state.next_content==1);
+    Control staging{};
+    staging.options=c.options;
+    staging.arena=reuse_arena ? c.arena : std::make_shared<StorageArena>(c.options.arena_bytes);
+    State next_state;
+    next_state.slots.resize(c.options.max_objects);
+    if(j->sequence()){
+        next_state=deserialize(staging,j->recover());
+    }
+    c.clear_cache();
+    c.arena=std::move(staging.arena);
+    c.state=std::move(next_state);
+    c.journal=std::move(j);
+    c.session=fresh_session();
+}
 
 ComputeJob::ComputeJob(std::shared_ptr<Job> job):job_(std::move(job)){}
 JobStatus ComputeJob::status() const noexcept{return job_->status;}

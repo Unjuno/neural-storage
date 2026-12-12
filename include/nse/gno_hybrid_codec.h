@@ -709,10 +709,17 @@ inline bool direct_gemm_lowrank_page(const GnoLowRankBasis& basis, const uint8_t
     if (src_len != 6u + num_rows * r * u_elem_sz + nnz_delta * d_elem_sz) return false;
 
     // Accumulate scaled Y_page (num_rows x batch_cols)
-    std::vector<int64_t> acc(size_t(num_rows) * batch_cols, 0);
+    int64_t stack_acc[256]{};
+    std::vector<int64_t> heap_acc;
+    const size_t acc_sz = size_t(num_rows) * batch_cols;
+    int64_t* acc_ptr = stack_acc;
+    if (acc_sz > 256u) {
+        heap_acc.assign(acc_sz, 0);
+        acc_ptr = heap_acc.data();
+    }
     uint32_t pos = 6u;
     for (uint32_t i = 0; i < num_rows; ++i) {
-        int64_t* arow = acc.data() + size_t(i) * batch_cols;
+        int64_t* arow = acc_ptr + size_t(i) * batch_cols;
         for (uint32_t t = 0; t < r; ++t) {
             int64_t uit = 0;
             if (u_is_i16) {
@@ -744,7 +751,7 @@ inline bool direct_gemm_lowrank_page(const GnoLowRankBasis& basis, const uint8_t
         const uint32_t i = off / cols;
         const uint32_t c = off % cols;
         if (i >= num_rows) return false;
-        int64_t* arow = acc.data() + size_t(i) * batch_cols;
+        int64_t* arow = acc_ptr + size_t(i) * batch_cols;
         const uint8_t* xrow = X + size_t(c) * batch_cols;
         for (uint32_t k = 0; k < batch_cols; ++k) arow[k] += dv * int64_t(signed_byte(xrow[k]));
     }
@@ -752,7 +759,7 @@ inline bool direct_gemm_lowrank_page(const GnoLowRankBasis& basis, const uint8_t
     // Exact division by basis.denom and store into Y
     for (uint32_t i = 0; i < num_rows; ++i) {
         int64_t* yrow = Y + size_t(first_row + i) * batch_cols;
-        const int64_t* arow = acc.data() + size_t(i) * batch_cols;
+        const int64_t* arow = acc_ptr + size_t(i) * batch_cols;
         for (uint32_t k = 0; k < batch_cols; ++k) {
             if ((arow[k] % basis.denom) != 0) return false;
             yrow[k] += arow[k] / basis.denom;
@@ -946,6 +953,85 @@ inline bool decode_single_plane(uint8_t mode, const uint8_t* src, uint32_t src_l
     }
 }
 
+// Compiler-vectorizable K=8 / K-blocked inner accumulation helpers for BytePlaneDirect / BytePlaneDirect4.
+// Preserve exact int64_t / int32_t arithmetic parity with zero UB.
+inline void accum_prefix_diff_k(int64_t* dst, const int64_t* P, size_t pstride,
+                                uint32_t c0, uint32_t c1, int64_t val, uint32_t K) noexcept {
+    if (K == 1u) {
+        dst[0] += val * (P[c1] - P[c0]);
+        return;
+    }
+    uint32_t k = 0;
+    for (; k + 8u <= K; k += 8u) {
+        const int64_t* pk0 = P + size_t(k) * pstride;
+        const int64_t* pk1 = pk0 + pstride;
+        const int64_t* pk2 = pk1 + pstride;
+        const int64_t* pk3 = pk2 + pstride;
+        const int64_t* pk4 = pk3 + pstride;
+        const int64_t* pk5 = pk4 + pstride;
+        const int64_t* pk6 = pk5 + pstride;
+        const int64_t* pk7 = pk6 + pstride;
+        dst[k + 0u] += val * (pk0[c1] - pk0[c0]);
+        dst[k + 1u] += val * (pk1[c1] - pk1[c0]);
+        dst[k + 2u] += val * (pk2[c1] - pk2[c0]);
+        dst[k + 3u] += val * (pk3[c1] - pk3[c0]);
+        dst[k + 4u] += val * (pk4[c1] - pk4[c0]);
+        dst[k + 5u] += val * (pk5[c1] - pk5[c0]);
+        dst[k + 6u] += val * (pk6[c1] - pk6[c0]);
+        dst[k + 7u] += val * (pk7[c1] - pk7[c0]);
+    }
+    for (; k < K; ++k) {
+        const int64_t* pk = P + size_t(k) * pstride;
+        dst[k] += val * (pk[c1] - pk[c0]);
+    }
+}
+
+// Exact signed-byte FMA for byte-plane deltas/weights in [-255, 255]:
+// |coeff * x[k]| <= 255 * 128 = 32640 << INT32_MAX, so int32_t multiply is 100% overflow-free.
+inline void accum_signed_fma_k(int64_t* dst, const uint8_t* xrow, int64_t coeff, uint32_t K) noexcept {
+    const auto* xs = reinterpret_cast<const int8_t*>(xrow);
+    if (K == 1u) {
+        dst[0] += coeff * int64_t(xs[0]);
+        return;
+    }
+    const int32_t c32 = int32_t(coeff);
+    uint32_t k = 0;
+    for (; k + 8u <= K; k += 8u) {
+        dst[k + 0u] += int64_t(c32 * int32_t(xs[k + 0u]));
+        dst[k + 1u] += int64_t(c32 * int32_t(xs[k + 1u]));
+        dst[k + 2u] += int64_t(c32 * int32_t(xs[k + 2u]));
+        dst[k + 3u] += int64_t(c32 * int32_t(xs[k + 3u]));
+        dst[k + 4u] += int64_t(c32 * int32_t(xs[k + 4u]));
+        dst[k + 5u] += int64_t(c32 * int32_t(xs[k + 5u]));
+        dst[k + 6u] += int64_t(c32 * int32_t(xs[k + 6u]));
+        dst[k + 7u] += int64_t(c32 * int32_t(xs[k + 7u]));
+    }
+    for (; k < K; ++k) {
+        dst[k] += int64_t(c32 * int32_t(xs[k]));
+    }
+}
+
+inline void accum_vec_add_k(int64_t* dst, const int64_t* src, uint32_t K) noexcept {
+    if (K == 1u) {
+        dst[0] += src[0];
+        return;
+    }
+    uint32_t k = 0;
+    for (; k + 8u <= K; k += 8u) {
+        dst[k + 0u] += src[k + 0u];
+        dst[k + 1u] += src[k + 1u];
+        dst[k + 2u] += src[k + 2u];
+        dst[k + 3u] += src[k + 3u];
+        dst[k + 4u] += src[k + 4u];
+        dst[k + 5u] += src[k + 5u];
+        dst[k + 6u] += src[k + 6u];
+        dst[k + 7u] += src[k + 7u];
+    }
+    for (; k < K; ++k) {
+        dst[k] += src[k];
+    }
+}
+
 // Accumulate constant signed value `val` over plane `s` indices [t0, t1) into Y
 // using O(1) prefix-sum queries on even/odd column prefix sums (exact for even AND odd cols).
 inline void add_plane_interval(uint32_t s, uint32_t t0, uint32_t t1, int64_t val,
@@ -966,11 +1052,7 @@ inline void add_plane_interval(uint32_t s, uint32_t t0, uint32_t t1, int64_t val
         const uint32_t c1 = uint32_t(seg_hi - r_start);
         const uint32_t col_parity = s ^ uint32_t((r_start) & 1u);
         const int64_t* P = (col_parity == 0u) ? prefix_even : prefix_odd;
-        int64_t* yrow = Y + size_t(r) * K;
-        for (uint32_t k = 0; k < K; ++k) {
-            const int64_t* pk = P + size_t(k) * pstride;
-            yrow[k] += val * (pk[c1] - pk[c0]);
-        }
+        accum_prefix_diff_k(Y + size_t(r) * K, P, pstride, c0, c1, val, K);
     }
 }
 
@@ -996,9 +1078,7 @@ inline bool direct_gemm_single_plane(uint32_t s, uint8_t mode, const uint8_t* sr
                 const uint64_t gpos = page_start + uint64_t(2u * idx + s);
                 const uint32_t r = uint32_t(gpos / cols);
                 const uint32_t c = uint32_t(gpos % cols);
-                int64_t* yrow = Y + size_t(r) * K;
-                const uint8_t* xrow = X + size_t(c) * K;
-                for (uint32_t k = 0; k < K; ++k) yrow[k] += delta * int64_t(signed_byte(xrow[k]));
+                accum_signed_fma_k(Y + size_t(r) * K, X + size_t(c) * K, delta, K);
             }
             return true;
         }
@@ -1047,7 +1127,13 @@ inline bool direct_gemm_single_plane(uint32_t s, uint8_t mode, const uint8_t* sr
                 const uint32_t reps_per_row = cols / row_per_bytes;
                 const size_t pstride = size_t(cols) + 1u;
                 const int64_t* P = (s == 0u) ? prefix_even : prefix_odd;
-                std::vector<int64_t> row_dot(K, 0);
+                int64_t stack_dot[64]{};
+                std::vector<int64_t> heap_dot;
+                int64_t* row_dot = stack_dot;
+                if (K > 64u) {
+                    heap_dot.assign(K, 0);
+                    row_dot = heap_dot.data();
+                }
                 for (uint32_t rep = 0; rep < reps_per_row; ++rep) {
                     uint32_t t = rep * per;
                     for (uint32_t r = 0; r < nruns; ++r) {
@@ -1056,17 +1142,13 @@ inline bool direct_gemm_single_plane(uint32_t s, uint8_t mode, const uint8_t* sr
                         if (val != 0) {
                             const uint32_t c0 = 2u * t + s;
                             const uint32_t c1 = 2u * (t + rlen - 1u) + s + 1u;
-                            for (uint32_t k = 0; k < K; ++k) {
-                                const int64_t* pk = P + size_t(k) * pstride;
-                                row_dot[k] += val * (pk[c1] - pk[c0]);
-                            }
+                            accum_prefix_diff_k(row_dot, P, pstride, c0, c1, val, K);
                         }
                         t += rlen;
                     }
                 }
                 for (uint32_t i = 0; i < num_rows; ++i) {
-                    int64_t* yrow = Y + size_t(first_row + i) * K;
-                    for (uint32_t k = 0; k < K; ++k) yrow[k] += row_dot[k];
+                    accum_vec_add_k(Y + size_t(first_row + i) * K, row_dot, K);
                 }
             } else {
                 // General exact path for arbitrary shapes/alignments
@@ -1098,9 +1180,7 @@ inline bool direct_gemm_single_plane(uint32_t s, uint8_t mode, const uint8_t* sr
                 const uint64_t gpos = page_start + uint64_t(2u * idx + s);
                 const uint32_t r = uint32_t(gpos / cols);
                 const uint32_t c = uint32_t(gpos % cols);
-                int64_t* yrow = Y + size_t(r) * K;
-                const uint8_t* xrow = X + size_t(c) * K;
-                for (uint32_t k = 0; k < K; ++k) yrow[k] += delta * int64_t(signed_byte(xrow[k]));
+                accum_signed_fma_k(Y + size_t(r) * K, X + size_t(c) * K, delta, K);
             }
             return true;
         }
@@ -1112,9 +1192,7 @@ inline bool direct_gemm_single_plane(uint32_t s, uint8_t mode, const uint8_t* sr
                 const uint64_t gpos = page_start + uint64_t(2u * idx + s);
                 const uint32_t r = uint32_t(gpos / cols);
                 const uint32_t c = uint32_t(gpos % cols);
-                int64_t* yrow = Y + size_t(r) * K;
-                const uint8_t* xrow = X + size_t(c) * K;
-                for (uint32_t k = 0; k < K; ++k) yrow[k] += a * int64_t(signed_byte(xrow[k]));
+                accum_signed_fma_k(Y + size_t(r) * K, X + size_t(c) * K, a, K);
             }
             return true;
         }
@@ -1224,11 +1302,7 @@ inline void add_plane4_interval(uint32_t s, uint32_t t0, uint32_t t1, int64_t va
         const uint32_t c1 = uint32_t(seg_hi - r_start);
         const uint32_t lane = uint32_t((page_start + uint64_t(s) - r_start) & 3u);
         const int64_t* P = prefix_mod4[lane];
-        int64_t* yrow = Y + size_t(r) * K;
-        for (uint32_t k = 0; k < K; ++k) {
-            const int64_t* pk = P + size_t(k) * pstride;
-            yrow[k] += val * (pk[c1] - pk[c0]);
-        }
+        accum_prefix_diff_k(Y + size_t(r) * K, P, pstride, c0, c1, val, K);
     }
 }
 
@@ -1253,9 +1327,7 @@ inline bool direct_gemm_single_plane4(uint32_t s, uint8_t mode, const uint8_t* s
                 const uint64_t gpos = page_start + uint64_t(4u * idx + s);
                 const uint32_t r = uint32_t(gpos / cols);
                 const uint32_t c = uint32_t(gpos % cols);
-                int64_t* yrow = Y + size_t(r) * K;
-                const uint8_t* xrow = X + size_t(c) * K;
-                for (uint32_t k = 0; k < K; ++k) yrow[k] += delta * int64_t(signed_byte(xrow[k]));
+                accum_signed_fma_k(Y + size_t(r) * K, X + size_t(c) * K, delta, K);
             }
             return true;
         }
@@ -1318,17 +1390,13 @@ inline bool direct_gemm_single_plane4(uint32_t s, uint8_t mode, const uint8_t* s
                         if (val != 0) {
                             const uint32_t c0 = 4u * t + s;
                             const uint32_t c1 = 4u * (t + rlen - 1u) + s + 1u;
-                            for (uint32_t k = 0; k < K; ++k) {
-                                const int64_t* pk = P + size_t(k) * pstride;
-                                row_dot[k] += val * (pk[c1] - pk[c0]);
-                            }
+                            accum_prefix_diff_k(row_dot, P, pstride, c0, c1, val, K);
                         }
                         t += rlen;
                     }
                 }
                 for (uint32_t i = 0; i < num_rows; ++i) {
-                    int64_t* yrow = Y + size_t(first_row + i) * K;
-                    for (uint32_t k = 0; k < K; ++k) yrow[k] += row_dot[k];
+                    accum_vec_add_k(Y + size_t(first_row + i) * K, row_dot, K);
                 }
             } else {
                 for (uint32_t base = 0; base < plen_s; base += per) {
@@ -1358,9 +1426,7 @@ inline bool direct_gemm_single_plane4(uint32_t s, uint8_t mode, const uint8_t* s
                 const uint64_t gpos = page_start + uint64_t(4u * idx + s);
                 const uint32_t r = uint32_t(gpos / cols);
                 const uint32_t c = uint32_t(gpos % cols);
-                int64_t* yrow = Y + size_t(r) * K;
-                const uint8_t* xrow = X + size_t(c) * K;
-                for (uint32_t k = 0; k < K; ++k) yrow[k] += delta * int64_t(signed_byte(xrow[k]));
+                accum_signed_fma_k(Y + size_t(r) * K, X + size_t(c) * K, delta, K);
             }
             return true;
         }
@@ -1372,9 +1438,7 @@ inline bool direct_gemm_single_plane4(uint32_t s, uint8_t mode, const uint8_t* s
                 const uint64_t gpos = page_start + uint64_t(4u * idx + s);
                 const uint32_t r = uint32_t(gpos / cols);
                 const uint32_t c = uint32_t(gpos % cols);
-                int64_t* yrow = Y + size_t(r) * K;
-                const uint8_t* xrow = X + size_t(c) * K;
-                for (uint32_t k = 0; k < K; ++k) yrow[k] += a * int64_t(signed_byte(xrow[k]));
+                accum_signed_fma_k(Y + size_t(r) * K, X + size_t(c) * K, a, K);
             }
             return true;
         }
