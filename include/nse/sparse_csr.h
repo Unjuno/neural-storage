@@ -17,6 +17,12 @@ namespace nse {
 
 __extension__ using i128 = __int128;
 
+struct SparseDeltaEntry {
+    uint32_t row = 0;
+    uint32_t col = 0;
+    int16_t delta = 0;
+};
+
 struct StructuredGemmStats {
     uint64_t dense_macs = 0;
     uint64_t factor_proj_macs = 0;   // V^T * X
@@ -167,6 +173,70 @@ public:
             }
         }
         return out;
+    }
+
+    // Incrementally merge sorted (row, col) signed deltas into this CSR matrix in O(nnz + |deltas|).
+    // Drops entries summing to 0, rejects out-of-range int8_t sums or resulting nnz > max_nnz,
+    // and never mutates *this or *out on failure.
+    bool try_apply_sparse_delta(const std::vector<SparseDeltaEntry>& deltas,
+                                size_t max_nnz,
+                                SparseCsrMatrix* out) const {
+        if (!out || !rows_ || !cols_) return false;
+        for (size_t i = 0; i < deltas.size(); ++i) {
+            if (deltas[i].row >= rows_ || deltas[i].col >= cols_) return false;
+            if (i > 0) {
+                if (deltas[i].row < deltas[i - 1].row ||
+                    (deltas[i].row == deltas[i - 1].row && deltas[i].col <= deltas[i - 1].col)) {
+                    return false;
+                }
+            }
+        }
+        SparseCsrMatrix next;
+        next.rows_ = rows_;
+        next.cols_ = cols_;
+        next.col_u16_ = col_u16_;
+        next.row_ptr_.resize(size_t(rows_) + 1, 0);
+        const size_t est_nnz = std::min(max_nnz, values_.size() + deltas.size());
+        next.col_idx_.reserve(est_nnz);
+        next.values_.reserve(est_nnz);
+
+        size_t di = 0;
+        const size_t dn = deltas.size();
+        for (uint32_t r = 0; r < rows_; ++r) {
+            uint32_t p = row_ptr_[r];
+            const uint32_t p_end = row_ptr_[size_t(r) + 1];
+            while (p < p_end || (di < dn && deltas[di].row == r)) {
+                uint32_t col = 0;
+                int32_t sum = 0;
+                const bool has_old = (p < p_end);
+                const bool has_d = (di < dn && deltas[di].row == r);
+                if (has_old && (!has_d || col_idx_[p] < deltas[di].col)) {
+                    col = col_idx_[p];
+                    sum = int32_t(values_[p]);
+                    ++p;
+                } else if (has_d && (!has_old || deltas[di].col < col_idx_[p])) {
+                    col = deltas[di].col;
+                    sum = int32_t(deltas[di].delta);
+                    ++di;
+                } else {
+                    col = col_idx_[p];
+                    sum = int32_t(values_[p]) + int32_t(deltas[di].delta);
+                    ++p;
+                    ++di;
+                }
+                if (sum < -128 || sum > 127) return false;
+                if (sum != 0) {
+                    if (next.values_.size() >= max_nnz || next.values_.size() >= UINT32_MAX) {
+                        return false;
+                    }
+                    next.col_idx_.push_back(col);
+                    next.values_.push_back(int8_t(sum));
+                }
+            }
+            next.row_ptr_[size_t(r) + 1] = uint32_t(next.values_.size());
+        }
+        *out = std::move(next);
+        return true;
     }
 
     uint32_t rows() const noexcept { return rows_; }

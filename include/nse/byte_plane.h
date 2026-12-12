@@ -232,19 +232,25 @@ public:
         using struct_detail::checked_mul64;
         if (!stride_) return 0;
         const uint32_t pcols = cols_ / stride_;
-        const uint64_t x_plane = checked_mul64(pcols, k_cols);
+        bool needs_x_plane = false;
         uint64_t max_sub = 0;
         for (const auto& pl : planes_) {
-            if (pl.codec == BytePlaneCodec::Constant && pl.const_val != 0) {
-                max_sub = std::max(max_sub, checked_mul64(k_cols, sizeof(int64_t)));
-            } else if (pl.codec == BytePlaneCodec::ExactLowRank) {
-                uint64_t z_b = checked_mul64(checked_mul64(pl.lowrank->rank(), k_cols), sizeof(int64_t));
-                if (k_cols > 1 && pl.lowrank->denominator() != 1) {
-                    z_b = checked_add64(z_b, checked_mul64(k_cols, sizeof(int64_t)));
+            if (pl.codec == BytePlaneCodec::Constant) {
+                if (pl.const_val != 0 && k_cols > 64u) {
+                    max_sub = std::max(max_sub, checked_mul64(k_cols, sizeof(int64_t)));
                 }
-                max_sub = std::max(max_sub, z_b);
+            } else {
+                needs_x_plane = true;
+                if (pl.codec == BytePlaneCodec::ExactLowRank) {
+                    uint64_t z_b = checked_mul64(checked_mul64(pl.lowrank->rank(), k_cols), sizeof(int64_t));
+                    if (k_cols > 1 && pl.lowrank->denominator() != 1) {
+                        z_b = checked_add64(z_b, checked_mul64(k_cols, sizeof(int64_t)));
+                    }
+                    max_sub = std::max(max_sub, z_b);
+                }
             }
         }
+        const uint64_t x_plane = needs_x_plane ? checked_mul64(pcols, k_cols) : 0;
         return checked_add64(x_plane, max_sub);
     }
 
@@ -304,34 +310,41 @@ public:
         std::vector<int64_t> y(size_t(out_elems), 0);
         if (stats) *stats = StructuredGemmStats{};
 
-        std::vector<uint8_t> x_plane(size_t(struct_detail::checked_mul64(pcols, k_cols)));
+        // H8c: Allocate x_plane lazily only if at least one non-Constant plane is present.
+        std::vector<uint8_t> x_plane;
         for (uint8_t s = 0; s < stride_; ++s) {
             const auto& pl = planes_[s];
-            if (pl.codec == BytePlaneCodec::Constant && pl.const_val == 0) {
-                if (stats) stats->dense_macs += struct_detail::checked_mul64(struct_detail::checked_mul64(rows_, pcols), k_cols);
-                continue;
-            }
-            // De-interleave X^(s)(pcols x k_cols)
-            if (k_cols == 1) {
-                for (uint32_t j = 0; j < pcols; ++j) x_plane[j] = x[size_t(j) * stride_ + s];
-            } else {
-                for (uint32_t j = 0; j < pcols; ++j) {
-                    std::copy_n(x + (size_t(j) * stride_ + s) * k_cols, k_cols, x_plane.data() + size_t(j) * k_cols);
-                }
-            }
-
             if (pl.codec == BytePlaneCodec::Constant) {
+                if (pl.const_val == 0) {
+                    if (stats) stats->dense_macs += struct_detail::checked_mul64(struct_detail::checked_mul64(rows_, pcols), k_cols);
+                    continue;
+                }
+                // Zero-copy Constant plane: sum directly from strided X into a stack buffer (k_cols <= 64).
                 const int64_t c = pl.const_val;
                 if (k_cols == 1) {
                     int64_t sum = 0;
-                    for (uint32_t j = 0; j < pcols; ++j) sum += int64_t(struct_detail::to_i8(x_plane[j]));
+                    for (uint32_t j = 0; j < pcols; ++j) {
+                        sum += int64_t(struct_detail::to_i8(x[size_t(j) * stride_ + s]));
+                    }
                     const int64_t contrib = c * sum;
                     for (uint32_t r = 0; r < rows_; ++r) y[r] += contrib;
                 } else {
-                    std::vector<int64_t> col_sum(k_cols, 0);
+                    int64_t stack_sum[64];
+                    std::vector<int64_t> heap_sum;
+                    int64_t* col_sum = stack_sum;
+                    if (k_cols <= 64u) {
+                        std::fill_n(stack_sum, k_cols, int64_t(0));
+                    } else {
+                        heap_sum.assign(k_cols, 0);
+                        col_sum = heap_sum.data();
+                    }
+                    const size_t x_step = size_t(stride_) * k_cols;
+                    const uint8_t* xj = x + size_t(s) * k_cols;
                     for (uint32_t j = 0; j < pcols; ++j) {
-                        const uint8_t* xj = x_plane.data() + size_t(j) * k_cols;
-                        for (uint32_t k = 0; k < k_cols; ++k) col_sum[k] += int64_t(struct_detail::to_i8(xj[k]));
+                        for (uint32_t k = 0; k < k_cols; ++k) {
+                            col_sum[k] += int64_t(struct_detail::to_i8(xj[k]));
+                        }
+                        xj += x_step;
                     }
                     for (uint32_t k = 0; k < k_cols; ++k) col_sum[k] *= c;
                     for (uint32_t r = 0; r < rows_; ++r) {
@@ -343,18 +356,76 @@ public:
                     stats->dense_macs += struct_detail::checked_mul64(struct_detail::checked_mul64(rows_, pcols), k_cols);
                     stats->factor_proj_macs += struct_detail::checked_mul64(pcols, k_cols);
                 }
-            } else if (pl.codec == BytePlaneCodec::SparseCSR) {
+                continue;
+            }
+
+            // De-interleave X^(s)(pcols x k_cols) lazily for non-Constant planes.
+            if (x_plane.empty()) {
+                x_plane.resize(size_t(struct_detail::checked_mul64(pcols, k_cols)));
+            }
+            if (k_cols == 1) {
+                for (uint32_t j = 0; j < pcols; ++j) x_plane[j] = x[size_t(j) * stride_ + s];
+            } else {
+                const size_t x_step = size_t(stride_) * k_cols;
+                const uint8_t* src = x + size_t(s) * k_cols;
+                uint8_t* dst = x_plane.data();
+                for (uint32_t j = 0; j < pcols; ++j) {
+                    std::copy_n(src, k_cols, dst);
+                    src += x_step;
+                    dst += k_cols;
+                }
+            }
+
+            if (pl.codec == BytePlaneCodec::SparseCSR) {
                 pl.sparse->gemm_accumulate(x_plane.data(), k_cols, y.data(), stats);
             } else if (pl.codec == BytePlaneCodec::ExactLowRank) {
                 pl.lowrank->gemm_accumulate(x_plane.data(), k_cols, y.data(), stats);
             } else {
-                for (uint32_t r = 0; r < rows_; ++r) {
-                    const uint8_t* prow = pl.dense.data() + size_t(r) * pcols;
-                    int64_t* yr = y.data() + size_t(r) * k_cols;
-                    for (uint32_t j = 0; j < pcols; ++j) {
-                        const int64_t a = struct_detail::to_i8(prow[j]);
-                        const uint8_t* xj = x_plane.data() + size_t(j) * k_cols;
-                        for (uint32_t k = 0; k < k_cols; ++k) yr[k] += a * int64_t(struct_detail::to_i8(xj[k]));
+                // Dense plane: 65536-tiled int32 stack accumulation (65536 * 128^2 = 2^30 < INT32_MAX)
+                // enables vectorizable int32 MACs without overflow or repeated int64 memory traffic.
+                if (k_cols == 1) {
+                    for (uint32_t r = 0; r < rows_; ++r) {
+                        const uint8_t* prow = pl.dense.data() + size_t(r) * pcols;
+                        int64_t sum = 0;
+                        for (uint32_t j0 = 0; j0 < pcols; j0 += 65536u) {
+                            const uint32_t j_end = std::min<uint32_t>(pcols, j0 + 65536u);
+                            int32_t block = 0;
+                            for (uint32_t j = j0; j < j_end; ++j) {
+                                block += int32_t(struct_detail::to_i8(prow[j])) * int32_t(struct_detail::to_i8(x_plane[j]));
+                            }
+                            sum += int64_t(block);
+                        }
+                        y[r] += sum;
+                    }
+                } else if (k_cols <= 64u) {
+                    for (uint32_t r = 0; r < rows_; ++r) {
+                        const uint8_t* prow = pl.dense.data() + size_t(r) * pcols;
+                        int64_t* yr = y.data() + size_t(r) * k_cols;
+                        for (uint32_t j0 = 0; j0 < pcols; j0 += 65536u) {
+                            const uint32_t j_end = std::min<uint32_t>(pcols, j0 + 65536u);
+                            int32_t acc[64];
+                            std::fill_n(acc, k_cols, int32_t(0));
+                            for (uint32_t j = j0; j < j_end; ++j) {
+                                const int32_t a = struct_detail::to_i8(prow[j]);
+                                const uint8_t* xj = x_plane.data() + size_t(j) * k_cols;
+                                for (uint32_t k = 0; k < k_cols; ++k) {
+                                    acc[k] += a * int32_t(struct_detail::to_i8(xj[k]));
+                                }
+                            }
+                            for (uint32_t k = 0; k < k_cols; ++k) yr[k] += int64_t(acc[k]);
+                        }
+                    }
+                } else {
+                    for (uint32_t r = 0; r < rows_; ++r) {
+                        const uint8_t* prow = pl.dense.data() + size_t(r) * pcols;
+                        int64_t* yr = y.data() + size_t(r) * k_cols;
+                        for (uint32_t j = 0; j < pcols; ++j) {
+                            const int64_t a = struct_detail::to_i8(prow[j]);
+                            const uint8_t* xj = x_plane.data() + size_t(j) * k_cols;
+                            for (uint32_t k = 0; k < k_cols; ++k) {
+                                yr[k] += a * int64_t(struct_detail::to_i8(xj[k]));
+                            }
+                        }
                     }
                 }
                 if (stats) {

@@ -34,6 +34,22 @@ struct StorageOptions {
     // Zero disables retention. This is not a total process/VRAM memory cap.
     uint64_t max_prepared_cache_bytes=0;
 };
+struct StructuredStats {
+    uint64_t incremental_plan_patches=0;
+    uint64_t lowrank_factor_patches=0;
+    uint64_t lowrank_collinear_merges=0;
+    uint64_t auto_dense_lowrank_patches=0;
+    uint64_t content_dedup_hits=0;
+    uint64_t sidecar_loaded_plans=0;
+    uint64_t multi_gemm_calls=0;
+    uint64_t multi_gemm_projections=0;
+};
+struct MultiGemmResult {
+    std::vector<std::vector<int64_t>> outputs;
+    std::vector<StructuredRoute> routes;
+    std::vector<StructuredGemmStats> stats;
+    uint32_t cache_hits=0;
+};
 enum class JobStatus { Queued, Prepared, Computed, Completed, Cancelled, Failed };
 namespace storage_detail { struct Control;struct Job; }
 
@@ -87,6 +103,12 @@ public:
     // Copy-on-write: changed pages are re-encoded using the existing model bank.
     // Old jobs pin their admitted version; new readers must obtain the new cap.
     StorageCapability write(const StorageCapability&,uint32_t caller_asid,uint64_t offset,const std::vector<uint8_t>&);
+    // Online algebraic low-rank update: validates old_w + delta_U * delta_V^T in [-128, 127],
+    // commits a new CoW version, and incrementally patches cached ExactLowRank plans in
+    // O((M + N) * delta_r) with collinear factor merging.
+    StorageCapability write_lowrank_delta(const StorageCapability&,uint32_t caller_asid,
+                                          int32_t delta_r,const int32_t* delta_u,const int32_t* delta_v,
+                                          const ExactLowRankLowRankPatchConfig& cfg={});
     // Refit a bounded coordinate candidate; replace only if packed arrays shrink.
     StorageCapability optimize(const StorageCapability&,uint32_t caller_asid);
     StorageCapability grant(const StorageCapability&,uint32_t caller_asid,uint32_t target_asid,uint32_t rights);
@@ -100,11 +122,22 @@ public:
     std::shared_ptr<ComputeJob> submit_gemm(const StorageCapability&,uint32_t caller_asid,
                                             const std::vector<uint8_t>& input,uint32_t k_cols,
                                             StructuredDispatchOptions options={});
+    // Shared-input multi-projection GEMM: validates all capabilities and dimensions
+    // upfront, pins versions under CoW, and runs all projections against shared_input
+    // with per-projection LRU and cross-handle content-addressed plan reuse.
+    MultiGemmResult execute_multi_gemm(const std::vector<StorageCapability>& caps,uint32_t caller_asid,
+                                       const std::vector<uint8_t>& shared_input,uint32_t k_cols,
+                                       StructuredDispatchOptions options={});
+    // Persistent CRC-32 verified binary plan sidecar (atomic write via .tmp + rename).
+    size_t save_plan_cache(const std::string& path) const;
+    size_t load_plan_cache(const std::string& path);
     uint64_t arena_used_bytes() const;
     uint64_t current_object_bytes() const;
     // Conservative logical charge of retained LRU cache entries, not allocation/RSS.
     uint64_t prepared_cache_charge() const;
     size_t prepared_cache_entries() const;
+    uint64_t incremental_plan_patches() const;
+    StructuredStats structured_stats() const;
     uint64_t journal_sequence() const;
     bool repaired_tail() const;
 };
