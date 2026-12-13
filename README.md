@@ -248,3 +248,17 @@ Stacked on the PR #34 dual-compile kernels, `include/nse/gno_device_kernels.h`, 
 ```
 
 See [Zero-Bank-Conflict Swizzled & Shared-Basis Batch report](docs/gno-cuda-zero-conflict-kernels.md) and [Track A simulation results](docs/gno-warp-swizzled-results.json).
+
+### End-to-End Zero-Decompression Compressed Transformer Decoder Layer Engine (Super-Track 2)
+
+Stacked on Track A (PR #37), `include/nse/gno_transformer_block.h`, `tests/test_gno_transformer_block.cpp`, and `tools/gno_transformer_block_bench.cpp` compose Track A's zero-bank-conflict Warp-32 compressed kernels into a complete 7-projection Transformer decoder layer ($W_Q, W_K, W_V$, exact integer causal multi-head attention, $W_O + \text{skip}$, $W_{\text{gate}}/W_{\text{up}} + \text{exact integer gated activation}$, $W_{\text{down}} + \text{skip}$):
+- **Fused QKV (`M=3`) and Gate+Up (`M=2`) shared-basis launches** cut GEMM kernel launches from **7 to 4** (`-42.86%`) with **100% bit-exact `int64_t`/`int8_t` parity** across `DenseReference`, `IndependentCompressed`, and `FusedZeroDecomp` (`K=1, 8, 16`, plus 2-layer chained decoder).
+- **Zero-decompression & zero-conflict invariants** across both `lowrank_fused` (`5.73x` weight CR) and `heterogeneous_3codec` (`7.18x` weight CR, mixing `ExactLowRankPage`, swizzled `BytePlaneDirect4`, and warp-cooperative `BlockLz`): exact **`0` shared-memory bank conflicts**, **`0 B` decompressed weight writeback**, and **`<= 39,048 B` (`<= 48 KiB`) max shared memory**.
+- **Deterministic Warp-32 analytical HBM traffic reduction**: `6.07x–8.05x` (`-83.53%` to `-87.58%`) vs. dense (`1.21x–1.30x` vs. independent compressed) on `lowrank_fused`, and `7.23x–8.94x` (`-86.17%` to `-88.82%`) vs. dense (`1.29x–1.31x` vs. independent compressed) on `heterogeneous_3codec` (analytical Warp-32 simulator counters only; physical CUDA GPU wall-clock validation remains tracked in Issue #1).
+
+```sh
+./build-rel/nse_gno_transformer_block_tests
+./build-rel/nse_gno_transformer_block_bench docs/gno-transformer-block-results.json
+```
+
+See [Zero-Decompression Transformer Decoder Layer report](docs/gno-transformer-block.md) and [reproducible Warp-32 results](docs/gno-transformer-block-results.json).

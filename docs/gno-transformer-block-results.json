@@ -1,0 +1,447 @@
+{
+  "methodology": "Deterministic Warp-32 functional simulation of a complete 7-projection Transformer decoder layer (Q/K/V, exact integer multi-head causal attention, O + skip, Gate/Up + exact integer ReLU-gate, Down + skip) with 128B coalesced HBM transaction counting, 32-bank shared-memory conflict counting, and analytical HBM roofline ratios. Host CPU timings are indicative simulator runtimes only; physical CUDA GPU wall-clock validation is tracked separately in Issue #1.",
+  "warp_size": 32,
+  "hbm_cacheline_bytes": 128,
+  "smem_banks": 32,
+  "smem_limit_bytes": 49152,
+  "results": [
+    {
+      "profile": "lowrank_fused",
+      "codecs": "7x ExactLowRankPage (QKV shared V, Gate/Up shared V)",
+      "d_model": 256,
+      "d_ff": 512,
+      "num_heads": 4,
+      "rank": 2,
+      "K": 1,
+      "logical_weight_bytes": 655360,
+      "compressed_weight_bytes": 114408,
+      "weight_compression_ratio": 5.7283,
+      "bit_exact_independent_vs_dense": true,
+      "bit_exact_fused_vs_dense": true,
+      "dense_reference":       {
+        "gemm_launches": 7,
+        "warp_waves": 36608,
+        "active_lane_utilization_pct": 93.9030,
+        "hbm_read_tx_128b": 46592,
+        "hbm_write_tx_128b": 2304,
+        "total_hbm_bytes": 6258688,
+        "decompressed_hbm_writeback_bytes": 0,
+        "max_smem_bytes": 0,
+        "smem_bank_conflicts": 0,
+        "indicative_host_cpu_ms": 7.1185,
+        "stage_hbm_bytes": {
+          "qkv": 1998848,
+          "o_proj": 688128,
+          "gate_up": 2359296,
+          "down_proj": 1212416
+        }
+      },
+      "independent_compressed":       {
+        "gemm_launches": 7,
+        "warp_waves": 33596,
+        "active_lane_utilization_pct": 24.6298,
+        "hbm_read_tx_128b": 9511,
+        "hbm_write_tx_128b": 272,
+        "total_hbm_bytes": 1252224,
+        "decompressed_hbm_writeback_bytes": 0,
+        "max_smem_bytes": 920,
+        "smem_bank_conflicts": 0,
+        "indicative_host_cpu_ms": 7.1369,
+        "stage_hbm_bytes": {
+          "qkv": 360320,
+          "o_proj": 106240,
+          "gate_up": 463616,
+          "down_proj": 322048
+        }
+      },
+      "fused_zero_decomp":       {
+        "gemm_launches": 4,
+        "warp_waves": 31164,
+        "active_lane_utilization_pct": 19.1459,
+        "hbm_read_tx_128b": 7751,
+        "hbm_write_tx_128b": 304,
+        "total_hbm_bytes": 1031040,
+        "decompressed_hbm_writeback_bytes": 0,
+        "max_smem_bytes": 920,
+        "smem_bank_conflicts": 0,
+        "indicative_host_cpu_ms": 6.2586,
+        "stage_hbm_bytes": {
+          "qkv": 245632,
+          "o_proj": 110336,
+          "gate_up": 336640,
+          "down_proj": 338432
+        }
+      },
+      "analytical_hbm_speedup_fused_vs_dense": 6.0703,
+      "analytical_hbm_speedup_fused_vs_independent": 1.2145,
+      "analytical_hbm_speedup_independent_vs_dense": 4.9981,
+      "hbm_reduction_fused_vs_dense_pct": 83.5263,
+      "hbm_reduction_fused_vs_independent_pct": 17.6633
+    },
+    {
+      "profile": "lowrank_fused",
+      "codecs": "7x ExactLowRankPage (QKV shared V, Gate/Up shared V)",
+      "d_model": 256,
+      "d_ff": 512,
+      "num_heads": 4,
+      "rank": 2,
+      "K": 8,
+      "logical_weight_bytes": 655360,
+      "compressed_weight_bytes": 114408,
+      "weight_compression_ratio": 5.7283,
+      "bit_exact_independent_vs_dense": true,
+      "bit_exact_fused_vs_dense": true,
+      "dense_reference":       {
+        "gemm_launches": 7,
+        "warp_waves": 173056,
+        "active_lane_utilization_pct": 99.0015,
+        "hbm_read_tx_128b": 344064,
+        "hbm_write_tx_128b": 3456,
+        "total_hbm_bytes": 44482560,
+        "decompressed_hbm_writeback_bytes": 0,
+        "max_smem_bytes": 0,
+        "smem_bank_conflicts": 0,
+        "indicative_host_cpu_ms": 48.0666,
+        "stage_hbm_bytes": {
+          "qkv": 14303232,
+          "o_proj": 4767744,
+          "gate_up": 16973824,
+          "down_proj": 8437760
+        }
+      },
+      "independent_compressed":       {
+        "gemm_launches": 7,
+        "warp_waves": 67132,
+        "active_lane_utilization_pct": 68.8276,
+        "hbm_read_tx_128b": 46569,
+        "hbm_write_tx_128b": 9728,
+        "total_hbm_bytes": 7206016,
+        "decompressed_hbm_writeback_bytes": 0,
+        "max_smem_bytes": 5128,
+        "smem_bank_conflicts": 0,
+        "indicative_host_cpu_ms": 26.2987,
+        "stage_hbm_bytes": {
+          "qkv": 2016640,
+          "o_proj": 657664,
+          "gate_up": 2507520,
+          "down_proj": 2024192
+        }
+      },
+      "fused_zero_decomp":       {
+        "gemm_launches": 4,
+        "warp_waves": 54332,
+        "active_lane_utilization_pct": 61.6604,
+        "hbm_read_tx_128b": 33257,
+        "hbm_write_tx_128b": 9920,
+        "total_hbm_bytes": 5526656,
+        "decompressed_hbm_writeback_bytes": 0,
+        "max_smem_bytes": 5128,
+        "smem_bank_conflicts": 0,
+        "indicative_host_cpu_ms": 20.3195,
+        "stage_hbm_bytes": {
+          "qkv": 1148288,
+          "o_proj": 665856,
+          "gate_up": 1811200,
+          "down_proj": 1901312
+        }
+      },
+      "analytical_hbm_speedup_fused_vs_dense": 8.0487,
+      "analytical_hbm_speedup_fused_vs_independent": 1.3039,
+      "analytical_hbm_speedup_independent_vs_dense": 6.1730,
+      "hbm_reduction_fused_vs_dense_pct": 87.5757,
+      "hbm_reduction_fused_vs_independent_pct": 23.3050
+    },
+    {
+      "profile": "lowrank_fused",
+      "codecs": "7x ExactLowRankPage (QKV shared V, Gate/Up shared V)",
+      "d_model": 256,
+      "d_ff": 512,
+      "num_heads": 4,
+      "rank": 2,
+      "K": 16,
+      "logical_weight_bytes": 655360,
+      "compressed_weight_bytes": 114408,
+      "weight_compression_ratio": 5.7283,
+      "bit_exact_independent_vs_dense": true,
+      "bit_exact_fused_vs_dense": true,
+      "dense_reference":       {
+        "gemm_launches": 7,
+        "warp_waves": 334592,
+        "active_lane_utilization_pct": 99.6557,
+        "hbm_read_tx_128b": 679936,
+        "hbm_write_tx_128b": 4608,
+        "total_hbm_bytes": 87621632,
+        "decompressed_hbm_writeback_bytes": 0,
+        "max_smem_bytes": 0,
+        "smem_bank_conflicts": 0,
+        "indicative_host_cpu_ms": 94.6558,
+        "stage_hbm_bytes": {
+          "qkv": 25362432,
+          "o_proj": 9502720,
+          "gate_up": 33816576,
+          "down_proj": 18939904
+        }
+      },
+      "independent_compressed":       {
+        "gemm_launches": 7,
+        "warp_waves": 106236,
+        "active_lane_utilization_pct": 85.0294,
+        "hbm_read_tx_128b": 89177,
+        "hbm_write_tx_128b": 36864,
+        "total_hbm_bytes": 16133248,
+        "decompressed_hbm_writeback_bytes": 0,
+        "max_smem_bytes": 9864,
+        "smem_bank_conflicts": 0,
+        "indicative_host_cpu_ms": 48.7707,
+        "stage_hbm_bytes": {
+          "qkv": 4388224,
+          "o_proj": 1448192,
+          "gate_up": 6095616,
+          "down_proj": 4201216
+        }
+      },
+      "fused_zero_decomp":       {
+        "gemm_launches": 4,
+        "warp_waves": 81276,
+        "active_lane_utilization_pct": 80.5106,
+        "hbm_read_tx_128b": 62041,
+        "hbm_write_tx_128b": 36864,
+        "total_hbm_bytes": 12659840,
+        "decompressed_hbm_writeback_bytes": 0,
+        "max_smem_bytes": 9864,
+        "smem_bank_conflicts": 0,
+        "indicative_host_cpu_ms": 37.0267,
+        "stage_hbm_bytes": {
+          "qkv": 2815360,
+          "o_proj": 1513728,
+          "gate_up": 4391680,
+          "down_proj": 3939072
+        }
+      },
+      "analytical_hbm_speedup_fused_vs_dense": 6.9212,
+      "analytical_hbm_speedup_fused_vs_independent": 1.2744,
+      "analytical_hbm_speedup_independent_vs_dense": 5.4311,
+      "hbm_reduction_fused_vs_dense_pct": 85.5517,
+      "hbm_reduction_fused_vs_independent_pct": 21.5295
+    },
+    {
+      "profile": "heterogeneous_3codec",
+      "codecs": "QKV+Gate/Up ExactLowRankPage, O BytePlaneDirect4(swizzled), Down BlockLz(coop)",
+      "d_model": 256,
+      "d_ff": 512,
+      "num_heads": 4,
+      "rank": 2,
+      "K": 1,
+      "logical_weight_bytes": 655360,
+      "compressed_weight_bytes": 91281,
+      "weight_compression_ratio": 7.1796,
+      "bit_exact_independent_vs_dense": true,
+      "bit_exact_fused_vs_dense": true,
+      "dense_reference":       {
+        "gemm_launches": 7,
+        "warp_waves": 36608,
+        "active_lane_utilization_pct": 93.9030,
+        "hbm_read_tx_128b": 45568,
+        "hbm_write_tx_128b": 2303,
+        "total_hbm_bytes": 6127488,
+        "decompressed_hbm_writeback_bytes": 0,
+        "max_smem_bytes": 0,
+        "smem_bank_conflicts": 0,
+        "indicative_host_cpu_ms": 7.1782,
+        "stage_hbm_bytes": {
+          "qkv": 1802112,
+          "o_proj": 622592,
+          "gate_up": 2490368,
+          "down_proj": 1212416
+        }
+      },
+      "independent_compressed":       {
+        "gemm_launches": 7,
+        "warp_waves": 43298,
+        "active_lane_utilization_pct": 51.5586,
+        "hbm_read_tx_128b": 8048,
+        "hbm_write_tx_128b": 496,
+        "total_hbm_bytes": 1093632,
+        "decompressed_hbm_writeback_bytes": 0,
+        "max_smem_bytes": 16816,
+        "smem_bank_conflicts": 0,
+        "indicative_host_cpu_ms": 14.6997,
+        "stage_hbm_bytes": {
+          "qkv": 345472,
+          "o_proj": 118656,
+          "gate_up": 483072,
+          "down_proj": 146432
+        }
+      },
+      "fused_zero_decomp":       {
+        "gemm_launches": 4,
+        "warp_waves": 40866,
+        "active_lane_utilization_pct": 48.9792,
+        "hbm_read_tx_128b": 6125,
+        "hbm_write_tx_128b": 496,
+        "total_hbm_bytes": 847488,
+        "decompressed_hbm_writeback_bytes": 0,
+        "max_smem_bytes": 16816,
+        "smem_bank_conflicts": 0,
+        "indicative_host_cpu_ms": 13.9833,
+        "stage_hbm_bytes": {
+          "qkv": 230784,
+          "o_proj": 118272,
+          "gate_up": 352000,
+          "down_proj": 146432
+        }
+      },
+      "analytical_hbm_speedup_fused_vs_dense": 7.2302,
+      "analytical_hbm_speedup_fused_vs_independent": 1.2904,
+      "analytical_hbm_speedup_independent_vs_dense": 5.6029,
+      "hbm_reduction_fused_vs_dense_pct": 86.1691,
+      "hbm_reduction_fused_vs_independent_pct": 22.5070
+    },
+    {
+      "profile": "heterogeneous_3codec",
+      "codecs": "QKV+Gate/Up ExactLowRankPage, O BytePlaneDirect4(swizzled), Down BlockLz(coop)",
+      "d_model": 256,
+      "d_ff": 512,
+      "num_heads": 4,
+      "rank": 2,
+      "K": 8,
+      "logical_weight_bytes": 655360,
+      "compressed_weight_bytes": 91281,
+      "weight_compression_ratio": 7.1796,
+      "bit_exact_independent_vs_dense": true,
+      "bit_exact_fused_vs_dense": true,
+      "dense_reference":       {
+        "gemm_launches": 7,
+        "warp_waves": 173056,
+        "active_lane_utilization_pct": 99.0015,
+        "hbm_read_tx_128b": 344064,
+        "hbm_write_tx_128b": 3328,
+        "total_hbm_bytes": 44466176,
+        "decompressed_hbm_writeback_bytes": 0,
+        "max_smem_bytes": 0,
+        "smem_bank_conflicts": 0,
+        "indicative_host_cpu_ms": 48.5401,
+        "stage_hbm_bytes": {
+          "qkv": 12713984,
+          "o_proj": 4243456,
+          "gate_up": 19070976,
+          "down_proj": 8437760
+        }
+      },
+      "independent_compressed":       {
+        "gemm_launches": 7,
+        "warp_waves": 148733,
+        "active_lane_utilization_pct": 81.4686,
+        "hbm_read_tx_128b": 42102,
+        "hbm_write_tx_128b": 8864,
+        "total_hbm_bytes": 6523648,
+        "decompressed_hbm_writeback_bytes": 0,
+        "max_smem_bytes": 39048,
+        "smem_bank_conflicts": 0,
+        "indicative_host_cpu_ms": 72.3030,
+        "stage_hbm_bytes": {
+          "qkv": 1889152,
+          "o_proj": 1378176,
+          "gate_up": 2520064,
+          "down_proj": 736256
+        }
+      },
+      "fused_zero_decomp":       {
+        "gemm_launches": 4,
+        "warp_waves": 135933,
+        "active_lane_utilization_pct": 79.7943,
+        "hbm_read_tx_128b": 29814,
+        "hbm_write_tx_128b": 9024,
+        "total_hbm_bytes": 4971264,
+        "decompressed_hbm_writeback_bytes": 0,
+        "max_smem_bytes": 39048,
+        "smem_bank_conflicts": 0,
+        "indicative_host_cpu_ms": 66.6790,
+        "stage_hbm_bytes": {
+          "qkv": 1127296,
+          "o_proj": 1390464,
+          "gate_up": 1733632,
+          "down_proj": 719872
+        }
+      },
+      "analytical_hbm_speedup_fused_vs_dense": 8.9446,
+      "analytical_hbm_speedup_fused_vs_independent": 1.3123,
+      "analytical_hbm_speedup_independent_vs_dense": 6.8162,
+      "hbm_reduction_fused_vs_dense_pct": 88.8201,
+      "hbm_reduction_fused_vs_independent_pct": 23.7963
+    },
+    {
+      "profile": "heterogeneous_3codec",
+      "codecs": "QKV+Gate/Up ExactLowRankPage, O BytePlaneDirect4(swizzled), Down BlockLz(coop)",
+      "d_model": 256,
+      "d_ff": 512,
+      "num_heads": 4,
+      "rank": 2,
+      "K": 16,
+      "logical_weight_bytes": 655360,
+      "compressed_weight_bytes": 91281,
+      "weight_compression_ratio": 7.1796,
+      "bit_exact_independent_vs_dense": true,
+      "bit_exact_fused_vs_dense": true,
+      "dense_reference":       {
+        "gemm_launches": 7,
+        "warp_waves": 334592,
+        "active_lane_utilization_pct": 99.6557,
+        "hbm_read_tx_128b": 712704,
+        "hbm_write_tx_128b": 4096,
+        "total_hbm_bytes": 91750400,
+        "decompressed_hbm_writeback_bytes": 0,
+        "max_smem_bytes": 0,
+        "smem_bank_conflicts": 0,
+        "indicative_host_cpu_ms": 96.0783,
+        "stage_hbm_bytes": {
+          "qkv": 25362432,
+          "o_proj": 9502720,
+          "gate_up": 37945344,
+          "down_proj": 18939904
+        }
+      },
+      "independent_compressed":       {
+        "gemm_launches": 7,
+        "warp_waves": 270930,
+        "active_lane_utilization_pct": 86.9505,
+        "hbm_read_tx_128b": 90149,
+        "hbm_write_tx_128b": 33280,
+        "total_hbm_bytes": 15798912,
+        "decompressed_hbm_writeback_bytes": 0,
+        "max_smem_bytes": 39048,
+        "smem_bank_conflicts": 0,
+        "indicative_host_cpu_ms": 140.3261,
+        "stage_hbm_bytes": {
+          "qkv": 4387712,
+          "o_proj": 4159232,
+          "gate_up": 6106112,
+          "down_proj": 1145856
+        }
+      },
+      "fused_zero_decomp":       {
+        "gemm_launches": 4,
+        "warp_waves": 245970,
+        "active_lane_utilization_pct": 85.6523,
+        "hbm_read_tx_128b": 61701,
+        "hbm_write_tx_128b": 33280,
+        "total_hbm_bytes": 12157568,
+        "decompressed_hbm_writeback_bytes": 0,
+        "max_smem_bytes": 39048,
+        "smem_bank_conflicts": 0,
+        "indicative_host_cpu_ms": 130.1794,
+        "stage_hbm_bytes": {
+          "qkv": 2814848,
+          "o_proj": 3925760,
+          "gate_up": 4271104,
+          "down_proj": 1145856
+        }
+      },
+      "analytical_hbm_speedup_fused_vs_dense": 7.5468,
+      "analytical_hbm_speedup_fused_vs_independent": 1.2995,
+      "analytical_hbm_speedup_independent_vs_dense": 5.8074,
+      "hbm_reduction_fused_vs_dense_pct": 86.7493,
+      "hbm_reduction_fused_vs_independent_pct": 23.0481
+    }
+  ]
+}
