@@ -106,6 +106,15 @@ public:
 
     void mark_active() noexcept { active_mask_ |= (uint32_t(1u) << cur_lane_); }
 
+    // Per-lane register accumulator + __shfl_down_sync warp-shuffle semantics
+    void set_acc_i64(int64_t v) noexcept { lane_acc_[cur_lane_] = v; }
+    int64_t get_acc_i64() const noexcept { return lane_acc_[cur_lane_]; }
+    void snapshot_acc_for_shfl() noexcept { shfl_snap_ = lane_acc_; }
+    int64_t shfl_down_i64(int64_t v, uint32_t delta) const noexcept {
+        const uint32_t src = cur_lane_ + delta;
+        return (src < kGnoWarpSize) ? shfl_snap_[src] : v;
+    }
+
     void record_smem_footprint(uint32_t bytes) noexcept {
         if (bytes > prof_.smem_footprint_bytes) {
             prof_.smem_footprint_bytes = bytes;
@@ -330,6 +339,8 @@ private:
     uintptr_t smem_base_ = 0u;
     uint32_t cur_lane_ = 0u;
     uint32_t active_mask_ = 0u;
+    std::array<int64_t, kGnoWarpSize> lane_acc_{};
+    std::array<int64_t, kGnoWarpSize> shfl_snap_{};
     std::array<uint32_t, kGnoWarpSize> lane_rd_idx_{};
     std::array<uint32_t, kGnoWarpSize> lane_wr_idx_{};
     std::array<uint32_t, kGnoWarpSize> lane_sm_idx_{};
@@ -598,6 +609,129 @@ inline GnoWarpSimComparison compare_fused_vs_baseline(const GnoDeviceGemmArgs& a
         cmp.hbm_traffic_reduction_pct =
             100.0 * (1.0 - double(cmp.fused.total_hbm_bytes()) /
                                double(std::max<uint64_t>(1u, cmp.baseline.total_hbm_bytes())));
+    }
+    return cmp;
+}
+
+// ============================================================================
+// Track A: Swizzled / Cooperative Fused Direct GEMM Simulator
+// ============================================================================
+inline bool simulate_fused_direct_gemm_swizzled(const GnoDeviceGemmArgs& args,
+                                                const GnoDeviceLowRankDesc& lr,
+                                                GnoWarpProfile& out_prof) {
+    out_prof = GnoWarpProfile{};
+    out_prof.kernel_launches = 1u;
+
+    GnoBp4SwizzledSharedState bp4_smem{};
+    GnoLowRankSharedState lr_smem{};
+    GnoBlockLzCoopSharedState lz_smem{};
+
+    for (uint32_t p = 0u; p < args.num_pages; ++p) {
+        const uint8_t mode = args.extents[p].codec_mode;
+        SimWarpCtx ctx;
+        bool ok = false;
+        if (mode == kGnoCodecBytePlaneDirect4) {
+            ctx.set_smem_base(&bp4_smem);
+            ok = gno_dev::gno_warp_byteplane_direct4_swizzled_gemm(ctx, args, p, bp4_smem);
+        } else if (mode == kGnoCodecLowRankPage) {
+            ctx.set_smem_base(&lr_smem);
+            ok = gno_dev::gno_warp_lowrank_gemm(ctx, args, lr, p, lr_smem);
+        } else if (mode == kGnoCodecBlockLz) {
+            ctx.set_smem_base(&lz_smem);
+            ok = gno_dev::gno_warp_fused_blocklz_coop_gemm(ctx, args, p, lz_smem);
+        } else if (mode == kGnoCodecRaw) {
+            ctx.set_smem_base(&lr_smem);
+            ctx.record_smem_footprint(uint32_t(sizeof(lr_smem.reduce_buf)));
+            ok = gno_dev::gno_warp_raw_page_gemm(ctx, args, p, lr_smem.reduce_buf);
+        } else {
+            return false;
+        }
+        if (!ok) return false;
+        out_prof.merge(ctx.profile());
+    }
+    return true;
+}
+
+// ============================================================================
+// Track A: Multi-Object Shared-Basis V*X Fused Batch LowRank Simulator
+// ============================================================================
+inline bool simulate_shared_basis_lowrank_batch(const GnoDeviceLowRankBatchArgs& batch,
+                                                const GnoDeviceLowRankDesc& lr,
+                                                uint32_t num_pages,
+                                                GnoWarpProfile& out_prof) {
+    out_prof = GnoWarpProfile{};
+    out_prof.kernel_launches = 1u;
+
+    GnoLowRankBatchSharedState smem{};
+    for (uint32_t p = 0u; p < num_pages; ++p) {
+        SimWarpCtx ctx(&smem);
+        if (!gno_dev::gno_warp_shared_basis_lowrank_batch_gemm(ctx, batch, lr, p, smem)) {
+            return false;
+        }
+        out_prof.merge(ctx.profile());
+    }
+    return true;
+}
+
+struct GnoLowRankBatchComparison {
+    GnoWarpProfile fused_batch;         // 1 launch: shared V*X + staged X across M objects
+    GnoWarpProfile independent_lowrank; // M independent gno_warp_lowrank_gemm launches
+    GnoWarpProfile dense_baseline;      // M naive 2-kernel decompress-to-HBM-then-GEMM baselines
+    double speedup_vs_independent = 1.0;
+    double speedup_vs_dense = 1.0;
+    double hbm_reduction_vs_independent_pct = 0.0;
+    double hbm_reduction_vs_dense_pct = 0.0;
+};
+
+inline GnoLowRankBatchComparison compare_shared_basis_lowrank_batch(
+    const GnoDeviceLowRankBatchArgs& batch,
+    const GnoDeviceLowRankDesc& lr,
+    const gno_hybrid::GnoLowRankBasis& lr_basis,
+    uint32_t num_pages,
+    std::vector<std::vector<int64_t>>& y_indep_out,
+    std::vector<std::vector<int64_t>>& y_dense_out,
+    bool& ok_out) {
+    GnoLowRankBatchComparison cmp{};
+    const uint32_t M = batch.num_objects;
+    y_indep_out.assign(M, std::vector<int64_t>(size_t(batch.rows) * batch.K, 0));
+    y_dense_out.assign(M, std::vector<int64_t>(size_t(batch.rows) * batch.K, 0));
+
+    bool ok = simulate_shared_basis_lowrank_batch(batch, lr, num_pages, cmp.fused_batch);
+    cmp.independent_lowrank = GnoWarpProfile{};
+    cmp.independent_lowrank.kernel_launches = M;
+    cmp.dense_baseline = GnoWarpProfile{};
+    cmp.dense_baseline.kernel_launches = 2u * M;
+
+    for (uint32_t m = 0u; ok && m < M; ++m) {
+        GnoDeviceGemmArgs a_ind{};
+        a_ind.arena_base = batch.objects[m].arena_base;
+        a_ind.extents = batch.objects[m].extents;
+        a_ind.X = batch.X;
+        a_ind.Y = y_indep_out[m].data();
+        a_ind.rows = batch.rows;
+        a_ind.cols = batch.cols;
+        a_ind.K = batch.K;
+        a_ind.num_pages = batch.objects[m].num_pages;
+        a_ind.page_size = batch.page_size;
+
+        GnoWarpProfile p_ind{};
+        GnoWarpProfile p_den{};
+        ok = ok && simulate_fused_direct_gemm(a_ind, lr, p_ind);
+        ok = ok && simulate_naive_decompress_then_gemm(a_ind, &lr_basis, y_dense_out[m].data(), p_den);
+        cmp.independent_lowrank.merge(p_ind);
+        cmp.dense_baseline.merge(p_den);
+    }
+    cmp.independent_lowrank.kernel_launches = M;
+    cmp.dense_baseline.kernel_launches = 2u * M;
+    ok_out = ok;
+    if (ok && cmp.fused_batch.total_hbm_bytes() > 0u) {
+        const double fb = double(cmp.fused_batch.total_hbm_bytes());
+        const double ib = double(cmp.independent_lowrank.total_hbm_bytes());
+        const double db = double(cmp.dense_baseline.total_hbm_bytes());
+        cmp.speedup_vs_independent = ib / fb;
+        cmp.speedup_vs_dense = db / fb;
+        cmp.hbm_reduction_vs_independent_pct = 100.0 * (1.0 - fb / std::max(1.0, ib));
+        cmp.hbm_reduction_vs_dense_pct = 100.0 * (1.0 - fb / std::max(1.0, db));
     }
     return cmp;
 }
