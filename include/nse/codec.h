@@ -42,13 +42,54 @@ NSE_HD inline uint32_t p_one(const Model& model, const uint8_t* data, uint32_t i
     for (uint32_t k=0;k<kFeatures;++k) score += int(model.w[bit][k]) * feature(data,i,bit,k,prefix);
     return score < 1 ? 1u : score > 4095 ? 4095u : uint32_t(score);
 }
+#ifndef __CUDA_ARCH__
+namespace codec_detail {
+struct Crc32Slice8Tables {
+    uint32_t t[8][256];
+    Crc32Slice8Tables() {
+        for (uint32_t i = 0; i < 256u; ++i) {
+            uint32_t c = i;
+            for (int j = 0; j < 8; ++j) c = (c >> 1) ^ (0xedb88320u & (0u - (c & 1u)));
+            t[0][i] = c;
+        }
+        for (uint32_t s = 1; s < 8u; ++s) {
+            for (uint32_t i = 0; i < 256u; ++i)
+                t[s][i] = (t[s - 1u][i] >> 8) ^ t[0][t[s - 1u][i] & 0xFFu];
+        }
+    }
+};
+inline const Crc32Slice8Tables& crc32_tables() {
+    static const Crc32Slice8Tables tables;
+    return tables;
+}
+} // namespace codec_detail
+#endif
 NSE_HD inline uint32_t crc32(const uint8_t* data, uint32_t n) {
+#ifndef __CUDA_ARCH__
+    const auto& T = codec_detail::crc32_tables().t;
+    uint32_t c = 0xffffffffu;
+    uint32_t i = 0;
+    for (; i + 8u <= n; i += 8u) {
+        const uint32_t lo = uint32_t(data[i]) | (uint32_t(data[i + 1u]) << 8) |
+                            (uint32_t(data[i + 2u]) << 16) | (uint32_t(data[i + 3u]) << 24);
+        const uint32_t hi = uint32_t(data[i + 4u]) | (uint32_t(data[i + 5u]) << 8) |
+                            (uint32_t(data[i + 6u]) << 16) | (uint32_t(data[i + 7u]) << 24);
+        c ^= lo;
+        c = T[7][c & 0xFFu] ^ T[6][(c >> 8) & 0xFFu] ^
+            T[5][(c >> 16) & 0xFFu] ^ T[4][(c >> 24) & 0xFFu] ^
+            T[3][hi & 0xFFu] ^ T[2][(hi >> 8) & 0xFFu] ^
+            T[1][(hi >> 16) & 0xFFu] ^ T[0][(hi >> 24) & 0xFFu];
+    }
+    for (; i < n; ++i) c = (c >> 8) ^ T[0][(c ^ data[i]) & 0xFFu];
+    return ~c;
+#else
     uint32_t c = 0xffffffffu;
     for (uint32_t i=0;i<n;++i) {
         c ^= data[i];
         for (int j=0;j<8;++j) c = (c >> 1) ^ (0xedb88320u & (0u - (c & 1u)));
     }
     return ~c;
+#endif
 }
 NSE_HD inline void raw_copy(const uint8_t* in, uint8_t* out, uint32_t n, PageMeta& meta) {
     for (uint32_t i=0;i<n;++i) out[i]=in[i];

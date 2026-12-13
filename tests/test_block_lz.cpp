@@ -753,6 +753,120 @@ void test_cycle7_single_pass_page_fused_and_rho_dispatch() {
     CHECK(job_rho->result() == oracle(unique_mat, rows, cols, X32, K32));
 }
 
+
+void test_cycle8_cached_huff_lut_slicing8_crc_and_i32_page_fused() {
+    // 1. Slicing-by-8 host crc32 exact equivalence with crc_tree_page across boundary lengths.
+    const std::vector<uint8_t> buf = make_prng(nse::kPageSize, 0xC8C8123456789ABCull);
+    const uint32_t test_lens[] = {0u, 1u, 7u, 8u, 9u, 15u, 16u, 31u, 32u, 63u, 64u, 127u, 255u, 1024u, 4096u};
+    for (uint32_t len : test_lens) {
+        const uint32_t c_fast = nse::crc32(buf.data(), len);
+        const uint32_t c_tree = nse::crc_tree_page(buf.data(), len);
+        CHECK(c_fast == c_tree);
+    }
+
+    // 2. SharedHuffLutCache exact equivalence with uncached decode + wrong-model safety.
+    const uint32_t rows = 256, cols = 256;
+    std::vector<uint8_t> weights(size_t(rows) * cols);
+    uint64_t st = 0x8888777766665555ull;
+    for (size_t i = 0; i < weights.size(); ++i) {
+        st = st * 6364136223846793005ull + 1442695040888963407ull;
+        // Laplacish INT8 weights favoring shared-Huffman direct/split encoding
+        const int v = int((st >> 56) & 7u) - 4;
+        weights[i] = uint8_t(int8_t(v));
+    }
+    const nse::Model shared_m = nse::train_block_lz_shared_model(weights.data(), weights.size());
+    nse::SharedHuffLutCache cache;
+    CHECK(nse::build_shared_huff_lut_cache(&shared_m, cache));
+    CHECK(cache.ready && cache.valid_mask != 0);
+
+    // Wrong model pointer must safely miss cache and still decode via fallback.
+    nse::Model other_m = shared_m;
+    other_m.w[0][4] ^= 1; // corrupt header CRC in copy
+    nse::BlockLzDecodeScratch scratch;
+    for (uint32_t p = 0; p < 4u; ++p) {
+        uint8_t coded[nse::kPageSize];
+        uint8_t dec_uncached[nse::kPageSize];
+        uint8_t dec_cached[nse::kPageSize];
+        const uint8_t* page = weights.data() + size_t(p) * nse::kPageSize;
+        const nse::PageMeta meta = nse::encode_block_lz(page, nse::kPageSize, coded, &shared_m);
+        CHECK(nse::decode_block_lz(coded, meta, dec_uncached, nse::kPageSize, &scratch, &shared_m, nullptr));
+        CHECK(nse::decode_block_lz(coded, meta, dec_cached, nse::kPageSize, &scratch, &shared_m, &cache));
+        CHECK(std::memcmp(dec_uncached, page, nse::kPageSize) == 0);
+        CHECK(std::memcmp(dec_cached, page, nse::kPageSize) == 0);
+        // Cache mismatch against different model pointer still succeeds when valid model passed
+        nse::SharedHuffLutCache stale_cache = cache;
+        stale_cache.model = &other_m;
+        CHECK(nse::decode_block_lz(coded, meta, dec_cached, nse::kPageSize, &scratch, &shared_m, &stale_cache));
+        CHECK(std::memcmp(dec_cached, page, nse::kPageSize) == 0);
+    }
+
+    // 3. Exact int32-accumulated PageFused matvec + gemm (single-pass & multi-page, extreme -128 * -128).
+    auto oracle = [](const std::vector<uint8_t>& A, uint32_t R, uint32_t C,
+                     const std::vector<uint8_t>& X, uint32_t K) {
+        std::vector<int64_t> Y(size_t(R) * K, 0);
+        for (uint32_t r = 0; r < R; ++r)
+            for (uint32_t c = 0; c < C; ++c) {
+                const int64_t av = int64_t(nse::signed_byte(A[size_t(r) * C + c]));
+                for (uint32_t k = 0; k < K; ++k)
+                    Y[size_t(r) * K + k] += av * int64_t(nse::signed_byte(X[size_t(c) * K + k]));
+            }
+        return Y;
+    };
+
+    auto make_blz_packed = [](const std::vector<uint8_t>& data) {
+        nse::Model sm = nse::train_block_lz_shared_model(data.data(), data.size());
+        nse::PackedMatrix pm;
+        pm.logical_bytes = data.size();
+        pm.models = {sm};
+        pm.types = {nse::kBlockLzModel};
+        uint8_t coded[nse::kPageSize];
+        for (uint64_t at = 0; at < data.size(); at += nse::kPageSize) {
+            const uint32_t n = uint32_t(std::min<uint64_t>(nse::kPageSize, data.size() - at));
+            const auto meta = nse::encode_block_lz(data.data() + at, n, coded, &sm);
+            const uint32_t sel = meta.mode == nse::kNeural ? 1u : 0u;
+            pm.pages.push_back({pm.payload.size(), meta.size, sel, meta.crc, 0});
+            const uint8_t* ptr = sel ? coded : (data.data() + at);
+            if (meta.size) pm.payload.insert(pm.payload.end(), ptr, ptr + meta.size);
+        }
+        return pm;
+    };
+
+    // 3a. Single-pass (cols=256 divides 4096) with extreme signed bytes (-128 * -128 = +16384 per MAC).
+    std::vector<uint8_t> extreme(size_t(64) * 256, uint8_t(int8_t(-128)));
+    for (size_t i = 0; i < extreme.size(); i += 17) extreme[i] = uint8_t(int8_t(127));
+    for (uint32_t r = 0; r < 64; ++r) extreme[size_t(r) * 256] = uint8_t(r); // ensure unique rows
+    nse::PackedMatrix pm_ext = make_blz_packed(extreme);
+    for (uint32_t K : {1u, 3u, 4u, 7u, 8u, 13u, 32u}) {
+        const uint64_t x_b = uint64_t(256) * K;
+        const uint64_t y_b = uint64_t(64) * sizeof(int64_t) * K;
+        const uint64_t budget = x_b + y_b + pm_ext.payload.size() + 4096ull;
+        nse::DispatchOptions opt{budget, K, true, 0};
+        auto disp = nse::PreparedDispatch::prepare(pm_ext, 64, 256, opt);
+        CHECK(disp.route() == nse::ComputeRoute::PageFused);
+        CHECK(disp.single_pass_eligible());
+        std::vector<uint8_t> X(size_t(256) * K, uint8_t(int8_t(-128)));
+        const auto got = disp.gemm(X, K);
+        CHECK(got == oracle(extreme, 64, 256, X, K));
+    }
+
+    // 3b. Multi-page row-straddling (cols=300 does NOT divide 4096) across K=1, 7, 16.
+    std::vector<uint8_t> straddle = make_prng(size_t(32) * 300, 0xCAFEBABE12345678ull);
+    for (size_t i = 0; i < straddle.size(); i += 2) straddle[i] = uint8_t(int8_t(-128));
+    nse::PackedMatrix pm_str = make_blz_packed(straddle);
+    for (uint32_t K : {1u, 7u, 16u}) {
+        const uint64_t x_b = uint64_t(300) * K;
+        const uint64_t y_b = uint64_t(32) * sizeof(int64_t) * K;
+        const uint64_t budget = x_b + y_b + pm_str.payload.size() + 4096ull;
+        nse::DispatchOptions opt{budget, K, true, 0};
+        auto disp = nse::PreparedDispatch::prepare(pm_str, 32, 300, opt);
+        CHECK(disp.route() == nse::ComputeRoute::PageFused);
+        CHECK(!disp.single_pass_eligible());
+        const auto X = make_prng(size_t(300) * K, 0x11223344ull + K);
+        const auto got = disp.gemm(X, K);
+        CHECK(got == oracle(straddle, 32, 300, X, K));
+    }
+}
+
 int main() {
     test_transform_bijections();
     test_roundtrip_patterns();
@@ -766,6 +880,7 @@ int main() {
     test_cycle6_page_fused_gemm();
     test_cycle7_edit_invariant_shared_huff_dedup();
     test_cycle7_single_pass_page_fused_and_rho_dispatch();
+    test_cycle8_cached_huff_lut_slicing8_crc_and_i32_page_fused();
     std::cout << "test_block_lz passed\n";
     return 0;
 }

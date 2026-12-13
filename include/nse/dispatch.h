@@ -64,6 +64,7 @@ class PreparedDispatch {
     std::vector<RouteEstimate> estimates_;
     std::unique_ptr<PreparedMatvec> direct_;
     std::unique_ptr<PackedMatrix> fused_packed_;
+    std::unique_ptr<SharedHuffLutCache> fused_huff_cache_;
     std::vector<uint8_t> values_;
     std::vector<uint32_t> row_ids_;
     PreparedDispatch()=default;
@@ -81,6 +82,7 @@ public:
             single_pass_eligible_=other.single_pass_eligible_;
             estimates_=std::move(other.estimates_);direct_=std::move(other.direct_);
             fused_packed_=std::move(other.fused_packed_);
+            fused_huff_cache_=std::move(other.fused_huff_cache_);
             values_=std::move(other.values_);row_ids_=std::move(other.row_ids_);
             other.rows_=0;other.cols_=0;other.unique_rows_=0;other.batch_cols_=1;
             other.working_bytes_=0;other.page_count_=0;other.compressed_bytes_=0;
@@ -220,6 +222,15 @@ public:
                     allocation.page_count);
             }
             out.fused_packed_=std::make_unique<PackedMatrix>(std::move(owned));
+            for(size_t m=0;m<out.fused_packed_->models.size()&&m<out.fused_packed_->types.size();++m){
+                if(out.fused_packed_->types[m]==kBlockLzModel){
+                    auto cache=std::make_unique<SharedHuffLutCache>();
+                    if(build_shared_huff_lut_cache(&out.fused_packed_->models[m],*cache)){
+                        out.fused_huff_cache_=std::move(cache);
+                        break;
+                    }
+                }
+            }
         }else if(out.route_==ComputeRoute::Dense){
             // Materialize dense matrix ONLY when Dense is actually selected,
             // reusing the already-decoded dictionary rows without re-decoding pages.
@@ -256,9 +267,10 @@ public:
             uint8_t tile[kPageSize];
             BlockLzDecodeScratch scratch;
             const auto view=fused_packed_->view();
+            const SharedHuffLutCache* hcache=fused_huff_cache_.get();
             for(uint64_t p=0;p<view.page_count;++p){
                 TileAccess a{};
-                if(!access_tile(view,p,a)||!decode_tile_fast_cpu(a,tile,&scratch))
+                if(!access_tile(view,p,a)||!decode_tile_fast_cpu(a,tile,&scratch,hcache))
                     throw std::runtime_error("page-fused decode failed");
                 const uint64_t end=a.address+a.length;
                 const uint64_t first_row=a.address/cols_,last_row=(end-1)/cols_;
@@ -269,16 +281,19 @@ public:
                     const uint8_t* tptr=tile+(lo-a.address);
                     const uint8_t* xptr=x.data()+size_t(lo-row_start);
                     const size_t seg_len=size_t(hi-lo);
-                    int64_t a0=single_pass_eligible_?0:output[size_t(r)],a1=0,a2=0,a3=0;
+                    // Exact int32 segment accumulation: seg_len <= 4096, |a*x| <= 16384 => |sum| <= 2^26 << INT32_MAX.
+                    int32_t s0=0,s1=0,s2=0,s3=0;
                     size_t i=0;
                     for(;i+4<=seg_len;i+=4){
-                        a0+=int64_t(signed_byte(tptr[i]))*signed_byte(xptr[i]);
-                        a1+=int64_t(signed_byte(tptr[i+1]))*signed_byte(xptr[i+1]);
-                        a2+=int64_t(signed_byte(tptr[i+2]))*signed_byte(xptr[i+2]);
-                        a3+=int64_t(signed_byte(tptr[i+3]))*signed_byte(xptr[i+3]);
+                        s0+=int32_t(signed_byte(tptr[i]))*int32_t(signed_byte(xptr[i]));
+                        s1+=int32_t(signed_byte(tptr[i+1]))*int32_t(signed_byte(xptr[i+1]));
+                        s2+=int32_t(signed_byte(tptr[i+2]))*int32_t(signed_byte(xptr[i+2]));
+                        s3+=int32_t(signed_byte(tptr[i+3]))*int32_t(signed_byte(xptr[i+3]));
                     }
-                    for(;i<seg_len;++i)a0+=int64_t(signed_byte(tptr[i]))*signed_byte(xptr[i]);
-                    output[size_t(r)]=a0+a1+a2+a3;
+                    for(;i<seg_len;++i)s0+=int32_t(signed_byte(tptr[i]))*int32_t(signed_byte(xptr[i]));
+                    const int64_t seg_sum=int64_t(s0+s1+s2+s3);
+                    if(single_pass_eligible_)output[size_t(r)]=seg_sum;
+                    else output[size_t(r)]+=seg_sum;
                 }
             }
             return output;
@@ -314,9 +329,10 @@ public:
             uint8_t tile[kPageSize];
             BlockLzDecodeScratch scratch;
             const auto view=fused_packed_->view();
+            const SharedHuffLutCache* hcache=fused_huff_cache_.get();
             for(uint64_t p=0;p<view.page_count;++p){
                 TileAccess a{};
-                if(!access_tile(view,p,a)||!decode_tile_fast_cpu(a,tile,&scratch))
+                if(!access_tile(view,p,a)||!decode_tile_fast_cpu(a,tile,&scratch,hcache))
                     throw std::runtime_error("page-fused gemm decode failed");
                 const uint64_t end=a.address+a.length;
                 const uint64_t first_row=a.address/cols_,last_row=(end-1)/cols_;
@@ -329,45 +345,40 @@ public:
                     const size_t c0=size_t(lo-row_start);
                     int64_t* yrow=output.data()+size_t(r)*K;
                     uint32_t k0=0;
+                    // Exact int32 segment accumulation: seg_len <= 4096, |av*xv| <= 16384 => |sum| <= 2^26 << INT32_MAX.
                     for(;k0+8<=K;k0+=8){
-                        int64_t a0=single_pass_eligible_?0:yrow[k0];
-                        int64_t a1=single_pass_eligible_?0:yrow[k0+1];
-                        int64_t a2=single_pass_eligible_?0:yrow[k0+2];
-                        int64_t a3=single_pass_eligible_?0:yrow[k0+3];
-                        int64_t a4=single_pass_eligible_?0:yrow[k0+4];
-                        int64_t a5=single_pass_eligible_?0:yrow[k0+5];
-                        int64_t a6=single_pass_eligible_?0:yrow[k0+6];
-                        int64_t a7=single_pass_eligible_?0:yrow[k0+7];
+                        int32_t s[8]={0,0,0,0,0,0,0,0};
                         const uint8_t* xr=X.data()+c0*size_t(K)+k0;
                         for(size_t i=0;i<seg_len;++i,xr+=K){
-                            const int64_t av=signed_byte(tptr[i]);
-                            a0+=av*signed_byte(xr[0]);a1+=av*signed_byte(xr[1]);
-                            a2+=av*signed_byte(xr[2]);a3+=av*signed_byte(xr[3]);
-                            a4+=av*signed_byte(xr[4]);a5+=av*signed_byte(xr[5]);
-                            a6+=av*signed_byte(xr[6]);a7+=av*signed_byte(xr[7]);
+                            const int32_t av=int32_t(signed_byte(tptr[i]));
+                            for(int j=0;j<8;++j)s[j]+=av*int32_t(signed_byte(xr[j]));
                         }
-                        yrow[k0]=a0;yrow[k0+1]=a1;yrow[k0+2]=a2;yrow[k0+3]=a3;
-                        yrow[k0+4]=a4;yrow[k0+5]=a5;yrow[k0+6]=a6;yrow[k0+7]=a7;
+                        if(single_pass_eligible_){
+                            for(int j=0;j<8;++j)yrow[k0+j]=int64_t(s[j]);
+                        }else{
+                            for(int j=0;j<8;++j)yrow[k0+j]+=int64_t(s[j]);
+                        }
                     }
                     for(;k0+4<=K;k0+=4){
-                        int64_t a0=single_pass_eligible_?0:yrow[k0];
-                        int64_t a1=single_pass_eligible_?0:yrow[k0+1];
-                        int64_t a2=single_pass_eligible_?0:yrow[k0+2];
-                        int64_t a3=single_pass_eligible_?0:yrow[k0+3];
+                        int32_t s[4]={0,0,0,0};
                         const uint8_t* xr=X.data()+c0*size_t(K)+k0;
                         for(size_t i=0;i<seg_len;++i,xr+=K){
-                            const int64_t av=signed_byte(tptr[i]);
-                            a0+=av*signed_byte(xr[0]);a1+=av*signed_byte(xr[1]);
-                            a2+=av*signed_byte(xr[2]);a3+=av*signed_byte(xr[3]);
+                            const int32_t av=int32_t(signed_byte(tptr[i]));
+                            for(int j=0;j<4;++j)s[j]+=av*int32_t(signed_byte(xr[j]));
                         }
-                        yrow[k0]=a0;yrow[k0+1]=a1;yrow[k0+2]=a2;yrow[k0+3]=a3;
+                        if(single_pass_eligible_){
+                            for(int j=0;j<4;++j)yrow[k0+j]=int64_t(s[j]);
+                        }else{
+                            for(int j=0;j<4;++j)yrow[k0+j]+=int64_t(s[j]);
+                        }
                     }
                     for(;k0<K;++k0){
-                        int64_t a0=single_pass_eligible_?0:yrow[k0];
+                        int32_t s0=0;
                         const uint8_t* xr=X.data()+c0*size_t(K)+k0;
                         for(size_t i=0;i<seg_len;++i,xr+=K)
-                            a0+=int64_t(signed_byte(tptr[i]))*signed_byte(xr[0]);
-                        yrow[k0]=a0;
+                            s0+=int32_t(signed_byte(tptr[i]))*int32_t(signed_byte(xr[0]));
+                        if(single_pass_eligible_)yrow[k0]=int64_t(s0);
+                        else yrow[k0]+=int64_t(s0);
                     }
                 }
             }
