@@ -1378,4 +1378,260 @@ inline void fused_qkv_sparse_csr_cta_gemm_cpu_sim(
     }
 }
 
+// ============================================================================
+// H12b: Epilogue-Fused int8_t Requantization & 2-Layer Compressed MLP CTA
+//
+// Models register-fused epilogue requantization (ReLU + arithmetic right shift
+// + int8_t clamp) at the end of the 1-kernel persistent-CTA ExactLowRank loop:
+//   - Writes M * K * 1 B (`int8_t`) instead of M * K * 8 B (`int64_t`),
+//     cutting intermediate activation global traffic by exactly 8.0x.
+//   - Chains Layer 1 (`ExactLowRank` with fused int8_t epilogue) directly into
+//     Layer 2 (`SparseCSR` persistent-CTA GEMM) with 0 global weight
+//     decompression bytes.
+// ============================================================================
+
+struct FusedMlpEpilogueConfig {
+    uint32_t requant_shift = 4;
+    bool apply_relu = true;
+};
+
+static_assert(std::is_trivially_copyable_v<FusedMlpEpilogueConfig>,
+              "FusedMlpEpilogueConfig must be trivially copyable POD");
+
+struct FusedMlpCtaStats {
+    uint64_t layer1_global_bytes_read = 0;
+    uint64_t layer1_global_bytes_written = 0;
+    uint64_t layer2_global_bytes_read = 0;
+    uint64_t layer2_global_bytes_written = 0;
+    uint64_t unfused_intermediate_bytes = 0;
+    uint64_t fused_intermediate_bytes = 0;
+    double intermediate_traffic_reduction = 0.0;
+    bool zero_global_weight_decompression = true;
+};
+
+inline int8_t fused_epilogue_requant_i8(
+    int64_t acc,
+    const FusedMlpEpilogueConfig& ep) noexcept {
+    if (ep.apply_relu && acc < 0) {
+        acc = 0;
+    }
+    const int64_t shifted = (ep.requant_shift >= 63u)
+        ? (acc < 0 ? int64_t(-1) : int64_t(0))
+        : (acc >> ep.requant_shift);
+    if (shifted > 127) return int8_t(127);
+    if (shifted < -128) return int8_t(-128);
+    return static_cast<int8_t>(shifted);
+}
+
+// Exact 1-kernel persistent-CTA ExactLowRank simulator with register-fused
+// int8_t epilogue (ReLU + arithmetic right shift + clamp to [-128, 127]).
+// Writes M * K * 1 B (`int8_t`) directly, cutting global writeback by 8.0x
+// compared to writing an int64_t intermediate buffer.
+inline void fused_exact_lowrank_epilogue_i8_cta_cpu_sim(
+    const ExactLowRankMatrix& lr,
+    const int8_t* x_nk,
+    int32_t k,
+    int8_t* y_mk_i8,
+    const FusedMlpEpilogueConfig& ep = {},
+    int32_t m_tiles_per_cta = 1,
+    FusedCtaStats* stats = nullptr) {
+    if (!lr.rows() || !lr.cols()) {
+        throw std::invalid_argument(
+            "fused_exact_lowrank_epilogue_i8_cta_cpu_sim: empty ExactLowRankMatrix");
+    }
+    if (!x_nk || !y_mk_i8) {
+        throw std::invalid_argument(
+            "fused_exact_lowrank_epilogue_i8_cta_cpu_sim: null buffer pointer");
+    }
+    if (k <= 0) {
+        throw std::invalid_argument(
+            "fused_exact_lowrank_epilogue_i8_cta_cpu_sim: k must be > 0");
+    }
+    if (m_tiles_per_cta <= 0) {
+        throw std::invalid_argument(
+            "fused_exact_lowrank_epilogue_i8_cta_cpu_sim: m_tiles_per_cta must be >= 1");
+    }
+
+    const std::vector<uint8_t> blob = lr.serialize();
+    const ExactLowRankDecodedBlob decoded =
+        decode_exact_lowrank_blob_for_cta(blob.data(), blob.size());
+    const ExactLowRankDeviceView view = decoded.view();
+
+    const uint32_t k_cols = static_cast<uint32_t>(k);
+    const uint32_t mt_per_cta = static_cast<uint32_t>(m_tiles_per_cta);
+    (void)struct_detail::checked_mul64(view.rows, k_cols);
+    (void)struct_detail::checked_mul64(view.cols, k_cols);
+
+    const uint32_t grid_x = (k_cols + kFusedLrTileK - 1) / kFusedLrTileK;
+    const uint32_t total_m_tiles = (view.rows + kFusedLrTileM - 1) / kFusedLrTileM;
+    const uint32_t grid_y = (total_m_tiles + mt_per_cta - 1) / mt_per_cta;
+    uint64_t z_projections_computed = 0;
+
+    for (uint32_t by = 0; by < grid_y; ++by) {
+        for (uint32_t bx = 0; bx < grid_x; ++bx) {
+            const uint32_t k0 = bx * kFusedLrTileK;
+            const uint32_t k_tile = std::min<uint32_t>(kFusedLrTileK, k_cols - k0);
+
+            int64_t z_smem[kFusedLrMaxRank][kFusedLrTileK];
+            for (uint32_t t = 0; t < view.rank; ++t) {
+                for (uint32_t lk = 0; lk < k_tile; ++lk) {
+                    z_smem[t][lk] = 0;
+                }
+            }
+
+            // Stage 1: Compute Z_smem[t][lk] = sum_j V[j, t] * X[j, k0 + lk] ONCE per CTA.
+            for (uint32_t j = 0; j < view.cols; ++j) {
+                const int16_t* vj = view.v + size_t(j) * view.rank;
+                const int8_t* xj = x_nk + size_t(j) * k_cols + k0;
+                for (uint32_t t = 0; t < view.rank; ++t) {
+                    const int64_t vjt = int64_t(vj[t]);
+                    if (vjt == 0) continue;
+                    int64_t* zt = z_smem[t];
+                    for (uint32_t lk = 0; lk < k_tile; ++lk) {
+                        zt[lk] += vjt * int64_t(xj[lk]);
+                    }
+                }
+            }
+            ++z_projections_computed;
+
+            // Stage 2: Persistent row-tile loop with register-fused int8_t epilogue.
+            for (uint32_t mt = 0; mt < mt_per_cta; ++mt) {
+                const uint64_t m_base64 =
+                    (uint64_t(by) * mt_per_cta + mt) * kFusedLrTileM;
+                if (m_base64 >= view.rows) break;
+                const uint32_t r0 = static_cast<uint32_t>(m_base64);
+                const uint32_t m_tile = std::min<uint32_t>(kFusedLrTileM, view.rows - r0);
+
+                for (uint32_t li = 0; li < m_tile; ++li) {
+                    const uint32_t i = r0 + li;
+                    const int32_t* ui = view.u + size_t(i) * view.rank;
+                    int8_t* yi = y_mk_i8 + size_t(i) * k_cols + k0;
+
+                    for (uint32_t lk = 0; lk < k_tile; ++lk) {
+                        int64_t acc = 0;
+                        for (uint32_t t = 0; t < view.rank; ++t) {
+                            acc += int64_t(ui[t]) * z_smem[t][lk];
+                        }
+                        if (view.denominator != 1) {
+                            if ((acc % view.denominator) != 0) {
+                                throw std::invalid_argument(
+                                    "fused_exact_lowrank_epilogue_i8_cta_cpu_sim: exact divisibility invariant violated");
+                            }
+                            acc /= view.denominator;
+                        }
+                        if (view.nnz_res > 0) {
+                            const uint32_t p_begin = view.res_row_ptr[i];
+                            const uint32_t p_end = view.res_row_ptr[size_t(i) + 1];
+                            for (uint32_t p = p_begin; p < p_end; ++p) {
+                                const uint32_t col = view.res_col_idx[p];
+                                acc += int64_t(view.res_values[p]) *
+                                       int64_t(x_nk[size_t(col) * k_cols + k0 + lk]);
+                            }
+                        }
+                        yi[lk] = fused_epilogue_requant_i8(acc, ep);
+                    }
+                }
+            }
+        }
+    }
+
+    if (stats) {
+        stats->grid_x = grid_x;
+        stats->grid_y = grid_y;
+        stats->smem_bytes_per_cta = kFusedLrSmemBytes;
+        stats->global_z_bytes = 0;
+        stats->kernel_launches = 1;
+        stats->inter_kernel_syncs = 0;
+        stats->m_tiles_per_cta = mt_per_cta;
+        stats->z_projections_computed = z_projections_computed;
+    }
+}
+
+// Exact 2-layer compressed MLP CTA simulator:
+//   Layer 1: ExactLowRank W1 with register-fused int8_t epilogue -> h_i8 (M1 x K)
+//   Layer 2: SparseCSR W2 persistent-CTA GEMM -> y_out (M2 x K, int64_t)
+// Verifies 0 global weight decompression bytes and 8.0x intermediate traffic
+// reduction (M1 * K * 1 B fused vs M1 * K * 8 B unfused int64_t).
+inline void fused_mlp_2layer_cta_cpu_sim(
+    const ExactLowRankMatrix& w1,
+    const SparseCsrMatrix& w2,
+    const int8_t* x_nk,
+    int32_t k,
+    int64_t* y_out,
+    const FusedMlpEpilogueConfig& ep = {},
+    int32_t m_tiles_per_cta = 1,
+    FusedMlpCtaStats* stats = nullptr) {
+    if (!w1.rows() || !w1.cols() || !w2.rows() || !w2.cols()) {
+        throw std::invalid_argument("fused_mlp_2layer_cta_cpu_sim: empty weight matrix");
+    }
+    if (w1.rows() != w2.cols()) {
+        throw std::invalid_argument(
+            "fused_mlp_2layer_cta_cpu_sim: W1 rows must match W2 cols");
+    }
+    if (!x_nk || !y_out) {
+        throw std::invalid_argument("fused_mlp_2layer_cta_cpu_sim: null buffer pointer");
+    }
+    if (k <= 0) {
+        throw std::invalid_argument("fused_mlp_2layer_cta_cpu_sim: k must be > 0");
+    }
+    if (m_tiles_per_cta <= 0) {
+        throw std::invalid_argument(
+            "fused_mlp_2layer_cta_cpu_sim: m_tiles_per_cta must be >= 1");
+    }
+
+    const uint32_t m1 = w1.rows();
+    const uint32_t n1 = w1.cols();
+    const uint32_t k_cols = static_cast<uint32_t>(k);
+    const uint64_t h_elems = struct_detail::checked_mul64(m1, k_cols);
+    (void)struct_detail::checked_mul64(w2.rows(), k_cols);
+
+    std::vector<int8_t> h_i8(static_cast<size_t>(h_elems), 0);
+
+    // Layer 1: Persistent-CTA ExactLowRank with register-fused int8_t epilogue.
+    FusedCtaStats l1_stats{};
+    fused_exact_lowrank_epilogue_i8_cta_cpu_sim(
+        w1, x_nk, k, h_i8.data(), ep, m_tiles_per_cta, &l1_stats);
+
+    // Layer 2: Persistent-CTA SparseCSR GEMM consuming h_i8 directly.
+    FusedSparseCsrCtaConfig l2_cfg{};
+    l2_cfg.m_tiles_per_cta = m_tiles_per_cta;
+    FusedSparseCsrCtaStats l2_stats{};
+    fused_sparse_csr_cta_gemm_cpu_sim(
+        w2, h_i8.data(), k, y_out, l2_cfg, &l2_stats);
+
+    if (stats) {
+        const uint64_t u_bytes =
+            uint64_t(m1) * w1.rank() * w1.u_element_bytes() * l1_stats.grid_x;
+        const uint64_t v_bytes =
+            uint64_t(n1) * w1.rank() * w1.v_element_bytes() * l1_stats.z_projections_computed;
+        const uint64_t x_bytes =
+            uint64_t(n1) * k_cols * sizeof(int8_t) * l1_stats.grid_y;
+        uint64_t res_bytes = 0;
+        if (w1.nnz_residual() > 0) {
+            const uint64_t col_b = (n1 <= 65536u) ? 2u : 4u;
+            const uint64_t single_res_bytes =
+                (uint64_t(m1) + 1u) * sizeof(uint32_t) +
+                uint64_t(w1.nnz_residual()) * (col_b + 2u);
+            res_bytes = single_res_bytes * l1_stats.grid_x;
+        }
+
+        const uint64_t unfused_inter_bytes = h_elems * sizeof(int64_t);
+        const uint64_t fused_inter_bytes = h_elems * sizeof(int8_t);
+
+        stats->layer1_global_bytes_read = u_bytes + v_bytes + x_bytes + res_bytes;
+        stats->layer1_global_bytes_written = fused_inter_bytes;
+        stats->layer2_global_bytes_read = l2_stats.global_bytes_read;
+        stats->layer2_global_bytes_written = l2_stats.global_bytes_written;
+        stats->unfused_intermediate_bytes = unfused_inter_bytes;
+        stats->fused_intermediate_bytes = fused_inter_bytes;
+        stats->intermediate_traffic_reduction =
+            (fused_inter_bytes > 0)
+                ? (static_cast<double>(unfused_inter_bytes) /
+                   static_cast<double>(fused_inter_bytes))
+                : 0.0;
+        stats->zero_global_weight_decompression =
+            (l1_stats.global_z_bytes == 0) && l2_stats.zero_global_decompression_bytes;
+    }
+}
+
 } // namespace nse

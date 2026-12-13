@@ -377,6 +377,107 @@ __global__ void fused_sparse_csr_gemm_kernel(
     }
 }
 
+__device__ inline int8_t device_epilogue_requant_i8(
+    int64_t acc,
+    FusedMlpEpilogueConfig ep) {
+    if (ep.apply_relu && acc < 0) {
+        acc = 0;
+    }
+    const int64_t shifted = (ep.requant_shift >= 63u)
+        ? (acc < 0 ? static_cast<int64_t>(-1) : static_cast<int64_t>(0))
+        : (acc >> ep.requant_shift);
+    if (shifted > 127) return static_cast<int8_t>(127);
+    if (shifted < -128) return static_cast<int8_t>(-128);
+    return static_cast<int8_t>(shifted);
+}
+
+// EXPERIMENTAL PROTOTYPE (Issue #1: not yet compiled or verified on physical GPU hardware):
+// H12b 1-Kernel Persistent-CTA ExactLowRank GEMM with Register-Fused int8_t Epilogue:
+//   Grid:  dim3(ceil(k_cols / 64), ceil(ceil(rows / 64) / m_tiles_per_cta), 1)
+//   Block: dim3(256, 1, 1)
+//   SMEM:  z_smem[8][64] of int64_t = 4,096 bytes per CTA (0 global Z bytes)
+// Applies ReLU + arithmetic right shift + [-128, 127] clamp directly in registers
+// at the end of the persistent-CTA loop so no int64_t intermediate buffer is ever
+// written to global memory (8.0x global writeback reduction).
+__global__ void fused_exact_lowrank_epilogue_i8_kernel(
+    ExactLowRankDeviceView v,
+    const int8_t* __restrict__ x_nk,
+    uint32_t k_cols,
+    int8_t* __restrict__ y_mk_i8,
+    FusedMlpEpilogueConfig ep,
+    uint32_t m_tiles_per_cta) {
+    __shared__ int64_t z_smem[kFusedLrMaxRank][kFusedLrTileK];
+
+    const uint32_t k0 = blockIdx.x * kFusedLrTileK;
+    const uint64_t r0_first64 =
+        static_cast<uint64_t>(blockIdx.y) * m_tiles_per_cta * kFusedLrTileM;
+    if (k0 >= k_cols || r0_first64 >= v.rows) return;
+
+    const uint32_t k_rem = k_cols - k0;
+    const uint32_t k_tile = (k_rem < kFusedLrTileK) ? k_rem : kFusedLrTileK;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t rank = v.rank;
+
+    // Stage 1: Compute z_smem[rank][k_tile] = V^T * X_tile ONCE per CTA.
+    const uint32_t z_elems = rank * k_tile;
+    for (uint32_t idx = tid; idx < z_elems; idx += blockDim.x) {
+        const uint32_t t = idx / k_tile;
+        const uint32_t lk = idx % k_tile;
+        const uint32_t k_col = k0 + lk;
+        int64_t acc = 0;
+        for (uint32_t j = 0; j < v.cols; ++j) {
+            const int64_t vjt = static_cast<int64_t>(v.v[static_cast<size_t>(j) * rank + t]);
+            const int64_t xjk = static_cast<int64_t>(
+                x_nk[static_cast<size_t>(j) * k_cols + k_col]);
+            acc += vjt * xjk;
+        }
+        z_smem[t][lk] = acc;
+    }
+
+    __syncthreads();
+
+    // Stage 2: Persistent row-tile loop reusing read-only z_smem and applying
+    // register-fused int8_t epilogue requantization before global writeback.
+    for (uint32_t mt = 0; mt < m_tiles_per_cta; ++mt) {
+        const uint64_t r0_64 =
+            (static_cast<uint64_t>(blockIdx.y) * m_tiles_per_cta + mt) * kFusedLrTileM;
+        if (r0_64 >= v.rows) break;
+        const uint32_t r0 = static_cast<uint32_t>(r0_64);
+        const uint32_t m_rem = v.rows - r0;
+        const uint32_t m_tile = (m_rem < kFusedLrTileM) ? m_rem : kFusedLrTileM;
+
+        const uint32_t out_elems = m_tile * k_tile;
+        for (uint32_t idx = tid; idx < out_elems; idx += blockDim.x) {
+            const uint32_t li = idx / k_tile;
+            const uint32_t lk = idx % k_tile;
+            const uint32_t i = r0 + li;
+            const uint32_t k_col = k0 + lk;
+
+            const int32_t* ui = v.u + static_cast<size_t>(i) * rank;
+            int64_t acc = 0;
+            for (uint32_t t = 0; t < rank; ++t) {
+                acc += static_cast<int64_t>(ui[t]) * z_smem[t][lk];
+            }
+            if (v.denominator != 1) {
+                acc /= v.denominator;
+            }
+            if (v.nnz_res > 0) {
+                const uint32_t p_begin = v.res_row_ptr[i];
+                const uint32_t p_end = v.res_row_ptr[static_cast<size_t>(i) + 1];
+                for (uint32_t p = p_begin; p < p_end; ++p) {
+                    const uint32_t col = v.res_col_idx[p];
+                    const int64_t rv = static_cast<int64_t>(v.res_values[p]);
+                    const int64_t xck = static_cast<int64_t>(
+                        x_nk[static_cast<size_t>(col) * k_cols + k_col]);
+                    acc += rv * xck;
+                }
+            }
+            y_mk_i8[static_cast<size_t>(i) * k_cols + k_col] =
+                device_epilogue_requant_i8(acc, ep);
+        }
+    }
+}
+
 } // namespace
 
 cudaError_t gemm_exact_lowrank_fused1k_cuda(
@@ -524,6 +625,47 @@ cudaError_t launch_fused_sparse_csr_gemm_cuda(
 
     fused_sparse_csr_gemm_kernel<<<grid, block, 0, stream>>>(
         csr, x_nk, k_cols, y_mk, m_tiles_per_cta);
+    return cudaGetLastError();
+}
+
+// EXPERIMENTAL PROTOTYPE (Issue #1: not yet compiled or verified on physical GPU hardware):
+cudaError_t launch_fused_exact_lowrank_epilogue_i8_cuda(
+    ExactLowRankDeviceView v,
+    const int8_t* x_nk,
+    uint32_t k_cols,
+    int8_t* y_mk_i8,
+    FusedMlpEpilogueConfig ep,
+    uint32_t m_tiles_per_cta,
+    cudaStream_t stream) {
+    if (m_tiles_per_cta == 0) {
+        return cudaErrorInvalidValue;
+    }
+    if (!v.rows || !v.cols || !k_cols) {
+        return cudaErrorInvalidValue;
+    }
+    if (!v.rank || v.rank > kFusedLrMaxRank) {
+        return cudaErrorInvalidValue;
+    }
+    if (v.denominator <= 0) {
+        return cudaErrorInvalidValue;
+    }
+    if (!v.u || !v.v || !x_nk || !y_mk_i8) {
+        return cudaErrorInvalidValue;
+    }
+    if (v.nnz_res > 0 && (!v.res_row_ptr || !v.res_col_idx || !v.res_values)) {
+        return cudaErrorInvalidValue;
+    }
+
+    const uint32_t total_m_tiles = (v.rows + kFusedLrTileM - 1) / kFusedLrTileM;
+    const uint32_t grid_y = (total_m_tiles + m_tiles_per_cta - 1) / m_tiles_per_cta;
+    const dim3 grid(
+        (k_cols + kFusedLrTileK - 1) / kFusedLrTileK,
+        grid_y,
+        1);
+    const dim3 block(kFusedLrBlockThreads, 1, 1);
+
+    fused_exact_lowrank_epilogue_i8_kernel<<<grid, block, 0, stream>>>(
+        v, x_nk, k_cols, y_mk_i8, ep, m_tiles_per_cta);
     return cudaGetLastError();
 }
 

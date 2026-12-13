@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-H7c / H8a / H9b / H10b / H11b: Multi-Profile Hypothetical GPU Roofline & Sensitivity Evaluator.
+H7c / H8a / H9b / H10b / H11b / H12b: Multi-Profile Hypothetical GPU Roofline & Sensitivity Evaluator.
 
 IMPORTANT: ALL NUMBERS PRODUCED BY THIS SCRIPT ARE HYPOTHETICAL_GPU_SIMULATION
 ANALYTICAL ESTIMATES. They are NOT physical GPU hardware measurements.
@@ -1073,14 +1073,180 @@ def run_fused_qkv_roofline_comparison(
     return results
 
 
+def run_transformer_block_roofline(
+    shapes: List[Tuple[int, int]] | None = None,
+    k_values: List[int] | None = None,
+    assumptions: RouteWorkloadAssumptions = RouteWorkloadAssumptions(),
+) -> List[Dict[str, Any]]:
+    """
+    H12b Section 7: Full 7-GEMM Transformer Decoder Block Roofline (HYPOTHETICAL_GPU_SIMULATION).
+    Models a complete 7-projection Transformer decoder block:
+      1. QKV Fused Shared-X (3 projections, 1 launch, SparseCSR_Fused1K + int8_t epilogue)
+      2. O_proj (1 projection, 1 launch, BytePlane_Fused1K + int8_t epilogue)
+      3. Gate/Up Fused Shared-X (2 projections, 1 launch, ExactLowRank_Fused1K_Persistent + int8_t epilogue)
+      4. Down_proj (1 projection, 1 launch, SparseCSR_Fused1K consuming int8_t intermediate)
+    Total: 4 fused kernel launches vs 7x Dense INT8 Tensor Core GEMM launches across
+    edge_orin_class, datacenter_a100_class, and datacenter_h100_class at
+    1024x1024 and 4096x4096, K in [1, 16, 64, 128].
+
+    ALL NUMBERS ARE HYPOTHETICAL_GPU_SIMULATION ANALYTICAL ESTIMATES (NOT physical GPU measurements).
+    """
+    if shapes is None:
+        shapes = [(1024, 1024), (4096, 4096)]
+    if k_values is None:
+        k_values = [1, 16, 64, 128]
+
+    results: List[Dict[str, Any]] = []
+    for pname in ("edge_orin_class", "datacenter_a100_class", "datacenter_h100_class"):
+        profile = HARDWARE_PROFILES[pname]
+        for rows, cols in shapes:
+            for k in k_values:
+                dense_single = simulate_route(
+                    profile, "Dense", rows, cols, k,
+                    launch_mult=1.0, sparse_bw_efficiency=0.50, assumptions=assumptions,
+                )
+                dense_7x_us = 7.0 * dense_single["total_time_us"]
+
+                x_bytes = float(cols * k)
+                y_i8_bytes = float(rows * k)  # Epilogue-fused int8_t activation writeback (1 B/elem)
+                tiles_m = max(1, math.ceil(rows / 64))
+
+                # 1) QKV Fused Shared-X (3 projections -> 1 launch, SparseCSR_Fused1K + int8_t epilogue)
+                nnz = max(1.0, rows * cols * assumptions.sparse_density)
+                csr_a_single = nnz * 3.0 + (rows + 1) * 4.0
+                csr_mt = select_fused_sparse_csr_m_tiles_per_cta(rows, k, profile.sm_count)
+                csr_gy = max(1, math.ceil(tiles_m / csr_mt))
+                qkv_cold = 3.0 * csr_a_single + x_bytes + 3.0 * y_i8_bytes
+                qkv_rep_x = x_bytes * float(max(0, csr_gy - 1))
+                qkv_total_b = qkv_cold + qkv_rep_x
+                qkv_ops = 3.0 * (2.0 * nnz * k)
+                qkv_bw_eff = 0.55 * 0.85 + 0.45 * 0.50
+                qkv_occ = _sm_wave_occupancy(csr_gy * 64, k, profile.sm_count, 64, 64, 0.84)
+                qkv_peak = profile.cuda_int8_tops * 0.82
+                qkv_cold_l2 = _estimate_l2_hit_rate(3.0 * csr_a_single + x_bytes, profile.l2_size_mb, 0.86)
+                qkv_x_l2 = _estimate_l2_hit_rate(x_bytes, profile.l2_size_mb, 0.98)
+                qkv_hbm = qkv_cold * (1.0 - qkv_cold_l2) + qkv_rep_x * (1.0 - qkv_x_l2)
+                qkv_l2 = qkv_total_b - qkv_hbm
+                qkv_mem_us = (
+                    qkv_hbm / (max(1e-6, profile.hbm_bw_gbps * qkv_bw_eff) * 1e3)
+                    + qkv_l2 / (max(1e-6, profile.l2_bw_gbps * qkv_bw_eff) * 1e3)
+                )
+                qkv_comp_us = qkv_ops / (max(1e-6, qkv_peak * qkv_occ) * 1e6)
+                qkv_us = profile.launch_us + max(qkv_mem_us, qkv_comp_us)
+
+                # 2) O_proj (1 projection -> 1 launch, BytePlane_Fused1K + int8_t epilogue)
+                dense_a_bytes = float(rows * cols)
+                dense_macs = float(rows * cols * k)
+                bp_a_bytes = dense_a_bytes * assumptions.byteplane_dense_frac
+                bp_mt = select_fused_byteplane_m_tiles_per_cta(rows, k, profile.sm_count)
+                bp_gy = max(1, math.ceil(tiles_m / bp_mt))
+                bp_cold = bp_a_bytes + x_bytes + y_i8_bytes
+                bp_rep_x = x_bytes * float(max(0, bp_gy - 1))
+                bp_total_b = bp_cold + bp_rep_x
+                bp_low_ops = 2.0 * dense_macs * assumptions.byteplane_dense_frac
+                bp_const_ops = (
+                    float(bp_gy) * (cols * k * (1.0 - assumptions.byteplane_dense_frac))
+                    + 2.0 * rows * k
+                )
+                bp_ops = bp_low_ops + bp_const_ops
+                bp_bw_eff = 0.84
+                bp_occ = _sm_wave_occupancy(bp_gy * 64, k, profile.sm_count, 64, 64, 0.86)
+                bp_low_tops = profile.tensor_int8_tops * _tensor_core_k_efficiency(k) * 0.86
+                bp_const_tops = profile.cuda_int8_tops * 0.90
+                bp_peak = bp_ops / (bp_low_ops / bp_low_tops + max(bp_const_ops, 1.0) / bp_const_tops)
+                bp_cold_l2 = _estimate_l2_hit_rate(bp_a_bytes + x_bytes, profile.l2_size_mb, 0.90)
+                bp_x_l2 = _estimate_l2_hit_rate(x_bytes, profile.l2_size_mb, 0.98)
+                bp_hbm = bp_cold * (1.0 - bp_cold_l2) + bp_rep_x * (1.0 - bp_x_l2)
+                bp_l2 = bp_total_b - bp_hbm
+                bp_mem_us = (
+                    bp_hbm / (max(1e-6, profile.hbm_bw_gbps * bp_bw_eff) * 1e3)
+                    + bp_l2 / (max(1e-6, profile.l2_bw_gbps * bp_bw_eff) * 1e3)
+                )
+                bp_comp_us = bp_ops / (max(1e-6, bp_peak * bp_occ) * 1e6)
+                o_proj_us = profile.launch_us + max(bp_mem_us, bp_comp_us)
+
+                # 3) Gate/Up Fused Shared-X (2 projections -> 1 launch, ExactLowRank_Fused1K_Persistent + int8_t epilogue)
+                r = min(assumptions.lowrank_rank, rows, cols)
+                nnz_res = max(0.0, rows * cols * assumptions.lowrank_residual_density)
+                u_bytes = float(rows * r)
+                v_bytes = float(r * cols)
+                res_bytes = nnz_res * 3.0 + (rows + 1) * 4.0
+                lr_a_single = u_bytes + v_bytes + res_bytes
+                lr_mt = select_fused_lowrank_m_tiles_per_cta(rows, k, profile.sm_count)
+                lr_gy = max(1, math.ceil(tiles_m / lr_mt))
+                gu_cold = 2.0 * lr_a_single + x_bytes + 2.0 * y_i8_bytes
+                gu_rep_vx = (2.0 * v_bytes + x_bytes) * float(max(0, lr_gy - 1))
+                gu_total_b = gu_cold + gu_rep_vx
+                gu_proj_ops = 2.0 * (2.0 * float(lr_gy * r * cols * k))
+                gu_recon_ops = 2.0 * (2.0 * float(rows * r * k))
+                gu_lr_ops = gu_proj_ops + gu_recon_ops
+                gu_res_ops = 2.0 * (2.0 * nnz_res * k)
+                gu_ops = gu_lr_ops + gu_res_ops
+                gu_bw_eff = 0.72 * 0.85 + 0.15 * 0.50
+                gu_occ = _sm_wave_occupancy(lr_gy * 64, k, profile.sm_count, 64, 64, 0.88)
+                gu_lr_tops = (
+                    profile.tensor_int8_tops * _tensor_core_k_efficiency(k) * 0.65
+                    if k >= 8 else profile.cuda_int8_tops * 0.85
+                )
+                gu_res_tops = profile.cuda_int8_tops * 0.70
+                gu_peak = gu_ops / (gu_lr_ops / gu_lr_tops + max(gu_res_ops, 1.0) / gu_res_tops)
+                gu_cold_l2 = _estimate_l2_hit_rate(2.0 * lr_a_single + x_bytes, profile.l2_size_mb, 0.92)
+                gu_vx_l2 = _estimate_l2_hit_rate(2.0 * v_bytes + x_bytes, profile.l2_size_mb, 0.98)
+                gu_hbm = gu_cold * (1.0 - gu_cold_l2) + gu_rep_vx * (1.0 - gu_vx_l2)
+                gu_l2 = gu_total_b - gu_hbm
+                gu_mem_us = (
+                    gu_hbm / (max(1e-6, profile.hbm_bw_gbps * gu_bw_eff) * 1e3)
+                    + gu_l2 / (max(1e-6, profile.l2_bw_gbps * gu_bw_eff) * 1e3)
+                )
+                gu_comp_us = gu_ops / (max(1e-6, gu_peak * gu_occ) * 1e6)
+                gate_up_us = profile.launch_us + max(gu_mem_us, gu_comp_us)
+
+                # 4) Down_proj (1 projection -> 1 launch, SparseCSR_Fused1K consuming int8_t intermediate)
+                down_rec = simulate_route(
+                    profile, "SparseCSR_Fused1K", rows, cols, k,
+                    launch_mult=1.0, sparse_bw_efficiency=0.50, assumptions=assumptions,
+                )
+                down_proj_us = down_rec["total_time_us"]
+
+                fused_block_us = qkv_us + o_proj_us + gate_up_us + down_proj_us
+                speedup_vs_7x_dense = round(dense_7x_us / fused_block_us, 3)
+
+                # Intermediate activation writeback savings across the 6 epilogue-fused projections
+                unfused_inter_i64_bytes = int(6 * rows * k * 8)
+                fused_inter_i8_bytes = int(6 * rows * k * 1)
+
+                results.append({
+                    "simulation_label": SIMULATION_LABEL,
+                    "profile": pname,
+                    "shape": f"{rows}x{cols}",
+                    "k": k,
+                    "qkv_fused_us": round(qkv_us, 4),
+                    "o_proj_us": round(o_proj_us, 4),
+                    "gate_up_fused_us": round(gate_up_us, 4),
+                    "down_proj_us": round(down_proj_us, 4),
+                    "fused_7gemm_block_us": round(fused_block_us, 4),
+                    "dense_7gemm_block_us": round(dense_7x_us, 4),
+                    "speedup_vs_7x_dense": speedup_vs_7x_dense,
+                    "fused_kernel_launches": 4,
+                    "dense_kernel_launches": 7,
+                    "launch_overhead_saved_us": round(3.0 * profile.launch_us, 2),
+                    "unfused_intermediate_i64_bytes": unfused_inter_i64_bytes,
+                    "fused_intermediate_i8_bytes": fused_inter_i8_bytes,
+                    "epilogue_writeback_reduction_vs_i64": 8.0,
+                })
+
+    return results
+
+
 def format_markdown_summary(
     baseline: List[Dict[str, Any]],
     sensitivity: Dict[str, Any],
     qkv_comparison: List[Dict[str, Any]] | None = None,
+    transformer_block: List[Dict[str, Any]] | None = None,
 ) -> str:
     compressed_routes = [r for r in ROUTES if r != "Dense"]
     lines: List[str] = []
-    lines.append(f"# [{SIMULATION_LABEL}] GPU Roofline & Sensitivity Evaluator (H7c / H8a / H9b / H10b / H11b)")
+    lines.append(f"# [{SIMULATION_LABEL}] GPU Roofline & Sensitivity Evaluator (H7c / H8a / H9b / H10b / H11b / H12b)")
     lines.append("")
     lines.append(
         "> **Disclaimer (`HYPOTHETICAL_GPU_SIMULATION`)**: All latencies, "
@@ -1305,6 +1471,33 @@ def format_markdown_summary(
                 f"{row['dense_3x_gemm_us']:.2f} | {row['speedup_fused_qkv_vs_3x_dense']:.2f}x |"
             )
 
+
+    if transformer_block:
+        lines.append("")
+        lines.append(
+            f"## 7. [{SIMULATION_LABEL}] H12b Full 7-GEMM Transformer Decoder Block Roofline (1024x1024 & 4096x4096, K in [1, 16, 64, 128])"
+        )
+        lines.append("")
+        lines.append(
+            f"> **{SIMULATION_LABEL}**: Analytical roofline estimates only (NOT physical GPU hardware measurements). "
+            "Models a full 7-projection Transformer block (QKV fused shared-X [SparseCSR_Fused1K] + O_proj [BytePlane_Fused1K] "
+            "+ Gate/Up fused shared-X [ExactLowRank_Fused1K_Persistent] + Down_proj [SparseCSR_Fused1K]) with epilogue-fused "
+            "int8_t activation writeback (8.0x writeback cut vs int64_t, 4 launches vs 7) compared against 7x Dense INT8 Tensor Cores."
+        )
+        lines.append("")
+        lines.append(
+            "| Profile | Shape | K | QKV (us) | O_proj (us) | Gate/Up (us) | Down (us) | Fused 7-GEMM (us) | 7x Dense (us) | Speedup vs 7x Dense |"
+        )
+        lines.append("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|")
+        for row in transformer_block:
+            lines.append(
+                f"| {row['profile']} | {row['shape']} | {row['k']} | "
+                f"{row['qkv_fused_us']:.2f} | {row['o_proj_us']:.2f} | "
+                f"{row['gate_up_fused_us']:.2f} | {row['down_proj_us']:.2f} | "
+                f"{row['fused_7gemm_block_us']:.2f} | {row['dense_7gemm_block_us']:.2f} | "
+                f"{row['speedup_vs_7x_dense']:.2f}x |"
+            )
+
     return "\n".join(lines)
 
 
@@ -1323,6 +1516,7 @@ def main() -> int:
     baseline = run_baseline_grid()
     sensitivity = run_sensitivity_sweep()
     qkv_comparison = run_fused_qkv_roofline_comparison()
+    transformer_block = run_transformer_block_roofline()
 
     report = {
         "simulation_label": SIMULATION_LABEL,
@@ -1342,6 +1536,7 @@ def main() -> int:
         "baseline_grid": baseline,
         "sensitivity_sweep": sensitivity,
         "fused_qkv_roofline_comparison": qkv_comparison,
+        "transformer_block_roofline": transformer_block,
     }
 
     if args.json:
@@ -1349,7 +1544,7 @@ def main() -> int:
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 
-    print(format_markdown_summary(baseline, sensitivity, qkv_comparison))
+    print(format_markdown_summary(baseline, sensitivity, qkv_comparison, transformer_block))
     return 0
 
 

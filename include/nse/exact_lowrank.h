@@ -1301,6 +1301,140 @@ public:
         return y;
     }
 
+    // Deterministic FNV-1a 64-bit hash over (cols_, rank_, v_) exact integer entries.
+    uint64_t v_basis_hash64() const noexcept {
+        uint64_t h = UINT64_C(14695981039346656037);
+        auto mix_u8 = [&](uint8_t b) noexcept {
+            h ^= uint64_t(b);
+            h *= UINT64_C(1099511628211);
+        };
+        auto mix_u32 = [&](uint32_t x) noexcept {
+            mix_u8(uint8_t(x & 0xffu));
+            mix_u8(uint8_t((x >> 8) & 0xffu));
+            mix_u8(uint8_t((x >> 16) & 0xffu));
+            mix_u8(uint8_t((x >> 24) & 0xffu));
+        };
+        mix_u32(cols_);
+        mix_u32(rank_);
+        for (int16_t val : v_) {
+            const uint16_t u = static_cast<uint16_t>(val);
+            mix_u8(uint8_t(u & 0xffu));
+            mix_u8(uint8_t((u >> 8) & 0xffu));
+        }
+        return h;
+    }
+
+    bool v_basis_equals(const ExactLowRankMatrix& other) const noexcept {
+        if (cols_ != other.cols_ || rank_ != other.rank_ || v_.size() != other.v_.size()) {
+            return false;
+        }
+        for (size_t i = 0; i < v_.size(); ++i) {
+            if (v_[i] != other.v_[i]) return false;
+        }
+        return true;
+    }
+
+    // Compute Z(r x K) = V^T(r x N) * X(N x K) matching gemm_accumulate indexing/sign convention.
+    void compute_vx_projection(const int8_t* x_nk, uint32_t k_cols, std::vector<int64_t>* z_rk) const {
+        if (!rows_ || !cols_ || !rank_ || !k_cols || !x_nk || !z_rk) {
+            throw std::invalid_argument("ExactLowRankMatrix::compute_vx_projection invalid arguments");
+        }
+        const uint64_t z_elems = struct_detail::checked_mul64(rank_, k_cols);
+        z_rk->assign(size_t(z_elems), int64_t(0));
+        if (k_cols == 1) {
+            for (uint32_t j = 0; j < cols_; ++j) {
+                const int64_t xj = int64_t(x_nk[j]);
+                const int16_t* vj = v_.data() + size_t(j) * rank_;
+                for (uint32_t t = 0; t < rank_; ++t) {
+                    (*z_rk)[t] += int64_t(vj[t]) * xj;
+                }
+            }
+        } else {
+            for (uint32_t j = 0; j < cols_; ++j) {
+                const int8_t* xj = x_nk + size_t(j) * k_cols;
+                const int16_t* vj = v_.data() + size_t(j) * rank_;
+                for (uint32_t t = 0; t < rank_; ++t) {
+                    const int64_t vjt = vj[t];
+                    if (vjt == 0) continue;
+                    int64_t* zt = z_rk->data() + size_t(t) * k_cols;
+                    for (uint32_t k = 0; k < k_cols; ++k) {
+                        zt[k] += vjt * int64_t(xj[k]);
+                    }
+                }
+            }
+        }
+    }
+
+    // Compute exact Y = (U * Z) / D + R * X reusing precomputed z_rk (bit-exact with gemm).
+    void gemm_i8_i64_with_precomputed_z(const int8_t* x_nk, uint32_t k_cols,
+                                        const int64_t* z_rk, int64_t* y_mk,
+                                        StructuredGemmStats* stats = nullptr) const {
+        if (!rows_ || !cols_ || !rank_ || !k_cols || !x_nk || !z_rk || !y_mk) {
+            throw std::invalid_argument("ExactLowRankMatrix::gemm_i8_i64_with_precomputed_z invalid arguments");
+        }
+        const uint64_t out_elems = struct_detail::checked_mul64(rows_, k_cols);
+        std::fill_n(y_mk, size_t(out_elems), int64_t(0));
+        if (k_cols == 1) {
+            for (uint32_t i = 0; i < rows_; ++i) {
+                const int32_t* ui = u_.data() + size_t(i) * rank_;
+                int64_t acc = 0;
+                for (uint32_t t = 0; t < rank_; ++t) acc += int64_t(ui[t]) * z_rk[t];
+                y_mk[i] = (denominator_ == 1) ? acc : (acc / denominator_);
+            }
+            if (!res_values_.empty()) {
+                for (uint32_t i = 0; i < rows_; ++i) {
+                    int64_t acc = y_mk[i];
+                    for (uint32_t p = res_row_ptr_[i]; p < res_row_ptr_[size_t(i) + 1]; ++p) {
+                        acc += int64_t(res_values_[p]) * int64_t(x_nk[res_col_idx_[p]]);
+                    }
+                    y_mk[i] = acc;
+                }
+            }
+        } else {
+            std::vector<int64_t> row_acc(k_cols, 0);
+            for (uint32_t i = 0; i < rows_; ++i) {
+                const int32_t* ui = u_.data() + size_t(i) * rank_;
+                int64_t* yi = y_mk + size_t(i) * k_cols;
+                if (denominator_ == 1) {
+                    for (uint32_t t = 0; t < rank_; ++t) {
+                        const int64_t uit = ui[t];
+                        if (uit == 0) continue;
+                        const int64_t* zt = z_rk + size_t(t) * k_cols;
+                        for (uint32_t k = 0; k < k_cols; ++k) yi[k] += uit * zt[k];
+                    }
+                } else {
+                    std::fill(row_acc.begin(), row_acc.end(), int64_t(0));
+                    for (uint32_t t = 0; t < rank_; ++t) {
+                        const int64_t uit = ui[t];
+                        if (uit == 0) continue;
+                        const int64_t* zt = z_rk + size_t(t) * k_cols;
+                        for (uint32_t k = 0; k < k_cols; ++k) row_acc[k] += uit * zt[k];
+                    }
+                    for (uint32_t k = 0; k < k_cols; ++k) yi[k] = row_acc[k] / denominator_;
+                }
+            }
+            if (!res_values_.empty()) {
+                for (uint32_t i = 0; i < rows_; ++i) {
+                    int64_t* yi = y_mk + size_t(i) * k_cols;
+                    for (uint32_t p = res_row_ptr_[i]; p < res_row_ptr_[size_t(i) + 1]; ++p) {
+                        const int64_t rv = res_values_[p];
+                        const int8_t* xj = x_nk + size_t(res_col_idx_[p]) * k_cols;
+                        for (uint32_t k = 0; k < k_cols; ++k) {
+                            yi[k] += rv * int64_t(xj[k]);
+                        }
+                    }
+                }
+            }
+        }
+        if (stats) {
+            *stats = StructuredGemmStats{};
+            stats->dense_macs = struct_detail::checked_mul64(struct_detail::checked_mul64(rows_, cols_), k_cols);
+            stats->factor_proj_macs = 0;
+            stats->factor_recon_macs = struct_detail::checked_mul64(struct_detail::checked_mul64(rows_, rank_), k_cols);
+            stats->sparse_macs = struct_detail::checked_mul64(res_values_.size(), k_cols);
+        }
+    }
+
     std::vector<uint8_t> serialize() const {
         if (!rows_ || !cols_ || !rank_) throw std::invalid_argument("ExactLowRankMatrix::serialize empty");
         std::vector<uint8_t> payload;

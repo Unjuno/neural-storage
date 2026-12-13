@@ -2,7 +2,9 @@
 #include "nse/storage_arena.h"
 #include "nse/storage_image.h"
 #include "nse/journal.h"
+#include <algorithm>
 #include <atomic>
+#include <tuple>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -99,6 +101,9 @@ struct Control {
     uint64_t sidecar_loaded_plans=0;
     uint64_t multi_gemm_calls=0;
     uint64_t multi_gemm_projections=0;
+    uint64_t shared_vx_cache_hits=0;
+    uint64_t fused_mlp_calls=0;
+    uint64_t drift_compactions=0;
     std::list<CacheEntry>::iterator erase_cache_entry(std::list<CacheEntry>::iterator it) noexcept {
         const uint64_t released=it->charge_bytes;
         const StructuredDispatch* sp=it->structured?it->structured_plan.get():nullptr;
@@ -810,9 +815,45 @@ MultiGemmResult StorageService::execute_multi_gemm(
     res.routes.resize(P);
     res.stats.resize(P);
     const uint8_t* x_ptr=shared_input.data();
+    const int8_t* x_i8=reinterpret_cast<const int8_t*>(x_ptr);
+
+    struct CachedVxEntry {
+        const StructuredDispatch* plan;
+        std::vector<int64_t> z_rk;
+    };
+    using VxKey=std::tuple<uint32_t,uint32_t,uint64_t>;
+    std::map<VxKey,std::vector<CachedVxEntry>> vx_cache;
+
     for(size_t i=0;i<P;++i){
         StructuredGemmStats st{};
-        res.outputs[i]=plans[i]->gemm(x_ptr,k_cols,&st);
+        if(plans[i]->route()==StructuredRoute::ExactLowRank&&plans[i]->lowrank_matrix()){
+            const auto* lr=plans[i]->lowrank_matrix();
+            const VxKey key{plans[i]->cols(),lr->rank(),plans[i]->lowrank_v_basis_hash64()};
+            auto& bucket=vx_cache[key];
+            const std::vector<int64_t>* reused_z=nullptr;
+            for(const auto& prev:bucket){
+                if(plans[i]->shares_lowrank_v_basis(*prev.plan)){
+                    reused_z=&prev.z_rk;
+                    break;
+                }
+            }
+            const uint64_t out_elems=struct_detail::checked_mul64(plans[i]->rows(),k_cols);
+            res.outputs[i].resize(size_t(out_elems));
+            if(reused_z){
+                plans[i]->gemm_i8_i64_with_precomputed_z(x_i8,k_cols,reused_z->data(),res.outputs[i].data(),&st);
+                ++res.shared_vx_hits;
+                ++c.shared_vx_cache_hits;
+            }else{
+                std::vector<int64_t> z_rk;
+                plans[i]->compute_lowrank_vx(x_i8,k_cols,&z_rk);
+                plans[i]->gemm_i8_i64_with_precomputed_z(x_i8,k_cols,z_rk.data(),res.outputs[i].data(),&st);
+                st.factor_proj_macs=struct_detail::checked_mul64(
+                    struct_detail::checked_mul64(plans[i]->cols(),lr->rank()),k_cols);
+                bucket.push_back({plans[i].get(),std::move(z_rk)});
+            }
+        }else{
+            res.outputs[i]=plans[i]->gemm(x_ptr,k_cols,&st);
+        }
         res.routes[i]=plans[i]->route();
         res.stats[i]=st;
         if(hits[i])++res.cache_hits;
@@ -820,6 +861,161 @@ MultiGemmResult StorageService::execute_multi_gemm(
     ++c.multi_gemm_calls;
     c.multi_gemm_projections+=uint64_t(P);
     return res;
+}
+FusedMlpResult StorageService::execute_fused_mlp(
+    const StorageCapability& cap_w1,const StorageCapability& cap_w2,
+    uint32_t caller_asid,const std::vector<uint8_t>& input_x,
+    uint32_t k_cols,uint32_t requant_shift,bool apply_relu,
+    StructuredDispatchOptions options){
+    auto& c=healthy(control_);
+    if(!k_cols||!options.batch_cols)throw std::invalid_argument("fused_mlp: batch_cols must be positive");
+    if(requant_shift>=63u)throw std::invalid_argument("fused_mlp: requant_shift must be < 63");
+    if(options.batch_cols<k_cols)options.batch_cols=k_cols;
+
+    // Atomically validate capabilities, ASID, and pin both versions under CoW
+    const auto v1=authorize(c,cap_w1,caller_asid,Compute).current;
+    const auto v2=authorize(c,cap_w2,caller_asid,Compute).current;
+
+    const uint64_t expected_input=struct_detail::checked_mul64(v1->cols,k_cols);
+    if(input_x.size()!=expected_input)throw std::invalid_argument("fused_mlp: input_x shape mismatch");
+    if(v2->cols!=v1->rows)throw std::invalid_argument("fused_mlp: w2.cols must equal w1.rows");
+
+    auto get_or_prepare=[&](const StorageCapability& cap,const std::shared_ptr<const Version>& ver,bool& hit){
+        if(auto found=c.lookup_structured(ver,options,k_cols)){
+            hit=true;
+            return found;
+        }
+        if(auto dedup=c.lookup_structured_by_content(ver,options,k_cols)){
+            hit=true;
+            ++c.content_dedup_hits;
+            if(resolve(c,cap.handle).current==ver){
+                CacheEntry entry{};
+                entry.structured=true;
+                entry.handle=cap.handle;
+                entry.version=ver;
+                entry.structured_options=options;
+                entry.structured_plan=dedup;
+                entry.charge_bytes=dedup->working_bytes();
+                c.admit_cache_entry(std::move(entry));
+            }
+            return dedup;
+        }
+        hit=false;
+        auto packed=ver->packed();
+        auto plan=std::make_shared<const StructuredDispatch>(
+            StructuredDispatch::prepare(packed,ver->rows,ver->cols,options));
+        if(resolve(c,cap.handle).current==ver){
+            CacheEntry entry{};
+            entry.structured=true;
+            entry.handle=cap.handle;
+            entry.version=ver;
+            entry.structured_options=options;
+            entry.structured_plan=plan;
+            entry.charge_bytes=plan->working_bytes();
+            c.admit_cache_entry(std::move(entry));
+        }
+        return plan;
+    };
+
+    bool hit1=false,hit2=false;
+    auto plan1=get_or_prepare(cap_w1,v1,hit1);
+    auto plan2=get_or_prepare(cap_w2,v2,hit2);
+
+    // Layer 1: h_i64 = W1 * X (w1.rows x k_cols)
+    const auto h_i64=plan1->gemm(input_x.data(),k_cols);
+
+    // Exact integer epilogue: optional ReLU -> arithmetic right shift -> clamp [-128, 127]
+    std::vector<uint8_t> h_i8(h_i64.size());
+    for(size_t idx=0;idx<h_i64.size();++idx){
+        int64_t v=h_i64[idx];
+        if(apply_relu&&v<0)v=0;
+        const int64_t q=v>>requant_shift;
+        const int64_t clamped=std::clamp<int64_t>(q,int64_t(-128),int64_t(127));
+        h_i8[idx]=static_cast<uint8_t>(static_cast<int8_t>(clamped));
+    }
+
+    // Layer 2: y_i64 = W2 * h_i8 (w2.rows x k_cols)
+    FusedMlpResult res;
+    res.output=plan2->gemm(h_i8.data(),k_cols);
+    res.route_w1=plan1->route();
+    res.route_w2=plan2->route();
+    res.cache_hits=(hit1?1u:0u)+(hit2?1u:0u);
+    ++c.fused_mlp_calls;
+    return res;
+}
+size_t StorageService::compact_drifted_plans(uint32_t max_rank_threshold,double max_residual_ratio,
+                                             StructuredDispatchOptions options){
+    auto& c=healthy(control_);
+    c.prune_expired_cache();
+    if(!c.options.max_prepared_cache_bytes)return 0;
+
+    struct DriftedTarget {
+        uint64_t handle;
+        std::shared_ptr<const Version> version;
+        StructuredDispatchOptions cache_options;
+        std::shared_ptr<const StructuredDispatch> old_plan;
+    };
+    std::vector<DriftedTarget> targets;
+    // Snapshot LRU -> MRU so re-admitting preserves relative recency
+    for(auto it=c.plan_cache.rbegin();it!=c.plan_cache.rend();++it){
+        if(!it->structured||!it->structured_plan)continue;
+        auto ver=it->version.lock();
+        if(!ver)continue;
+        const uint32_t idx=uint32_t(it->handle);
+        const uint32_t gen=uint32_t(it->handle>>32);
+        if(!gen||idx>=c.state.slots.size())continue;
+        const auto& slot=c.state.slots[idx];
+        if(!slot.live||slot.generation!=gen||slot.current!=ver)continue;
+        if(!it->structured_plan->is_plan_drifted(max_rank_threshold,max_residual_ratio))continue;
+        targets.push_back({it->handle,std::move(ver),it->structured_options,it->structured_plan});
+    }
+
+    size_t compacted=0;
+    for(auto& t:targets){
+        StructuredDispatchOptions prep_opts=t.cache_options;
+        prep_opts.max_working_bytes=std::min(prep_opts.max_working_bytes,options.max_working_bytes);
+        if(options.batch_cols>prep_opts.batch_cols)prep_opts.batch_cols=options.batch_cols;
+        prep_opts.max_rank=std::min(prep_opts.max_rank,options.max_rank);
+        prep_opts.allow_lowrank=prep_opts.allow_lowrank&&options.allow_lowrank;
+        prep_opts.allow_sparse=prep_opts.allow_sparse&&options.allow_sparse;
+        prep_opts.allow_byte_plane=prep_opts.allow_byte_plane&&options.allow_byte_plane;
+        prep_opts.allow_direct=prep_opts.allow_direct&&options.allow_direct;
+        prep_opts.allow_dictionary=prep_opts.allow_dictionary&&options.allow_dictionary;
+
+        auto packed=t.version->packed();
+        auto fresh=std::make_shared<const StructuredDispatch>(
+            StructuredDispatch::prepare(packed,t.version->rows,t.version->cols,prep_opts));
+        const uint64_t charge=fresh->working_bytes();
+        if(charge>c.options.max_prepared_cache_bytes)continue;
+
+        // Remove stale content_index references to the old drifted plan before admitting fresh
+        const uint64_t chash=version_content_hash(*t.version);
+        auto cit=c.content_index.find(chash);
+        if(cit!=c.content_index.end()){
+            auto& bucket=cit->second;
+            for(auto bit=bucket.begin();bit!=bucket.end();){
+                auto sp=bit->plan.lock();
+                if(!sp||sp.get()==t.old_plan.get()){
+                    bit=bucket.erase(bit);
+                }else{
+                    ++bit;
+                }
+            }
+            if(bucket.empty())c.content_index.erase(cit);
+        }
+
+        CacheEntry ce{};
+        ce.structured=true;
+        ce.handle=t.handle;
+        ce.version=t.version;
+        ce.structured_options=t.cache_options;
+        ce.structured_plan=std::move(fresh);
+        ce.charge_bytes=charge;
+        c.admit_cache_entry(std::move(ce));
+        ++compacted;
+        ++c.drift_compactions;
+    }
+    return compacted;
 }
 size_t StorageService::save_plan_cache(const std::string& path) const{
     auto& c=healthy(control_);
@@ -1033,7 +1229,8 @@ StructuredStats StorageService::structured_stats() const{
     const auto& c=healthy(control_);
     return {c.incremental_plan_patches,c.lowrank_factor_patches,c.lowrank_collinear_merges,
             c.auto_dense_lowrank_patches,c.content_dedup_hits,c.sidecar_loaded_plans,
-            c.multi_gemm_calls,c.multi_gemm_projections};
+            c.multi_gemm_calls,c.multi_gemm_projections,
+            c.shared_vx_cache_hits,c.fused_mlp_calls,c.drift_compactions};
 }
 uint64_t StorageService::journal_sequence() const{const auto& c=healthy(control_);return c.journal?c.journal->sequence():0;}
 bool StorageService::repaired_tail() const{const auto& c=healthy(control_);return c.journal&&c.journal->repaired_tail();}

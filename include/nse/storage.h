@@ -43,11 +43,21 @@ struct StructuredStats {
     uint64_t sidecar_loaded_plans=0;
     uint64_t multi_gemm_calls=0;
     uint64_t multi_gemm_projections=0;
+    uint64_t shared_vx_cache_hits=0;
+    uint64_t fused_mlp_calls=0;
+    uint64_t drift_compactions=0;
 };
 struct MultiGemmResult {
     std::vector<std::vector<int64_t>> outputs;
     std::vector<StructuredRoute> routes;
     std::vector<StructuredGemmStats> stats;
+    uint32_t cache_hits=0;
+    uint32_t shared_vx_hits=0;
+};
+struct FusedMlpResult {
+    std::vector<int64_t> output;
+    StructuredRoute route_w1=StructuredRoute::Dense;
+    StructuredRoute route_w2=StructuredRoute::Dense;
     uint32_t cache_hits=0;
 };
 enum class JobStatus { Queued, Prepared, Computed, Completed, Cancelled, Failed };
@@ -128,6 +138,16 @@ public:
     MultiGemmResult execute_multi_gemm(const std::vector<StorageCapability>& caps,uint32_t caller_asid,
                                        const std::vector<uint8_t>& shared_input,uint32_t k_cols,
                                        StructuredDispatchOptions options={});
+    // Zero-decompression 2-layer fused MLP: Layer 1 (W1 * X) -> exact integer ReLU +
+    // arithmetic right-shift requantization + [-128, 127] clamp -> Layer 2 (W2 * H).
+    FusedMlpResult execute_fused_mlp(const StorageCapability& cap_w1,const StorageCapability& cap_w2,
+                                     uint32_t caller_asid,const std::vector<uint8_t>& input_x,
+                                     uint32_t k_cols,uint32_t requant_shift=4,bool apply_relu=true,
+                                     StructuredDispatchOptions options={});
+    // Adaptive plan-cache drift compaction: re-prepares drifted cached plans from live
+    // object bytes and atomically replaces cache entries while preserving CoW immutability.
+    size_t compact_drifted_plans(uint32_t max_rank_threshold=8,double max_residual_ratio=0.08,
+                                 StructuredDispatchOptions options={});
     // Persistent CRC-32 verified binary plan sidecar (atomic write via .tmp + rename).
     size_t save_plan_cache(const std::string& path) const;
     size_t load_plan_cache(const std::string& path);
