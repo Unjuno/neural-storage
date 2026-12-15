@@ -86,4 +86,20 @@ cudaError_t launch_fused_exact_lowrank_epilogue_i8_cuda(
     uint32_t m_tiles_per_cta,
     cudaStream_t stream = nullptr);
 
+// EXPERIMENTAL PROTOTYPE (Issue #1: not yet compiled or verified on physical GPU hardware;
+// gated under NSE_ENABLE_CUDA):
+// H13b 1-Kernel Fused Flash-Compressed KV Q*K^T Attention Weights API.
+// Computes Z_K = V_K^T * Q^T (rank x q_tile) ONCE in CTA shared memory (`z_smem[16][64]`,
+// 8,192 B), synchronizes ONCE, streams K row tiles (`cfg.kv_tile_s` rows), and writes
+// epilogue-fused `int8_t` attention weights `p_out_sq_i8` (seq_len x q_tokens) directly
+// from registers (0 global `int64_t` score matrix writeback, 0 global K decompression).
+// Requires 1 <= k_lr.rank <= kFusedKvMaxRank (16), k_lr.denominator > 0,
+// k_lr.rows == cfg.seq_len, k_lr.cols == cfg.d_head, and cfg.kv_tile_s >= 1.
+cudaError_t launch_fused_compressed_kv_qk_cuda(
+    ExactLowRankDeviceView k_lr,
+    const int8_t* q_t_dk,
+    FusedCompressedKvAttentionConfig cfg,
+    int8_t* p_out_sq_i8,
+    cudaStream_t stream = nullptr);
+
 } // namespace nse
