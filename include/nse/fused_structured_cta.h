@@ -1634,4 +1634,247 @@ inline void fused_mlp_2layer_cta_cpu_sim(
     }
 }
 
+// ============================================================================
+// H13b: 1-Kernel Fused Flash-Compressed KV Attention CTA Architecture
+//
+// Models a 1-kernel fused attention CTA that consumes compressed K
+// (`ExactLowRankDeviceView`, seq_len x d_head) and compressed V^T
+// (`SparseCsrDeviceView`, d_head x seq_len) directly from HBM without ever
+// materializing dense K/V or a global `seq_len x q_tokens` score matrix:
+//   - Stage 1 (ONCE per CTA Q-tile): Computes Z_K = V_K^T * Q^T (`r x q_tile`)
+//     in CTA shared memory (`z_smem`).
+//   - Stage 2 (Streaming `kv_tile_s` rows of K): Computes exact `int64_t`
+//     logits `S[s, q] = (U_K[s] * Z_K[:, q]) / D + R_K[s] * Q^T[:, q]`, applies
+//     register-fused ReLU + arithmetic right shift `shift_right` + clamp to
+//     `[-128, 127]` to write `p_i8[ls, lq]` directly into CTA SMEM (NEVER
+//     written to global HBM), and accumulates `out_context[d, q] +=
+//     V_T[d, s] * p_i8[ls, lq]` directly from `vt_csr` (skipping zero V_T
+//     entries).
+//   - Guarantees 100% bit-exact `int64_t` parity against a 2-pass dense
+//     reference (`K_dense * Q^T -> requant_i8 -> V_T_dense * P_i8`).
+// ============================================================================
+
+constexpr uint32_t kFusedKvTileQ = 64;
+constexpr uint32_t kFusedKvMaxRank = 16;
+constexpr uint64_t kFusedKvMaxSmemBytes = 49152; // 48 KiB SMEM budget
+
+struct FusedCompressedKvAttentionConfig {
+    uint32_t seq_len = 0;
+    uint32_t d_head = 0;
+    uint32_t q_tokens = 0;
+    uint32_t shift_right = 8;
+    bool apply_relu = true;
+    uint32_t kv_tile_s = 64;
+};
+
+static_assert(std::is_trivially_copyable_v<FusedCompressedKvAttentionConfig>,
+              "FusedCompressedKvAttentionConfig must be trivially copyable POD");
+
+struct FusedCompressedKvAttentionStats {
+    uint64_t global_bytes_read = 0;
+    uint64_t global_bytes_written = 0;
+    uint64_t naive_dense_kv_bytes_read = 0;
+    uint64_t avoided_score_matrix_bytes = 0;
+    uint64_t smem_bytes_used = 0;
+    bool zero_global_kv_decompression = true;
+    bool zero_global_score_matrix_writeback = true;
+};
+
+// Exact 1-kernel fused Flash-Compressed KV Attention CTA CPU simulator.
+// Reads compressed K factors (U_K, V_K, R_K), compressed V^T (SparseCSR),
+// and Q^T ONCE per Q-tile; NEVER writes or reads a dense `seq_len x d_head`
+// K/V matrix or a `seq_len x q_tokens` score matrix in global HBM.
+inline void fused_compressed_kv_attention_cta_cpu_sim(
+    const ExactLowRankDeviceView& k_lr,
+    const SparseCsrDeviceView& vt_csr,
+    const int8_t* q_t_dk,
+    const FusedCompressedKvAttentionConfig& cfg,
+    int64_t* out_context_dk,
+    FusedCompressedKvAttentionStats* stats = nullptr) {
+    if (!cfg.seq_len || !cfg.d_head || !cfg.q_tokens) {
+        throw std::invalid_argument(
+            "fused_compressed_kv_attention_cta_cpu_sim: zero dimension in config");
+    }
+    if (!cfg.kv_tile_s) {
+        throw std::invalid_argument(
+            "fused_compressed_kv_attention_cta_cpu_sim: kv_tile_s must be >= 1");
+    }
+    if (!q_t_dk || !out_context_dk) {
+        throw std::invalid_argument(
+            "fused_compressed_kv_attention_cta_cpu_sim: null Q or output buffer");
+    }
+    if (k_lr.rows != cfg.seq_len || k_lr.cols != cfg.d_head) {
+        throw std::invalid_argument(
+            "fused_compressed_kv_attention_cta_cpu_sim: k_lr shape mismatch");
+    }
+    if (!k_lr.rank || k_lr.rank > kFusedKvMaxRank) {
+        throw std::invalid_argument(
+            "fused_compressed_kv_attention_cta_cpu_sim: k_lr rank out of [1, 16]");
+    }
+    if (k_lr.denominator <= 0) {
+        throw std::invalid_argument(
+            "fused_compressed_kv_attention_cta_cpu_sim: non-positive k_lr denominator");
+    }
+    if (!k_lr.u || !k_lr.v) {
+        throw std::invalid_argument(
+            "fused_compressed_kv_attention_cta_cpu_sim: null k_lr factor pointer");
+    }
+    if (k_lr.nnz_res > 0 && (!k_lr.res_row_ptr || !k_lr.res_col_idx || !k_lr.res_values)) {
+        throw std::invalid_argument(
+            "fused_compressed_kv_attention_cta_cpu_sim: null k_lr residual pointer");
+    }
+    if (vt_csr.rows != cfg.d_head || vt_csr.cols != cfg.seq_len) {
+        throw std::invalid_argument(
+            "fused_compressed_kv_attention_cta_cpu_sim: vt_csr shape mismatch");
+    }
+    if (!vt_csr.row_ptr) {
+        throw std::invalid_argument(
+            "fused_compressed_kv_attention_cta_cpu_sim: null vt_csr.row_ptr");
+    }
+    if (vt_csr.nnz > 0 && (!vt_csr.col_idx || !vt_csr.values)) {
+        throw std::invalid_argument(
+            "fused_compressed_kv_attention_cta_cpu_sim: null vt_csr col_idx/values");
+    }
+
+    (void)struct_detail::checked_mul64(cfg.seq_len, cfg.d_head);
+    (void)struct_detail::checked_mul64(cfg.d_head, cfg.q_tokens);
+    (void)struct_detail::checked_mul64(cfg.seq_len, cfg.q_tokens);
+
+    const uint32_t q_tile_cap = std::min<uint32_t>(cfg.q_tokens, kFusedKvTileQ);
+    const uint64_t z_smem_bytes =
+        uint64_t(k_lr.rank) * uint64_t(q_tile_cap) * sizeof(int64_t);
+    const uint64_t p_smem_bytes =
+        uint64_t(cfg.kv_tile_s) * uint64_t(q_tile_cap) * sizeof(int8_t);
+    const uint64_t smem_bytes_used = z_smem_bytes + p_smem_bytes;
+    if (smem_bytes_used > kFusedKvMaxSmemBytes) {
+        throw std::invalid_argument(
+            "fused_compressed_kv_attention_cta_cpu_sim: SMEM footprint exceeds 48 KiB");
+    }
+
+    // Zero-initialize output context matrix (d_head x q_tokens).
+    std::fill_n(out_context_dk, size_t(cfg.d_head) * size_t(cfg.q_tokens), int64_t(0));
+
+    const FusedMlpEpilogueConfig ep{cfg.shift_right, cfg.apply_relu};
+
+    // Precompute per-Q-tile compressed read footprint (no dense K/V, no score HBM).
+    const uint64_t vk_bytes = uint64_t(cfg.d_head) * uint64_t(k_lr.rank) * sizeof(int16_t);
+    const uint64_t uk_bytes = uint64_t(cfg.seq_len) * uint64_t(k_lr.rank) * sizeof(int32_t);
+    const uint64_t rk_bytes = (k_lr.nnz_res > 0)
+        ? ((uint64_t(cfg.seq_len) + 1u) * sizeof(uint32_t) +
+           uint64_t(k_lr.nnz_res) * (sizeof(uint32_t) + sizeof(int16_t)))
+        : 0u;
+    const uint64_t vt_bytes =
+        (uint64_t(cfg.d_head) + 1u) * sizeof(uint32_t) +
+        uint64_t(vt_csr.nnz) * (sizeof(uint32_t) + sizeof(int8_t));
+
+    uint64_t global_bytes_read = 0;
+
+    std::vector<int64_t> z_smem(size_t(k_lr.rank) * size_t(q_tile_cap), 0);
+    std::vector<int8_t> p_i8_smem(size_t(cfg.kv_tile_s) * size_t(q_tile_cap), 0);
+    std::vector<uint32_t> vt_row_cursor(cfg.d_head, 0);
+
+    for (uint32_t q0 = 0; q0 < cfg.q_tokens; q0 += kFusedKvTileQ) {
+        const uint32_t q_tile = std::min<uint32_t>(kFusedKvTileQ, cfg.q_tokens - q0);
+
+        // Stage 1: Compute Z_K = V_K^T * Q^T (rank x q_tile) ONCE in CTA SMEM.
+        std::fill_n(z_smem.data(), size_t(k_lr.rank) * size_t(q_tile), int64_t(0));
+        for (uint32_t d = 0; d < cfg.d_head; ++d) {
+            const int16_t* vd = k_lr.v + size_t(d) * k_lr.rank;
+            const int8_t* qd = q_t_dk + size_t(d) * cfg.q_tokens + q0;
+            for (uint32_t t = 0; t < k_lr.rank; ++t) {
+                const int64_t vdt = int64_t(vd[t]);
+                if (vdt == 0) continue;
+                int64_t* zt = z_smem.data() + size_t(t) * q_tile;
+                for (uint32_t lq = 0; lq < q_tile; ++lq) {
+                    zt[lq] += vdt * int64_t(qd[lq]);
+                }
+            }
+        }
+
+        // Initialize per-row SparseCSR cursors for V^T (each row scanned once across s tiles).
+        for (uint32_t d = 0; d < cfg.d_head; ++d) {
+            vt_row_cursor[d] = vt_csr.row_ptr[d];
+        }
+
+        const uint64_t q_tile_bytes = uint64_t(cfg.d_head) * uint64_t(q_tile) * sizeof(int8_t);
+        global_bytes_read += vk_bytes + uk_bytes + rk_bytes + vt_bytes + q_tile_bytes;
+
+        // Stage 2: Stream K in `kv_tile_s` row tiles; keep `p_i8` strictly in SMEM.
+        for (uint32_t s0 = 0; s0 < cfg.seq_len; s0 += cfg.kv_tile_s) {
+            const uint32_t s_tile = std::min<uint32_t>(cfg.kv_tile_s, cfg.seq_len - s0);
+            const uint32_t s_end = s0 + s_tile;
+
+            // 2a) Compute exact int64_t logits S[s, q] and register-fuse requant -> p_i8_smem.
+            for (uint32_t ls = 0; ls < s_tile; ++ls) {
+                const uint32_t s = s0 + ls;
+                const int32_t* us = k_lr.u + size_t(s) * k_lr.rank;
+                int8_t* p_row = p_i8_smem.data() + size_t(ls) * q_tile;
+
+                for (uint32_t lq = 0; lq < q_tile; ++lq) {
+                    int64_t acc = 0;
+                    for (uint32_t t = 0; t < k_lr.rank; ++t) {
+                        acc += int64_t(us[t]) * z_smem[size_t(t) * q_tile + lq];
+                    }
+                    if (k_lr.denominator != 1) {
+                        if ((acc % k_lr.denominator) != 0) {
+                            throw std::invalid_argument(
+                                "fused_compressed_kv_attention_cta_cpu_sim: exact divisibility violated");
+                        }
+                        acc /= k_lr.denominator;
+                    }
+                    if (k_lr.nnz_res > 0) {
+                        const uint32_t p_begin = k_lr.res_row_ptr[s];
+                        const uint32_t p_end = k_lr.res_row_ptr[size_t(s) + 1];
+                        for (uint32_t p = p_begin; p < p_end; ++p) {
+                            const uint32_t col = k_lr.res_col_idx[p];
+                            acc += int64_t(k_lr.res_values[p]) *
+                                   int64_t(q_t_dk[size_t(col) * cfg.q_tokens + q0 + lq]);
+                        }
+                    }
+                    p_row[lq] = fused_epilogue_requant_i8(acc, ep);
+                }
+            }
+
+            // 2b) Accumulate out_context[d, q] += V_T[d, s] * p_i8_smem[s - s0, q]
+            // directly from sparse vt_csr (skipping zero V_T entries and empty rows).
+            for (uint32_t d = 0; d < cfg.d_head; ++d) {
+                uint32_t p = vt_row_cursor[d];
+                const uint32_t p_end = vt_csr.row_ptr[size_t(d) + 1];
+                if (p >= p_end) continue;
+
+                int64_t* out_row = out_context_dk + size_t(d) * cfg.q_tokens + q0;
+                while (p < p_end && vt_csr.col_idx[p] < s_end) {
+                    const uint32_t s = vt_csr.col_idx[p];
+                    const uint32_t ls = s - s0;
+                    const int64_t v_ds = int64_t(vt_csr.values[p]);
+                    const int8_t* p_row = p_i8_smem.data() + size_t(ls) * q_tile;
+                    for (uint32_t lq = 0; lq < q_tile; ++lq) {
+                        out_row[lq] += v_ds * int64_t(p_row[lq]);
+                    }
+                    ++p;
+                }
+                vt_row_cursor[d] = p;
+            }
+        }
+    }
+
+    if (stats) {
+        const uint64_t avoided_score_bytes =
+            uint64_t(cfg.seq_len) * uint64_t(cfg.q_tokens) * sizeof(int64_t);
+        const uint64_t naive_dense_read =
+            (uint64_t(cfg.seq_len) * uint64_t(cfg.d_head) * 2u +
+             uint64_t(cfg.d_head) * uint64_t(cfg.q_tokens)) * sizeof(int8_t) +
+            avoided_score_bytes;
+
+        stats->global_bytes_read = global_bytes_read;
+        stats->global_bytes_written =
+            uint64_t(cfg.d_head) * uint64_t(cfg.q_tokens) * sizeof(int64_t);
+        stats->naive_dense_kv_bytes_read = naive_dense_read;
+        stats->avoided_score_matrix_bytes = avoided_score_bytes;
+        stats->smem_bytes_used = smem_bytes_used;
+        stats->zero_global_kv_decompression = true;
+        stats->zero_global_score_matrix_writeback = true;
+    }
+}
+
 } // namespace nse
