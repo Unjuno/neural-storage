@@ -57,11 +57,18 @@ void write_at(int fd,uint64_t offset,const uint8_t* data,size_t count){
     }
 }
 uint32_t crc_update(uint32_t state,const uint8_t* data,size_t size){
-    for(size_t i=0;i<size;++i){
-        state^=data[i];
-        for(unsigned bit=0;bit<8;++bit)
-            state=(state>>1)^(0xedb88320u&(0u-(state&1u)));
-    }
+    static const struct Table {
+        uint32_t t[256];
+        constexpr Table() : t{} {
+            for (uint32_t i = 0; i < 256; ++i) {
+                uint32_t c = i;
+                for (unsigned bit = 0; bit < 8; ++bit)
+                    c = (c >> 1) ^ (0xedb88320u & (0u - (c & 1u)));
+                t[i] = c;
+            }
+        }
+    } tbl;
+    for(size_t i=0;i<size;++i) state=(state>>8)^tbl.t[(state^data[i])&0xffu];
     return state;
 }
 uint32_t record_crc(const std::array<uint8_t,record_header_size>& header,

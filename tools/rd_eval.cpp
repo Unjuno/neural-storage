@@ -90,14 +90,14 @@ void eval_dataset(const std::string& name,const std::vector<uint8_t>& data,uint3
         for(uint32_t K:{1u,4u,16u,32u}){
             std::vector<uint8_t> X(size_t(uint64_t(cols)*K));
             for(auto& b:X)b=uint8_t(rng());
-            auto job=s.submit_gemm(c,1,X,K);
+            auto job=s.submit_gemm(c,1,X,K,nse::DispatchOptions{});
             const auto tg0=Clock::now();
             for(int step=0;step<3;++step)job->step();
             const double cold_ms=ms_since(tg0);
             if(job->status()!=nse::JobStatus::Completed)throw std::runtime_error("gemm job failed");
             if(job->result()!=gemm_oracle(data,rows,cols,X,K))throw std::runtime_error("gemm oracle mismatch");
             X[0]^=0xffu;
-            auto job2=s.submit_gemm(c,1,X,K);
+            auto job2=s.submit_gemm(c,1,X,K,nse::DispatchOptions{});
             const auto tg1=Clock::now();
             for(int step=0;step<3;++step)job2->step();
             const double hot_ms=ms_since(tg1);
@@ -173,10 +173,10 @@ void run_pareto_sweep(const std::string& path,const std::vector<uint8_t>& bytes,
         nse::StorageService svc(opt);
         const auto cap=svc.create_bytes(bytes,rows,cols,1);
         const auto info=svc.info(cap,1);
-        auto j1=svc.submit_gemm(cap,1,X,K);while(!j1->terminal())j1->step();
+        auto j1=svc.submit_gemm(cap,1,X,K,nse::DispatchOptions{});while(!j1->terminal())j1->step();
         const auto route=(j1->route()==nse::ComputeRoute::Direct?"direct":(j1->route()==nse::ComputeRoute::Dictionary?"dictionary":"dense"));
         const auto t0=std::chrono::steady_clock::now();
-        auto j2=svc.submit_gemm(cap,1,X,K);while(!j2->terminal())j2->step();
+        auto j2=svc.submit_gemm(cap,1,X,K,nse::DispatchOptions{});while(!j2->terminal())j2->step();
         const double hot_ms=ms_since(t0);
         std::cout<<"PARETO_B5 file="<<path<<" lambda_permille="<<lam
                  <<" stored_B="<<info.stored_bytes<<" route="<<route
@@ -202,10 +202,10 @@ void run_page_fused_bench(const std::string& path,const std::vector<uint8_t>& by
     nse::StorageService svc_d(opt_d);
     const auto cap_d=svc_d.create_bytes(bytes,rows,cols,1);
     const auto info_d=svc_d.info(cap_d,1);
-    auto jd1=svc_d.submit_gemm(cap_d,1,X,K);while(!jd1->terminal())jd1->step();
+    auto jd1=svc_d.submit_gemm(cap_d,1,X,K,nse::DispatchOptions{});while(!jd1->terminal())jd1->step();
     if(jd1->result()!=ref)throw std::runtime_error("dense bench mismatch");
     const auto td0=Clock::now();
-    auto jd2=svc_d.submit_gemm(cap_d,1,X,K);while(!jd2->terminal())jd2->step();
+    auto jd2=svc_d.submit_gemm(cap_d,1,X,K,nse::DispatchOptions{});while(!jd2->terminal())jd2->step();
     const double dense_hot_ms=ms_since(td0);
     const uint64_t dense_wb=jd2->working_bytes();
 

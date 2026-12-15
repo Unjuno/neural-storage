@@ -1,5 +1,6 @@
 #pragma once
 #include "dispatch.h"
+#include "structured_compute.h"
 #include <array>
 #include <deque>
 #include <filesystem>
@@ -31,8 +32,9 @@ struct StorageOptions {
     uint64_t arena_bytes=64ull*1024*1024;
     uint64_t max_logical_bytes=64ull*1024*1024;
     uint32_t max_objects=1024,max_grants=64;
-    // Optional single-entry immutable execution-plan cache. Charges the entire
-    // selected logical working-set estimate (including input/output/scratch).
+    // Optional bounded multi-entry LRU immutable execution-plan cache (holding
+    // PreparedDispatch and/or StructuredDispatch entries). Charges the sum of
+    // selected logical working-set estimates (including input/output/scratch).
     // Zero disables retention. This is not a total process/VRAM memory cap.
     uint64_t max_prepared_cache_bytes=0;
     // Optional page-granular Copy-on-Write and content-addressed compressed
@@ -68,6 +70,24 @@ struct StorageOptions {
     uint32_t blsh_reuse_tolerance_permille=10;
     // Phase C.6: opt-in rho-aware PageFused pricing threshold (permille, 0 = disabled).
     uint32_t page_fused_min_rho_permille=0;
+    // When true (default), mutating/erasing handle H invalidates only cached
+    // plans belonging to H, preserving hot plans for untouched handles.
+    // When false, every committed mutation flushes the entire plan cache.
+    bool selective_cache_invalidation=true;
+    // When true (default, requires selective_cache_invalidation), small
+    // localized mutations via write()/patch_region() patch hot structured plans
+    // (ExactLowRank, SparseCSR, BytePlane, Dense) in-place instead of evicting
+    // them, falling back to selective invalidation if diff count exceeds
+    // incremental_patch_max_fraction or the Pareto work/memory bound.
+    bool incremental_plan_patching=true;
+    double incremental_patch_max_fraction=0.02;
+};
+struct PlanCacheLoadStats {
+    size_t loaded=0;
+    size_t skipped_stale=0;
+    size_t skipped_budget=0;
+    size_t skipped_corrupt=0;
+    bool header_valid=false;
 };
 enum class JobStatus { Queued, Prepared, Computed, Completed, Cancelled, Failed };
 namespace storage_detail { struct Control;struct Job; }
@@ -92,6 +112,9 @@ public:
     uint64_t working_bytes() const;
     bool single_pass_eligible() const;
     uint64_t partials_bytes_saved() const;
+    bool is_structured() const noexcept;
+    StructuredRoute structured_route() const;
+    StructuredGemmStats gemm_stats() const;
     uint64_t content_version() const noexcept;
     bool reused_preparation() const noexcept;
     uint32_t batch_cols() const noexcept;
@@ -100,7 +123,8 @@ public:
 // Single-thread functional storage service. Compressed object bytes reside in
 // a fixed arena. Native model/directory metadata is host simulation control
 // state. Computation candidates, host metadata and preparation peaks are outside
-// the arena-byte budget and are priced separately by PreparedDispatch.
+// the arena-byte budget and are priced separately by PreparedDispatch and
+// StructuredDispatch.
 class StorageService {
     std::shared_ptr<storage_detail::Control> control_;
 public:
@@ -123,6 +147,8 @@ public:
     // Copy-on-write: changed pages are re-encoded using the existing model bank.
     // Old jobs pin their admitted version; new readers must obtain the new cap.
     StorageCapability write(const StorageCapability&,uint32_t caller_asid,uint64_t offset,const std::vector<uint8_t>&);
+    // Localized CoW byte-region mutation with incremental plan patching when eligible.
+    StorageCapability patch_region(const StorageCapability&,uint32_t caller_asid,uint64_t offset,const uint8_t* data,size_t len);
     // Refit bounded hybrid codec candidates; replace only if packed arrays shrink.
     StorageCapability optimize(const StorageCapability&,uint32_t caller_asid);
     StorageCapability grant(const StorageCapability&,uint32_t caller_asid,uint32_t target_asid,uint32_t rights);
@@ -130,19 +156,46 @@ public:
     void erase(const StorageCapability&,uint32_t caller_asid);
     std::shared_ptr<ComputeJob> submit(const StorageCapability&,uint32_t caller_asid,
                                        const std::vector<uint8_t>& input,DispatchOptions options={});
+    // Batched GEMM using PreparedDispatch (Direct / Dictionary / PageFused / Dense).
     std::shared_ptr<ComputeJob> submit_gemm(const StorageCapability&,uint32_t caller_asid,
                                             const std::vector<uint8_t>& input,uint32_t batch_cols,
-                                            DispatchOptions options={});
+                                            DispatchOptions options);
+    // Batched structured GEMM using 6-route StructuredDispatch (SparseCSR,
+    // ExactLowRank, BytePlane, Direct, Dictionary, Dense) with optional
+    // version-pinned plan caching bounded by max_prepared_cache_bytes.
+    std::shared_ptr<ComputeJob> submit_gemm(const StorageCapability&,uint32_t caller_asid,
+                                            const std::vector<uint8_t>& input,uint32_t k_cols,
+                                            StructuredDispatchOptions options);
+    // Default 4-arg overload: routes to PreparedDispatch when Phase A.5/B/C
+    // options (CoW/dedup, PageFused, Pareto/adaptive compute) are enabled,
+    // otherwise routes to 6-route StructuredDispatch.
+    std::shared_ptr<ComputeJob> submit_gemm(const StorageCapability&,uint32_t caller_asid,
+                                            const std::vector<uint8_t>& input,uint32_t k_cols);
     uint64_t arena_used_bytes() const;
     uint64_t current_object_bytes() const;
     // Exact payload bytes saved by page-granular CoW/deduplication across live
     // published objects (zero when enable_page_cow_dedup is false).
     uint64_t dedup_saved_bytes() const;
     uint64_t unique_page_blocks() const;
-    // Conservative logical charge of the retained entry, not allocation/RSS.
+    // Conservative logical charge of retained LRU cache entries, not allocation/RSS.
     uint64_t prepared_cache_charge() const;
+    uint64_t prepared_cache_bytes() const;
+    size_t prepared_cache_entries() const;
+    uint64_t incremental_plan_patches() const;
+    uint64_t incremental_plan_fallbacks() const;
+    // Persistent plan-sidecar serialization bound to (handle, content_version, raw_crc32)
+    // with header + payload + per-entry CRC-32 verification (fail-closed on mismatch/corruption).
+    std::vector<uint8_t> serialize_plan_cache() const;
+    size_t save_plan_cache(const std::filesystem::path& path) const;
+    PlanCacheLoadStats load_plan_cache_bytes(const std::vector<uint8_t>& bytes);
+    PlanCacheLoadStats load_plan_cache(const std::filesystem::path& path);
     uint64_t journal_sequence() const;
     bool repaired_tail() const;
+    StorageOptions options() const;
+    std::vector<uint8_t> serialize_state() const;
+    void detach_journal();
+    void attach_journal(const std::filesystem::path& path);
+    void recover_from_journal(const std::filesystem::path& path, uint64_t expected_sequence = UINT64_MAX);
 };
 
 // Bounded four-priority phase scheduler; priority zero is highest. Round-robin
