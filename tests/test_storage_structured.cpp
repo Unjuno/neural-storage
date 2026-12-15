@@ -1,4 +1,5 @@
 #include "nse/storage.h"
+#include "nse/compressed_kv_cache.h"
 #include "compute_fixture.h"
 #include <algorithm>
 #include <cstdlib>
@@ -1926,6 +1927,296 @@ void test_h12a_compact_drifted_plans(){
     std::cout<<"storage structured: H12a adaptive plan-cache drift compaction PASS\n";
 }
 
+
+const char* route_label(StructuredRoute r){
+    switch(r){
+        case StructuredRoute::SparseCSR: return "SparseCSR";
+        case StructuredRoute::ExactLowRank: return "ExactLowRank";
+        case StructuredRoute::BytePlane: return "BytePlane";
+        case StructuredRoute::Direct: return "Direct";
+        case StructuredRoute::Dictionary: return "Dictionary";
+        case StructuredRoute::Dense: return "Dense";
+    }
+    return "Unknown";
+}
+
+void test_h13a_compressed_kv_prefill_and_direct_attention(){
+    StorageService store(make_options(8ull<<20,8ull<<20,4ull<<20));
+    const uint32_t max_seq=256,prefill_seq=128,d_head=64,q_tokens=4;
+
+    const auto k_prefill=make_lowrank_matrix(prefill_seq,d_head,2401);
+    const auto v_prefill=make_sparse_matrix(prefill_seq,d_head,300,2402);
+
+    nse::KvCacheConfig cfg{};
+    cfg.max_seq_len=max_seq;
+    cfg.d_head=d_head;
+    cfg.caller_asid=1;
+    cfg.dispatch_opts.batch_cols=q_tokens;
+
+    nse::CompressedKvCache kv(store,cfg);
+    kv.prefill(k_prefill,v_prefill,prefill_seq);
+    check(kv.active_seq_len()==prefill_seq,"prefill active_seq_len mismatch");
+
+    // 1. Cold dense causal attention
+    const auto q1=random_x(d_head,q_tokens,2410);
+    nse::KvAttentionConfig dense_causal{};
+    dense_causal.causal=true;
+    dense_causal.apply_relu=true;
+    dense_causal.shift_right=4;
+    dense_causal.top_k=0;
+
+    const auto r_cold=kv.attend(q1,q_tokens,dense_causal);
+    const auto ref_cold=nse::dense_kv_attention_reference(
+        k_prefill,v_prefill,prefill_seq,d_head,q1,q_tokens,dense_causal);
+    check(r_cold.active_seq_len==prefill_seq,"cold attend active_seq_len mismatch");
+    check(r_cold.route_k!=StructuredRoute::Dense&&r_cold.route_v!=StructuredRoute::Dense,
+          "H13a prefill K and V_T must use non-Dense compressed routes");
+    check(r_cold.zero_dense_kv_decompression,"expected zero_dense_kv_decompression=true");
+    check(!r_cold.k_cache_hit&&!r_cold.v_cache_hit,"cold attend should not report cache hits");
+    check(r_cold.scores_i64==ref_cold.scores_i64,"cold causal scores_i64 mismatch vs dense reference");
+    check(r_cold.context_i64==ref_cold.context_i64,"cold causal context_i64 mismatch vs dense reference");
+
+    // 2. Hot causal top_k=16 sparse attention
+    const auto q2=random_x(d_head,q_tokens,2411);
+    nse::KvAttentionConfig topk_causal{};
+    topk_causal.causal=true;
+    topk_causal.apply_relu=true;
+    topk_causal.shift_right=4;
+    topk_causal.top_k=16;
+
+    const auto r_hot_topk=kv.attend(q2,q_tokens,topk_causal);
+    const auto ref_hot_topk=nse::dense_kv_attention_reference(
+        k_prefill,v_prefill,prefill_seq,d_head,q2,q_tokens,topk_causal);
+    check(r_hot_topk.k_cache_hit&&r_hot_topk.v_cache_hit,"hot attend must hit both K and V_T plans");
+    check(r_hot_topk.zero_dense_kv_decompression,"hot attend lost compressed route");
+    check(r_hot_topk.scores_i64==ref_hot_topk.scores_i64,"hot top_k=16 scores_i64 mismatch vs dense reference");
+    check(r_hot_topk.context_i64==ref_hot_topk.context_i64,"hot top_k=16 context_i64 mismatch vs dense reference");
+
+    // 3. Hot non-causal signed (ReLU=false) attention
+    const auto q3=random_x(d_head,q_tokens,2412);
+    nse::KvAttentionConfig noncausal_signed{};
+    noncausal_signed.causal=false;
+    noncausal_signed.apply_relu=false;
+    noncausal_signed.shift_right=5;
+    noncausal_signed.top_k=0;
+
+    const auto r_hot_nc=kv.attend(q3,q_tokens,noncausal_signed);
+    const auto ref_hot_nc=nse::dense_kv_attention_reference(
+        k_prefill,v_prefill,prefill_seq,d_head,q3,q_tokens,noncausal_signed);
+    check(r_hot_nc.k_cache_hit&&r_hot_nc.v_cache_hit,"hot non-causal attend must hit both caches");
+    check(r_hot_nc.scores_i64==ref_hot_nc.scores_i64,"non-causal scores_i64 mismatch");
+    check(r_hot_nc.context_i64==ref_hot_nc.context_i64,"non-causal context_i64 mismatch");
+
+    // 4. Validation rejections
+    rejects([&]{(void)kv.attend(q1,0,dense_causal);},"zero q_tokens accepted");
+    rejects([&]{(void)kv.attend(std::vector<uint8_t>(d_head*q_tokens-1),q_tokens,dense_causal);},
+            "mismatched q_t_bytes accepted");
+    nse::KvAttentionConfig bad_shift=dense_causal;
+    bad_shift.shift_right=63;
+    rejects([&]{(void)kv.attend(q1,q_tokens,bad_shift);},"shift_right>=63 accepted");
+
+    std::cout<<"storage structured: H13a prefill & direct integer attention PASS"
+             <<" (route_k="<<route_label(r_cold.route_k)
+             <<", route_v="<<route_label(r_cold.route_v)
+             <<", hot_hits="<<(r_hot_topk.k_cache_hit?1:0)+(r_hot_topk.v_cache_hit?1:0)<<")\n";
+}
+
+void test_h13a_streaming_token_append_hot_cache_and_compaction(){
+    StorageService store(make_options(8ull<<20,8ull<<20,4ull<<20));
+    const uint32_t max_seq=256,prefill_seq=128,d_head=64;
+
+    auto k_oracle=make_lowrank_matrix(prefill_seq,d_head,2501);
+    auto v_oracle=make_sparse_matrix(prefill_seq,d_head,280,2502);
+
+    nse::KvCacheConfig cfg{};
+    cfg.max_seq_len=max_seq;
+    cfg.d_head=d_head;
+    cfg.caller_asid=1;
+    cfg.dispatch_opts.batch_cols=1;
+
+    nse::CompressedKvCache kv(store,cfg,k_oracle,v_oracle,prefill_seq);
+
+    // Warm both K and V_T plans before streaming decode
+    nse::KvAttentionConfig acfg{};
+    acfg.causal=true;
+    acfg.apply_relu=true;
+    acfg.shift_right=4;
+    acfg.top_k=0;
+
+    const auto q0=random_x(d_head,1,2510);
+    const auto r_warm=kv.attend(q0,1,acfg);
+    const auto ref_warm=nse::dense_kv_attention_reference(
+        k_oracle,v_oracle,prefill_seq,d_head,q0,1,acfg);
+    check(r_warm.zero_dense_kv_decompression,"warm streaming KV must use compressed routes");
+    check(r_warm.scores_i64==ref_warm.scores_i64&&r_warm.context_i64==ref_warm.context_i64,
+          "warm streaming attend mismatch");
+
+    // Stream 8 single-token appends and verify hot cache + H9a incremental patches + 100% bit-exactness
+    std::mt19937 rng(2520);
+    uint64_t total_patches_k=0,total_patches_v=0;
+    uint32_t streaming_hits=0;
+    for(uint32_t step=0;step<8;++step){
+        std::vector<uint8_t> new_k(d_head);
+        for(uint32_t d=0;d<d_head;++d){
+            const int8_t val=int8_t(int(rng()%21)-10);
+            new_k[d]=nse::struct_detail::from_i8(val==0?1:val);
+        }
+        std::vector<uint8_t> new_v(d_head,0);
+        for(uint32_t nz=0;nz<6;++nz){
+            new_v[rng()%d_head]=uint8_t(1+(rng()%90));
+        }
+
+        const auto st=kv.append_tokens(new_k,new_v,1);
+        const uint32_t expected_seq=prefill_seq+step+1;
+        check(st.tokens_appended==1&&st.active_seq_len==expected_seq,"append_tokens seq_len mismatch");
+        check(st.incremental_patches_k>=1&&st.incremental_patches_v>=1,
+              "streaming single-token append must trigger H9a incremental patches on both K and V_T");
+        total_patches_k+=st.incremental_patches_k;
+        total_patches_v+=st.incremental_patches_v;
+
+        k_oracle.insert(k_oracle.end(),new_k.begin(),new_k.end());
+        v_oracle.insert(v_oracle.end(),new_v.begin(),new_v.end());
+
+        nse::KvAttentionConfig step_cfg=acfg;
+        step_cfg.top_k=(step%2==0)?0u:16u;
+        const auto q_step=random_x(d_head,1,2530+step);
+        const auto r_step=kv.attend(q_step,1,step_cfg);
+        const auto ref_step=nse::dense_kv_attention_reference(
+            k_oracle,v_oracle,expected_seq,d_head,q_step,1,step_cfg);
+        check(r_step.k_cache_hit&&r_step.v_cache_hit,
+              "streaming attend after append_tokens must hit both K and V_T hot plans");
+        check(r_step.zero_dense_kv_decompression,"streaming attend fell back to Dense");
+        check(r_step.active_seq_len==expected_seq,"streaming attend active_seq_len mismatch");
+        check(r_step.scores_i64==ref_step.scores_i64,"streaming scores_i64 mismatch vs dense reference");
+        check(r_step.context_i64==ref_step.context_i64,"streaming context_i64 mismatch vs dense reference");
+        streaming_hits+=2;
+    }
+    check(total_patches_k==8&&total_patches_v==8,"expected 8 incremental patches each for K and V_T");
+
+    // Compact drifted plans (8*64 = 512 residuals / 16384 = 3.125% > 1% threshold) and verify parity + hot hit
+    const uint32_t compacted=kv.compact(0.01,16);
+    check(compacted>=1,"kv.compact(0.01, 16) must compact drifted KV plan");
+    const auto q_post=random_x(d_head,1,2590);
+    const auto r_post=kv.attend(q_post,1,acfg);
+    const auto ref_post=nse::dense_kv_attention_reference(
+        k_oracle,v_oracle,kv.active_seq_len(),d_head,q_post,1,acfg);
+    check(r_post.k_cache_hit&&r_post.v_cache_hit,"post-compaction attend must hit both K and V_T plans");
+    check(r_post.zero_dense_kv_decompression,"post-compaction attend lost compressed route");
+    check(r_post.scores_i64==ref_post.scores_i64,"post-compaction scores_i64 mismatch");
+    check(r_post.context_i64==ref_post.context_i64,"post-compaction context_i64 mismatch");
+
+    // Validation: append exceeding max_seq_len must throw
+    rejects([&]{
+        const uint32_t too_many=max_seq-kv.active_seq_len()+1;
+        (void)kv.append_tokens(std::vector<uint8_t>(size_t(too_many)*d_head,1),
+                               std::vector<uint8_t>(size_t(too_many)*d_head,1),too_many);
+    },"append_tokens beyond max_seq_len accepted");
+
+    std::cout<<"storage structured: H13a streaming append, hot cache & compaction PASS"
+             <<" (route_k="<<route_label(r_post.route_k)
+             <<", route_v="<<route_label(r_post.route_v)
+             <<", patches_k="<<total_patches_k
+             <<", patches_v="<<total_patches_v
+             <<", streaming_hits="<<streaming_hits<<"/16"
+             <<", compacted="<<compacted<<")\n";
+}
+
+void test_h13a_kv_sidecar_checkpoint_restart(){
+    TemporaryDirectory temp;
+    const auto journal_path=temp.path/"h13a_kv.journal";
+    const std::string sidecar_path=(temp.path/"h13a_kv_plans.nses").string();
+    const auto store_opts=make_options(8ull<<20,8ull<<20,4ull<<20);
+    const uint32_t max_seq=256,prefill_seq=128,d_head=64,q_tokens=4;
+
+    auto k_oracle=make_lowrank_matrix(prefill_seq,d_head,2601);
+    auto v_oracle=make_sparse_matrix(prefill_seq,d_head,260,2602);
+
+    nse::KvCacheConfig kv_cfg{};
+    kv_cfg.max_seq_len=max_seq;
+    kv_cfg.d_head=d_head;
+    kv_cfg.caller_asid=1;
+    kv_cfg.dispatch_opts.batch_cols=q_tokens;
+
+    nse::KvAttentionConfig acfg{};
+    acfg.causal=true;
+    acfg.apply_relu=true;
+    acfg.shift_right=4;
+    acfg.top_k=16;
+
+    uint64_t k_handle=0,vt_handle=0;
+    uint32_t saved_seq_len=0;
+    StructuredRoute saved_rk=StructuredRoute::Dense,saved_rv=StructuredRoute::Dense;
+
+    // 1. Warm KV cache, stream 2 tokens, save plan sidecar checkpoint
+    {
+        StorageService store1(store_opts,journal_path);
+        nse::CompressedKvCache kv1(store1,kv_cfg,k_oracle,v_oracle,prefill_seq);
+        const auto q1=random_x(d_head,q_tokens,2610);
+        const auto r1=kv1.attend(q1,q_tokens,acfg);
+        check(r1.zero_dense_kv_decompression,"session 1 KV must be compressed");
+        check(r1.scores_i64==nse::dense_kv_attention_reference(
+            k_oracle,v_oracle,prefill_seq,d_head,q1,q_tokens,acfg).scores_i64,
+            "session 1 scores mismatch");
+
+        std::vector<uint8_t> new_k(2*d_head,3);
+        std::vector<uint8_t> new_v(2*d_head,0);
+        new_v[5]=17;new_v[d_head+11]=23;
+        const auto st=kv1.append_tokens(new_k,new_v,2);
+        check(st.incremental_patches_k>=1&&st.incremental_patches_v>=1,
+              "session 1 append did not incrementally patch KV plans");
+        k_oracle.insert(k_oracle.end(),new_k.begin(),new_k.end());
+        v_oracle.insert(v_oracle.end(),new_v.begin(),new_v.end());
+
+        const uint32_t saved=kv1.save_checkpoint(sidecar_path);
+        check(saved==2,"save_checkpoint should persist both K and V_T plans");
+        k_handle=kv1.k_capability().handle;
+        vt_handle=kv1.v_t_capability().handle;
+        saved_seq_len=kv1.active_seq_len();
+        saved_rk=r1.route_k;
+        saved_rv=r1.route_v;
+    }
+
+    const auto q_restart=random_x(d_head,q_tokens,2620);
+    const auto ref_restart=nse::dense_kv_attention_reference(
+        k_oracle,v_oracle,saved_seq_len,d_head,q_restart,q_tokens,acfg);
+
+    // 2a. Reopen journaled StorageService, attach existing handles, load sidecar -> immediate first-call cache hits
+    {
+        StorageService store2(store_opts,journal_path);
+        const auto k_cap=store2.capability(k_handle,1);
+        const auto vt_cap=store2.capability(vt_handle,1);
+        auto kv2=nse::CompressedKvCache::attach(store2,kv_cfg,k_cap,vt_cap,saved_seq_len);
+        const uint32_t loaded=kv2.load_checkpoint(sidecar_path);
+        check(loaded==2,"journal reopen load_checkpoint should restore both K and V_T plans");
+
+        const auto r2=kv2.attend(q_restart,q_tokens,acfg);
+        check(r2.k_cache_hit&&r2.v_cache_hit,"first attend after journal+sidecar restart must hit both caches");
+        check(r2.route_k==saved_rk&&r2.route_v==saved_rv,"restarted routes diverged");
+        check(r2.zero_dense_kv_decompression,"restarted KV lost compressed route");
+        check(r2.scores_i64==ref_restart.scores_i64,"restarted scores_i64 mismatch");
+        check(r2.context_i64==ref_restart.context_i64,"restarted context_i64 mismatch");
+    }
+
+    // 2b. Fresh in-memory StorageService with same KV content -> content-hash sidecar match & immediate hits
+    {
+        StorageService store3(store_opts);
+        nse::CompressedKvCache kv3(store3,kv_cfg,k_oracle,v_oracle,saved_seq_len);
+        const uint32_t loaded=kv3.load_checkpoint(sidecar_path);
+        check(loaded==2,"fresh service load_checkpoint should match both K and V_T plans by content hash");
+
+        const auto r3=kv3.attend(q_restart,q_tokens,acfg);
+        check(r3.k_cache_hit&&r3.v_cache_hit,"first attend on fresh service after sidecar load must hit both caches");
+        check(r3.route_k==saved_rk&&r3.route_v==saved_rv,"fresh service restarted routes diverged");
+        check(r3.scores_i64==ref_restart.scores_i64,"fresh service restarted scores_i64 mismatch");
+        check(r3.context_i64==ref_restart.context_i64,"fresh service restarted context_i64 mismatch");
+    }
+
+    std::cout<<"storage structured: H13a KV sidecar checkpoint restart PASS"
+             <<" (route_k="<<route_label(saved_rk)
+             <<", route_v="<<route_label(saved_rv)
+             <<", restored_plans=2, first_call_hits=2/2)\n";
+}
+
 } // namespace
 
 int main(){
@@ -1946,6 +2237,9 @@ int main(){
         test_h12a_shared_basis_vx_cache();
         test_h12a_execute_fused_mlp();
         test_h12a_compact_drifted_plans();
+        test_h13a_compressed_kv_prefill_and_direct_attention();
+        test_h13a_streaming_token_append_hot_cache_and_compaction();
+        test_h13a_kv_sidecar_checkpoint_restart();
         std::cout<<"storage_structured PASS\n";
         return 0;
     }catch(const std::exception& e){
