@@ -478,6 +478,90 @@ __global__ void fused_exact_lowrank_epilogue_i8_kernel(
     }
 }
 
+// EXPERIMENTAL PROTOTYPE (Issue #1: not yet compiled or verified on physical GPU hardware;
+// gated under NSE_ENABLE_CUDA):
+// H13b 1-Kernel Fused Flash-Compressed KV Q*K^T Attention Weights kernel:
+//   Grid:  dim3(ceil(cfg.q_tokens / 64), 1, 1)
+//   Block: dim3(256, 1, 1)
+//   SMEM:  z_smem[16][64] of int64_t = 8,192 bytes per CTA (0 global Z bytes)
+// Computes Z_K = V_K^T * Q^T ONCE in SMEM, streams K row tiles (`cfg.kv_tile_s`),
+// and writes epilogue-fused int8_t attention weights `p_out_sq_i8` directly from
+// registers (0 global int64_t score matrix writeback, 0 global K decompression).
+__global__ void fused_compressed_kv_qk_kernel(
+    ExactLowRankDeviceView k_lr,
+    const int8_t* __restrict__ q_t_dk,
+    FusedCompressedKvAttentionConfig cfg,
+    int8_t* __restrict__ p_out_sq_i8) {
+    __shared__ int64_t z_smem[kFusedKvMaxRank][kFusedKvTileQ];
+
+    const uint32_t q0 = blockIdx.x * kFusedKvTileQ;
+    if (q0 >= cfg.q_tokens) return;
+
+    const uint32_t q_rem = cfg.q_tokens - q0;
+    const uint32_t q_tile = (q_rem < kFusedKvTileQ) ? q_rem : kFusedKvTileQ;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t rank = k_lr.rank;
+
+    // Stage 1: Compute Z_K[rank][q_tile] = V_K^T * Q^T ONCE in CTA SMEM.
+    const uint32_t z_elems = rank * q_tile;
+    for (uint32_t idx = tid; idx < z_elems; idx += blockDim.x) {
+        const uint32_t t = idx / q_tile;
+        const uint32_t lq = idx % q_tile;
+        const uint32_t q_col = q0 + lq;
+        int64_t acc = 0;
+        for (uint32_t d = 0; d < cfg.d_head; ++d) {
+            const int64_t vdt = static_cast<int64_t>(
+                k_lr.v[static_cast<size_t>(d) * rank + t]);
+            const int64_t qdq = static_cast<int64_t>(
+                q_t_dk[static_cast<size_t>(d) * cfg.q_tokens + q_col]);
+            acc += vdt * qdq;
+        }
+        z_smem[t][lq] = acc;
+    }
+
+    __syncthreads();
+
+    // Stage 2: Stream K row tiles (`cfg.kv_tile_s`) and write register-fused int8_t P.
+    FusedMlpEpilogueConfig ep{};
+    ep.requant_shift = cfg.shift_right;
+    ep.apply_relu = cfg.apply_relu;
+
+    for (uint32_t s0 = 0; s0 < cfg.seq_len; s0 += cfg.kv_tile_s) {
+        const uint32_t s_rem = cfg.seq_len - s0;
+        const uint32_t s_tile = (s_rem < cfg.kv_tile_s) ? s_rem : cfg.kv_tile_s;
+        const uint32_t out_elems = s_tile * q_tile;
+
+        for (uint32_t idx = tid; idx < out_elems; idx += blockDim.x) {
+            const uint32_t ls = idx / q_tile;
+            const uint32_t lq = idx % q_tile;
+            const uint32_t s = s0 + ls;
+            const uint32_t q_col = q0 + lq;
+
+            const int32_t* us = k_lr.u + static_cast<size_t>(s) * rank;
+            int64_t acc = 0;
+            for (uint32_t t = 0; t < rank; ++t) {
+                acc += static_cast<int64_t>(us[t]) * z_smem[t][lq];
+            }
+            if (k_lr.denominator != 1) {
+                acc /= k_lr.denominator;
+            }
+            if (k_lr.nnz_res > 0) {
+                const uint32_t p_begin = k_lr.res_row_ptr[s];
+                const uint32_t p_end = k_lr.res_row_ptr[static_cast<size_t>(s) + 1];
+                for (uint32_t p = p_begin; p < p_end; ++p) {
+                    const uint32_t col = k_lr.res_col_idx[p];
+                    const int64_t rv = static_cast<int64_t>(k_lr.res_values[p]);
+                    const int64_t qcq = static_cast<int64_t>(
+                        q_t_dk[static_cast<size_t>(col) * cfg.q_tokens + q_col]);
+                    acc += rv * qcq;
+                }
+            }
+            p_out_sq_i8[static_cast<size_t>(s) * cfg.q_tokens + q_col] =
+                device_epilogue_requant_i8(acc, ep);
+        }
+    }
+}
+
 } // namespace
 
 cudaError_t gemm_exact_lowrank_fused1k_cuda(
@@ -666,6 +750,44 @@ cudaError_t launch_fused_exact_lowrank_epilogue_i8_cuda(
 
     fused_exact_lowrank_epilogue_i8_kernel<<<grid, block, 0, stream>>>(
         v, x_nk, k_cols, y_mk_i8, ep, m_tiles_per_cta);
+    return cudaGetLastError();
+}
+
+// EXPERIMENTAL PROTOTYPE (Issue #1: not yet compiled or verified on physical GPU hardware;
+// gated under NSE_ENABLE_CUDA):
+cudaError_t launch_fused_compressed_kv_qk_cuda(
+    ExactLowRankDeviceView k_lr,
+    const int8_t* q_t_dk,
+    FusedCompressedKvAttentionConfig cfg,
+    int8_t* p_out_sq_i8,
+    cudaStream_t stream) {
+    if (!cfg.seq_len || !cfg.d_head || !cfg.q_tokens || !cfg.kv_tile_s) {
+        return cudaErrorInvalidValue;
+    }
+    if (k_lr.rows != cfg.seq_len || k_lr.cols != cfg.d_head) {
+        return cudaErrorInvalidValue;
+    }
+    if (!k_lr.rank || k_lr.rank > kFusedKvMaxRank) {
+        return cudaErrorInvalidValue;
+    }
+    if (k_lr.denominator <= 0) {
+        return cudaErrorInvalidValue;
+    }
+    if (!k_lr.u || !k_lr.v || !q_t_dk || !p_out_sq_i8) {
+        return cudaErrorInvalidValue;
+    }
+    if (k_lr.nnz_res > 0 && (!k_lr.res_row_ptr || !k_lr.res_col_idx || !k_lr.res_values)) {
+        return cudaErrorInvalidValue;
+    }
+
+    const dim3 grid(
+        (cfg.q_tokens + kFusedKvTileQ - 1) / kFusedKvTileQ,
+        1,
+        1);
+    const dim3 block(kFusedLrBlockThreads, 1, 1);
+
+    fused_compressed_kv_qk_kernel<<<grid, block, 0, stream>>>(
+        k_lr, q_t_dk, cfg, p_out_sq_i8);
     return cudaGetLastError();
 }
 

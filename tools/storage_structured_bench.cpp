@@ -1,5 +1,6 @@
 #include <cstdio>
 #include "nse/storage.h"
+#include "nse/compressed_kv_cache.h"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -1014,6 +1015,151 @@ SharedVxBenchResult bench_shared_vx_multi_gemm(uint32_t rows, uint32_t cols, uin
 
 } // namespace
 
+
+struct KvCacheBenchResult {
+    uint32_t max_seq_len = 0;
+    uint32_t prefill_seq = 0;
+    uint32_t streamed_tokens = 0;
+    uint32_t d_head = 0;
+    uint32_t q_tokens = 0;
+    uint32_t iters = 0;
+    std::string route_k;
+    std::string route_v;
+    uint32_t stream_patches_k = 0;
+    uint32_t stream_patches_v = 0;
+    uint32_t stream_hot_hits = 0;
+    double compressed_attend_hot_ms = 0.0;
+    double dense_attend_hot_ms = 0.0;
+    double speedup_vs_dense = 0.0;
+};
+
+KvCacheBenchResult bench_compressed_kv_attention(uint32_t max_seq_len, uint32_t prefill_seq,
+                                                 uint32_t stream_tokens, uint32_t d_head,
+                                                 uint32_t q_tokens, uint32_t iters) {
+    std::mt19937 rng(95001u);
+    const uint32_t rank = 2;
+    std::vector<int32_t> u_k(size_t(prefill_seq) * rank);
+    std::vector<int32_t> v_k(size_t(rank) * d_head);
+    for (auto& e : u_k) e = int32_t(int(rng() % 5) - 2);
+    for (auto& e : v_k) e = int32_t(int(rng() % 5) - 2);
+    for (uint32_t r = 0; r < rank; ++r) {
+        u_k[size_t(r) * rank + r] = 8;
+        v_k[size_t(r) * d_head + r] = 6 + int32_t(r);
+    }
+    std::vector<uint8_t> k_prefill(size_t(prefill_seq) * d_head, 0);
+    for (uint32_t s = 0; s < prefill_seq; ++s) {
+        for (uint32_t d = 0; d < d_head; ++d) {
+            int32_t acc = 0;
+            for (uint32_t r = 0; r < rank; ++r) acc += u_k[size_t(s) * rank + r] * v_k[size_t(r) * d_head + d];
+            k_prefill[size_t(s) * d_head + d] = uint8_t(int8_t(std::clamp<int32_t>(acc, -128, 127)));
+        }
+    }
+    std::vector<uint8_t> v_prefill(size_t(prefill_seq) * d_head, 0);
+    for (uint32_t s = 0; s < prefill_seq; ++s) {
+        for (uint32_t d = 0; d < d_head; ++d) {
+            if ((rng() % 100u) < 4u) {
+                int32_t val = int32_t(int(rng() % 17) - 8);
+                if (val == 0) val = 3;
+                v_prefill[size_t(s) * d_head + d] = uint8_t(int8_t(val));
+            }
+        }
+    }
+    std::vector<uint8_t> q_t(size_t(d_head) * q_tokens, 0);
+    for (auto& b : q_t) b = uint8_t(int8_t(int(rng() % 9) - 4));
+
+    nse::StorageOptions sopt;
+    sopt.arena_bytes = 16ull << 20;
+    sopt.max_logical_bytes = 16ull << 20;
+    sopt.max_prepared_cache_bytes = 16ull << 20;
+
+    nse::StorageService store(sopt);
+    nse::KvCacheConfig cfg;
+    cfg.max_seq_len = max_seq_len;
+    cfg.d_head = d_head;
+    cfg.caller_asid = 1;
+    nse::CompressedKvCache kv(store, cfg);
+    kv.prefill(k_prefill, v_prefill, prefill_seq);
+
+    nse::KvAttentionConfig acfg;
+    acfg.causal = false;
+    acfg.apply_relu = true;
+    acfg.shift_right = 6;
+    acfg.top_k = 16;
+
+    (void)kv.attend(q_t, q_tokens, acfg);
+
+    std::vector<uint8_t> all_k = k_prefill;
+    std::vector<uint8_t> all_v = v_prefill;
+    uint32_t patches_k = 0, patches_v = 0, stream_hits = 0;
+    for (uint32_t step = 0; step < stream_tokens; ++step) {
+        std::vector<uint8_t> nk(d_head, 0), nv(d_head, 0);
+        for (uint32_t d = 0; d < d_head; ++d) {
+            int32_t acc = int32_t(int(rng() % 3) - 1) * v_k[d] + int32_t(int(rng() % 3) - 1) * v_k[d_head + d];
+            nk[d] = uint8_t(int8_t(std::clamp<int32_t>(acc, -128, 127)));
+            if ((rng() % 100u) < 4u) nv[d] = uint8_t(int8_t(int(rng() % 9) - 4));
+        }
+        auto ast = kv.append_tokens(nk, nv, 1);
+        patches_k += ast.incremental_patches_k;
+        patches_v += ast.incremental_patches_v;
+        all_k.insert(all_k.end(), nk.begin(), nk.end());
+        all_v.insert(all_v.end(), nv.begin(), nv.end());
+        auto ares = kv.attend(q_t, q_tokens, acfg);
+        if (ares.k_cache_hit) ++stream_hits;
+        if (ares.v_cache_hit) ++stream_hits;
+    }
+
+    auto ref = nse::dense_kv_attention_reference(all_k, all_v, prefill_seq + stream_tokens, d_head, q_t, q_tokens, acfg);
+    auto post = kv.attend(q_t, q_tokens, acfg);
+    if (post.scores_i64 != ref.scores_i64 || post.context_i64 != ref.context_i64) {
+        throw std::runtime_error("H13a compressed KV attention parity mismatch");
+    }
+
+    auto t0 = Clock::now();
+    for (uint32_t i = 0; i < iters; ++i) {
+        auto r = kv.attend(q_t, q_tokens, acfg);
+        if (i == 0 && r.context_i64 != ref.context_i64) {
+            throw std::runtime_error("H13a hot KV attention parity mismatch");
+        }
+    }
+    const double comp_ms = ms_since(t0) / double(iters);
+
+    nse::StorageService store_dense(sopt);
+    nse::KvCacheConfig dcfg = cfg;
+    dcfg.dispatch_opts.allow_lowrank = false;
+    dcfg.dispatch_opts.allow_sparse = false;
+    dcfg.dispatch_opts.allow_byte_plane = false;
+    dcfg.dispatch_opts.allow_direct = false;
+    dcfg.dispatch_opts.allow_dictionary = false;
+    nse::CompressedKvCache kv_dense(store_dense, dcfg);
+    kv_dense.prefill(all_k, all_v, prefill_seq + stream_tokens);
+    auto dwarm = kv_dense.attend(q_t, q_tokens, acfg);
+    if (dwarm.context_i64 != ref.context_i64) {
+        throw std::runtime_error("H13a dense KV baseline parity mismatch");
+    }
+    auto t1 = Clock::now();
+    for (uint32_t i = 0; i < iters; ++i) {
+        (void)kv_dense.attend(q_t, q_tokens, acfg);
+    }
+    const double dense_ms = ms_since(t1) / double(iters);
+
+    KvCacheBenchResult out;
+    out.max_seq_len = max_seq_len;
+    out.prefill_seq = prefill_seq;
+    out.streamed_tokens = stream_tokens;
+    out.d_head = d_head;
+    out.q_tokens = q_tokens;
+    out.iters = iters;
+    out.route_k = nse::structured_route_name(post.route_k);
+    out.route_v = nse::structured_route_name(post.route_v);
+    out.stream_patches_k = patches_k;
+    out.stream_patches_v = patches_v;
+    out.stream_hot_hits = stream_hits;
+    out.compressed_attend_hot_ms = comp_ms;
+    out.dense_attend_hot_ms = dense_ms;
+    out.speedup_vs_dense = (comp_ms > 0.0) ? (dense_ms / comp_ms) : 0.0;
+    return out;
+}
+
 int main(int argc, char** argv) {
     bool json = false;
     uint32_t k_cols = 16;
@@ -1070,6 +1216,7 @@ int main(int argc, char** argv) {
     // H12a 2-layer fused MLP & shared-basis V*X multi-GEMM benchmarks
     const auto mlp_res = bench_fused_mlp_2layer(datasets[3], datasets[4], k_cols, hot_iters);
     const auto svx_res = bench_shared_vx_multi_gemm(256, 256, k_cols, hot_iters);
+    const auto kv_res = bench_compressed_kv_attention(256, 128, 8, 64, k_cols, hot_iters);
 
     if (json) {
         std::cout << "{\n  \"measurement_type\": \"CPU_MEASURED_SERVICE_END_TO_END\",\n"
@@ -1175,6 +1322,22 @@ int main(int argc, char** argv) {
                   << "    \"multi_gemm_hot_ms\": " << svx_res.multi_gemm_hot_ms << ",\n"
                   << "    \"dense_hot_ms\": " << svx_res.dense_hot_ms << ",\n"
                   << "    \"speedup_vs_dense\": " << svx_res.speedup_vs_dense << "\n"
+                  << "  },\n  \"compressed_kv_attention\": {\n"
+                  << "    \"max_seq_len\": " << kv_res.max_seq_len << ",\n"
+                  << "    \"prefill_seq\": " << kv_res.prefill_seq << ",\n"
+                  << "    \"streamed_tokens\": " << kv_res.streamed_tokens << ",\n"
+                  << "    \"d_head\": " << kv_res.d_head << ",\n"
+                  << "    \"q_tokens\": " << kv_res.q_tokens << ",\n"
+                  << "    \"iters\": " << kv_res.iters << ",\n"
+                  << "    \"route_k\": \"" << kv_res.route_k << "\",\n"
+                  << "    \"route_v\": \"" << kv_res.route_v << "\",\n"
+                  << "    \"stream_patches_k\": " << kv_res.stream_patches_k << ",\n"
+                  << "    \"stream_patches_v\": " << kv_res.stream_patches_v << ",\n"
+                  << "    \"stream_hot_hits\": " << kv_res.stream_hot_hits << ",\n"
+                  << std::fixed << std::setprecision(4)
+                  << "    \"compressed_attend_hot_ms\": " << kv_res.compressed_attend_hot_ms << ",\n"
+                  << "    \"dense_attend_hot_ms\": " << kv_res.dense_attend_hot_ms << ",\n"
+                  << "    \"speedup_vs_dense\": " << kv_res.speedup_vs_dense << "\n"
                   << "  }\n}\n";
     } else {
         std::cout << "CPU MEASURED StorageService::submit_gemm Amortization (K=" << k_cols
@@ -1279,6 +1442,17 @@ int main(int argc, char** argv) {
                   << ", multi_gemm=" << svx_res.multi_gemm_hot_ms << " ms"
                   << " vs 3x_dense=" << svx_res.dense_hot_ms << " ms ("
                   << std::setprecision(2) << svx_res.speedup_vs_dense << "x)\n";
+
+        std::cout << "\nCPU MEASURED H13a Streaming Compressed KV-Cache Direct Attention ("
+                  << kv_res.route_k << " K + " << kv_res.route_v << " V^T, seq="
+                  << (kv_res.prefill_seq + kv_res.streamed_tokens) << "/" << kv_res.max_seq_len
+                  << ", d=" << kv_res.d_head << ", Q=" << kv_res.q_tokens << ", iters=" << kv_res.iters << ")\n"
+                  << std::fixed << std::setprecision(4)
+                  << "  stream_patches=" << kv_res.stream_patches_k << "K/" << kv_res.stream_patches_v
+                  << "V, stream_hits=" << kv_res.stream_hot_hits << "/" << (kv_res.streamed_tokens * 2)
+                  << ", compressed_attend=" << kv_res.compressed_attend_hot_ms << " ms"
+                  << " vs dense_attend=" << kv_res.dense_attend_hot_ms << " ms ("
+                  << std::setprecision(2) << kv_res.speedup_vs_dense << "x)\n";
     }
     return 0;
 }

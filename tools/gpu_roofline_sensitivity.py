@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-H7c / H8a / H9b / H10b / H11b / H12b: Multi-Profile Hypothetical GPU Roofline & Sensitivity Evaluator.
+H7c / H8a / H9b / H10b / H11b / H12b / H13b: Multi-Profile Hypothetical GPU Roofline & Sensitivity Evaluator.
 
 IMPORTANT: ALL NUMBERS PRODUCED BY THIS SCRIPT ARE HYPOTHETICAL_GPU_SIMULATION
 ANALYTICAL ESTIMATES. They are NOT physical GPU hardware measurements.
@@ -1238,15 +1238,191 @@ def run_transformer_block_roofline(
     return results
 
 
+
+def run_long_context_decode_roofline(
+    seq_lengths: List[int] | None = None,
+    d_model: int = 4096,
+    k_values: List[int] | None = None,
+    assumptions: RouteWorkloadAssumptions = RouteWorkloadAssumptions(),
+) -> Dict[str, Any]:
+    """
+    H13b Section 8: Long-Context End-to-End LLM Decode Roofline (7-GEMM Weights +
+    Flash-Compressed KV-Cache) across L in [1024, 4096, 16384, 32768], d_model = 4096,
+    K = 1 (single-token autoregressive decode) and K = 16 (batched decode), on
+    edge_orin_class, datacenter_a100_class, and datacenter_h100_class.
+
+    Compares:
+      - Dense 7-GEMM + Dense INT8 KV-Cache (2-pass unfused score matrix round-trip)
+      - Fused Compressed 7-GEMM + Flash-Compressed KV-Cache (ExactLowRank r=16 +
+        2% sparse residual for K, 90%-sparse CSR for V^T, zero score-matrix HBM
+        writeback, 1-kernel fused CTA)
+
+    ALL NUMBERS ARE HYPOTHETICAL_GPU_SIMULATION ANALYTICAL ESTIMATES (NOT physical GPU).
+    """
+    if seq_lengths is None:
+        seq_lengths = [1024, 4096, 16384, 32768]
+    if k_values is None:
+        k_values = [1, 16]
+
+    # Reuse Section 7 7-GEMM weight block latencies at 4096x4096 for exact consistency.
+    block_rows = run_transformer_block_roofline(
+        shapes=[(d_model, d_model)],
+        k_values=k_values,
+        assumptions=assumptions,
+    )
+    block_idx: Dict[Tuple[str, int], Dict[str, Any]] = {
+        (r["profile"], r["k"]): r for r in block_rows
+    }
+
+    n_heads = 32
+    d_head = d_model // n_heads
+    kv_k_rank = 16
+    kv_k_res_density = 0.02
+    kv_v_density = 0.10  # 90%-sparse V^T
+
+    rows_out: List[Dict[str, Any]] = []
+    kv_wins = 0
+    e2e_wins = 0
+    kv_speedups: List[float] = []
+    e2e_speedups: List[float] = []
+
+    for pname in ("edge_orin_class", "datacenter_a100_class", "datacenter_h100_class"):
+        profile = HARDWARE_PROFILES[pname]
+        for seq_len in seq_lengths:
+            for k in k_values:
+                blk = block_idx[(pname, k)]
+                dense_7gemm_us = float(blk["dense_7gemm_block_us"])
+                fused_7gemm_us = float(blk["fused_7gemm_block_us"])
+
+                # --------------------------------------------------------------
+                # Baseline: Dense INT8 KV-Cache (2-pass: S = K*Q^T, O = V^T*P)
+                # --------------------------------------------------------------
+                dense_k_bytes = float(seq_len * d_model)
+                dense_v_bytes = float(seq_len * d_model)
+                q_bytes = float(d_model * k)
+                # 2-pass score matrix HBM round-trip (write + read INT32 scores across n_heads)
+                score_roundtrip_bytes = 2.0 * float(n_heads * seq_len * k * 4)
+                out_bytes = float(d_model * k * 4)
+
+                dense_kv_total_bytes = (
+                    dense_k_bytes + dense_v_bytes + q_bytes + score_roundtrip_bytes + out_bytes
+                )
+                dense_kv_working_set = dense_k_bytes + dense_v_bytes + q_bytes + 0.5 * score_roundtrip_bytes
+                dense_kv_l2_hit = _estimate_l2_hit_rate(dense_kv_working_set, profile.l2_size_mb, 0.85)
+                dense_kv_hbm = dense_kv_total_bytes * (1.0 - dense_kv_l2_hit)
+                dense_kv_l2 = dense_kv_total_bytes * dense_kv_l2_hit
+                dense_kv_bw_eff = 0.85
+                dense_kv_mem_us = (
+                    dense_kv_hbm / (max(1e-6, profile.hbm_bw_gbps * dense_kv_bw_eff) * 1e3)
+                    + dense_kv_l2 / (max(1e-6, profile.l2_bw_gbps * dense_kv_bw_eff) * 1e3)
+                )
+                dense_kv_ops = 2.0 * (2.0 * float(seq_len * d_model * k))
+                dense_kv_occ = _sm_wave_occupancy(n_heads * 64, k, profile.sm_count, 64, 64, 0.90)
+                dense_kv_peak = profile.tensor_int8_tops * _tensor_core_k_efficiency(k)
+                dense_kv_comp_us = dense_kv_ops / (max(1e-6, dense_kv_peak * dense_kv_occ) * 1e6)
+                # 2 kernel launches + 1 inter-kernel sync for 2-pass QK^T -> P*V
+                dense_kv_us = (2.0 * profile.launch_us + profile.sync_us) + max(
+                    dense_kv_mem_us, dense_kv_comp_us
+                )
+
+                # --------------------------------------------------------------
+                # H13b: 1-Kernel Flash-Compressed KV-Cache
+                #   - K: ExactLowRank r=16 + 2% sparse residual
+                #   - V^T: 90%-sparse SparseCSR (10% density)
+                #   - 0 global score-matrix HBM writeback (p_i8 stays in SMEM)
+                #   - 1 kernel launch, 0 inter-kernel syncs
+                # --------------------------------------------------------------
+                uk_bytes = float(n_heads * seq_len * kv_k_rank)
+                vk_bytes = float(n_heads * d_head * kv_k_rank)
+                nnz_rk = float(seq_len * d_model) * kv_k_res_density
+                rk_bytes = nnz_rk * 3.0 + float(n_heads * (seq_len + 1) * 4)
+                k_comp_bytes = uk_bytes + vk_bytes + rk_bytes
+
+                nnz_vt = float(seq_len * d_model) * kv_v_density
+                vt_comp_bytes = nnz_vt * 3.0 + float(d_model * 4)
+
+                fused_kv_total_bytes = k_comp_bytes + vt_comp_bytes + q_bytes + out_bytes
+                fused_kv_working_set = k_comp_bytes + vt_comp_bytes + q_bytes
+                fused_kv_l2_hit = _estimate_l2_hit_rate(fused_kv_working_set, profile.l2_size_mb, 0.90)
+                fused_kv_hbm = fused_kv_total_bytes * (1.0 - fused_kv_l2_hit)
+                fused_kv_l2 = fused_kv_total_bytes * fused_kv_l2_hit
+                fused_kv_bw_eff = 0.72 * 0.85 + 0.15 * 0.50
+                fused_kv_mem_us = (
+                    fused_kv_hbm / (max(1e-6, profile.hbm_bw_gbps * fused_kv_bw_eff) * 1e3)
+                    + fused_kv_l2 / (max(1e-6, profile.l2_bw_gbps * fused_kv_bw_eff) * 1e3)
+                )
+
+                lr_kv_ops = 2.0 * float(n_heads * kv_k_rank * (d_head + seq_len) * k)
+                sp_kv_ops = 2.0 * (nnz_rk + nnz_vt) * float(k)
+                fused_kv_ops = lr_kv_ops + sp_kv_ops
+                fused_kv_occ = _sm_wave_occupancy(n_heads * 64, k, profile.sm_count, 64, 64, 0.86)
+                lr_tops = (
+                    profile.tensor_int8_tops * _tensor_core_k_efficiency(k) * 0.65
+                    if k >= 8 else profile.cuda_int8_tops * 0.85
+                )
+                sp_tops = profile.cuda_int8_tops * 0.78
+                fused_kv_peak = fused_kv_ops / (lr_kv_ops / lr_tops + max(sp_kv_ops, 1.0) / sp_tops)
+                fused_kv_comp_us = fused_kv_ops / (max(1e-6, fused_kv_peak * fused_kv_occ) * 1e6)
+                fused_kv_us = profile.launch_us + max(fused_kv_mem_us, fused_kv_comp_us)
+
+                dense_e2e_us = dense_7gemm_us + dense_kv_us
+                fused_e2e_us = fused_7gemm_us + fused_kv_us
+
+                kv_sp = round(dense_kv_us / fused_kv_us, 3)
+                e2e_sp = round(dense_e2e_us / fused_e2e_us, 3)
+                kv_speedups.append(kv_sp)
+                e2e_speedups.append(e2e_sp)
+                if fused_kv_us < dense_kv_us:
+                    kv_wins += 1
+                if fused_e2e_us < dense_e2e_us:
+                    e2e_wins += 1
+
+                rows_out.append({
+                    "simulation_label": SIMULATION_LABEL,
+                    "profile": pname,
+                    "seq_len": seq_len,
+                    "d_model": d_model,
+                    "k": k,
+                    "dense_7gemm_us": round(dense_7gemm_us, 4),
+                    "fused_7gemm_us": round(fused_7gemm_us, 4),
+                    "dense_kv_us": round(dense_kv_us, 4),
+                    "fused_kv_us": round(fused_kv_us, 4),
+                    "dense_e2e_us": round(dense_e2e_us, 4),
+                    "fused_e2e_us": round(fused_e2e_us, 4),
+                    "kv_speedup": kv_sp,
+                    "e2e_speedup": e2e_sp,
+                    "avoided_score_roundtrip_bytes": int(round(score_roundtrip_bytes)),
+                    "zero_score_hbm_writeback": True,
+                })
+
+    total_cells = len(rows_out)
+    return {
+        "simulation_label": SIMULATION_LABEL,
+        "d_model": d_model,
+        "seq_lengths": seq_lengths,
+        "k_values": k_values,
+        "total_cells": total_cells,
+        "kv_wins": kv_wins,
+        "e2e_wins": e2e_wins,
+        "kv_min_speedup": min(kv_speedups),
+        "kv_median_speedup": _median(kv_speedups),
+        "kv_max_speedup": max(kv_speedups),
+        "e2e_min_speedup": min(e2e_speedups),
+        "e2e_median_speedup": _median(e2e_speedups),
+        "e2e_max_speedup": max(e2e_speedups),
+        "rows": rows_out,
+    }
+
 def format_markdown_summary(
     baseline: List[Dict[str, Any]],
     sensitivity: Dict[str, Any],
     qkv_comparison: List[Dict[str, Any]] | None = None,
     transformer_block: List[Dict[str, Any]] | None = None,
+    long_context_decode: Dict[str, Any] | None = None,
 ) -> str:
     compressed_routes = [r for r in ROUTES if r != "Dense"]
     lines: List[str] = []
-    lines.append(f"# [{SIMULATION_LABEL}] GPU Roofline & Sensitivity Evaluator (H7c / H8a / H9b / H10b / H11b / H12b)")
+    lines.append(f"# [{SIMULATION_LABEL}] GPU Roofline & Sensitivity Evaluator (H7c / H8a / H9b / H10b / H11b / H12b / H13b)")
     lines.append("")
     lines.append(
         "> **Disclaimer (`HYPOTHETICAL_GPU_SIMULATION`)**: All latencies, "
@@ -1498,6 +1674,41 @@ def format_markdown_summary(
                 f"{row['speedup_vs_7x_dense']:.2f}x |"
             )
 
+    if long_context_decode:
+        lines.append("")
+        lines.append(
+            f"## 8. [{SIMULATION_LABEL}] H13b Long-Context End-to-End LLM Decode Roofline (7-GEMM Weights + Flash-Compressed KV-Cache, d_model={long_context_decode['d_model']}, L=1K..32K, K in [1, 16])"
+        )
+        lines.append("")
+        lines.append(
+            f"> **{SIMULATION_LABEL}**: Analytical roofline estimates only (NOT physical GPU hardware measurements). "
+            "Compares Dense 7-GEMM + Dense INT8 KV-Cache (2-pass score round-trip) vs Fused Compressed 7-GEMM + "
+            "1-Kernel Flash-Compressed KV-Cache (ExactLowRank r=16 + 2% sparse residual for K, 90%-sparse CSR for V^T, "
+            "0 global score-matrix HBM writeback)."
+        )
+        lines.append("")
+        lines.append(
+            f"- **Overall Win Count**: KV-only wins = **{long_context_decode['kv_wins']}/{long_context_decode['total_cells']}** "
+            f"(speedup **{long_context_decode['kv_min_speedup']:.2f}x – {long_context_decode['kv_max_speedup']:.2f}x**, "
+            f"median **{long_context_decode['kv_median_speedup']:.2f}x**); "
+            f"End-to-End Layer wins = **{long_context_decode['e2e_wins']}/{long_context_decode['total_cells']}** "
+            f"(speedup **{long_context_decode['e2e_min_speedup']:.2f}x – {long_context_decode['e2e_max_speedup']:.2f}x**, "
+            f"median **{long_context_decode['e2e_median_speedup']:.2f}x**)."
+        )
+        lines.append("")
+        lines.append(
+            "| Profile | L | K | Dense KV (us) | Fused KV (us) | KV Speedup | Dense E2E (us) | Fused E2E (us) | E2E Speedup |"
+        )
+        lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|")
+        for row in long_context_decode["rows"]:
+            lines.append(
+                f"| {row['profile']} | {row['seq_len']} | {row['k']} | "
+                f"{row['dense_kv_us']:.2f} | {row['fused_kv_us']:.2f} | "
+                f"{row['kv_speedup']:.2f}x | "
+                f"{row['dense_e2e_us']:.2f} | {row['fused_e2e_us']:.2f} | "
+                f"{row['e2e_speedup']:.2f}x |"
+            )
+
     return "\n".join(lines)
 
 
@@ -1517,6 +1728,7 @@ def main() -> int:
     sensitivity = run_sensitivity_sweep()
     qkv_comparison = run_fused_qkv_roofline_comparison()
     transformer_block = run_transformer_block_roofline()
+    long_context_decode = run_long_context_decode_roofline()
 
     report = {
         "simulation_label": SIMULATION_LABEL,
@@ -1537,6 +1749,7 @@ def main() -> int:
         "sensitivity_sweep": sensitivity,
         "fused_qkv_roofline_comparison": qkv_comparison,
         "transformer_block_roofline": transformer_block,
+        "long_context_decode_roofline": long_context_decode,
     }
 
     if args.json:
@@ -1544,7 +1757,7 @@ def main() -> int:
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 
-    print(format_markdown_summary(baseline, sensitivity, qkv_comparison, transformer_block))
+    print(format_markdown_summary(baseline, sensitivity, qkv_comparison, transformer_block, long_context_decode))
     return 0
 
 

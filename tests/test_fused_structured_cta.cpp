@@ -1641,6 +1641,221 @@ void test_fused_mlp_2layer_cta_parity_and_stats() {
     std::cout << "[PASS] test_fused_mlp_2layer_cta_parity_and_stats (ExactLowRank W1 + SparseCSR W2, exact 8.0x intermediate cut, 0 weight decomp)\n";
 }
 
+
+// ============================================================================
+// H13b Fused 1-Kernel Flash-Compressed KV Attention CTA Simulator Tests
+// ============================================================================
+
+void test_h13b_fused_compressed_kv_attention_cta_parity_and_stats() {
+    struct KvCase {
+        uint32_t seq_len;
+        uint32_t d_head;
+        uint32_t q_tokens;
+        uint32_t rank;
+        int64_t denom;
+        uint32_t kv_tile_s;
+        uint32_t shift_right;
+    };
+    const std::vector<KvCase> cases = {
+        {137, 73, 19, 4, 1, 64, 8},
+        {137, 73, 19, 2, 3, 37, 6},
+        {256, 64, 16, 4, 1, 64, 8},
+        {192, 64, 70, 4, 1, 64, 8}, // exercises multi-Q-tile CTA loop (q_tokens > 64)
+    };
+
+    uint64_t seed = 202613;
+    for (const auto& tc : cases) {
+        Rng rng(seed++);
+
+        // Construct K (seq_len x d_head) as ExactLowRank (U_K * V_K^T / D + R_K)
+        std::vector<int32_t> u_k(size_t(tc.seq_len) * tc.rank);
+        std::vector<int16_t> v_k(size_t(tc.d_head) * tc.rank);
+        if (tc.denom == 1) {
+            const int bound = (tc.rank <= 2) ? 6 : 4;
+            for (auto& e : u_k) e = rng.range_i8(-bound, bound);
+            for (auto& e : v_k) e = rng.range_i8(-bound, bound);
+        } else {
+            // Ensure exact divisibility by denom = 3 with rank = 2
+            for (uint32_t s = 0; s < tc.seq_len; ++s) {
+                u_k[size_t(s) * tc.rank + 0] = 3 * rng.range_i8(-4, 4) + 1;
+                u_k[size_t(s) * tc.rank + 1] = 3 * rng.range_i8(-4, 4) - 1;
+            }
+            for (uint32_t d = 0; d < tc.d_head; ++d) {
+                v_k[size_t(d) * tc.rank + 0] = int16_t(3 * rng.range_i8(-4, 4) + 1);
+                v_k[size_t(d) * tc.rank + 1] = int16_t(3 * rng.range_i8(-4, 4) + 1);
+            }
+        }
+
+        std::vector<uint32_t> rk_row_ptr(size_t(tc.seq_len) + 1, 0);
+        std::vector<uint32_t> rk_col_idx;
+        std::vector<int16_t> rk_values;
+        std::vector<uint8_t> dense_k(size_t(tc.seq_len) * tc.d_head, 0);
+        for (uint32_t s = 0; s < tc.seq_len; ++s) {
+            for (uint32_t d = 0; d < tc.d_head; ++d) {
+                int64_t acc = 0;
+                for (uint32_t t = 0; t < tc.rank; ++t) {
+                    acc += int64_t(u_k[size_t(s) * tc.rank + t]) *
+                           int64_t(v_k[size_t(d) * tc.rank + t]);
+                }
+                NSE_REQUIRE((acc % tc.denom) == 0);
+                int64_t val = acc / tc.denom;
+                // ~2% sparse residual outliers
+                if ((s * 17 + d * 31) % 53 == 0) {
+                    const int16_t delta = (s % 2 == 0) ? int16_t(9) : int16_t(-11);
+                    rk_col_idx.push_back(d);
+                    rk_values.push_back(delta);
+                    val += delta;
+                }
+                NSE_REQUIRE(val >= -128 && val <= 127);
+                dense_k[size_t(s) * tc.d_head + d] = nse::struct_detail::from_i8(int32_t(val));
+            }
+            rk_row_ptr[size_t(s) + 1] = uint32_t(rk_col_idx.size());
+        }
+
+        const nse::ExactLowRankDeviceView k_view = nse::make_exact_lowrank_view(
+            tc.seq_len, tc.d_head, tc.rank, tc.denom,
+            u_k.data(), v_k.data(),
+            rk_values.empty() ? nullptr : rk_row_ptr.data(),
+            rk_values.empty() ? nullptr : rk_col_idx.data(),
+            rk_values.empty() ? nullptr : rk_values.data(),
+            uint32_t(rk_values.size()));
+
+        // Construct V^T (d_head x seq_len) as ~90%-sparse SparseCSR with empty rows & signed extremes
+        const auto dense_vt = make_sparse_matrix(
+            tc.d_head, tc.seq_len, seed++, /*nonzero_mod=*/12,
+            /*empty_row_heavy=*/true, /*signed_extremes=*/true);
+        std::vector<uint32_t> vt_row_ptr(size_t(tc.d_head) + 1, 0);
+        std::vector<uint32_t> vt_col_idx;
+        std::vector<int8_t> vt_values;
+        for (uint32_t d = 0; d < tc.d_head; ++d) {
+            for (uint32_t s = 0; s < tc.seq_len; ++s) {
+                const int8_t val = nse::struct_detail::to_i8(dense_vt[size_t(d) * tc.seq_len + s]);
+                if (val != 0) {
+                    vt_col_idx.push_back(s);
+                    vt_values.push_back(val);
+                }
+            }
+            vt_row_ptr[size_t(d) + 1] = uint32_t(vt_col_idx.size());
+        }
+        const nse::SparseCsrDeviceView vt_view = nse::make_sparse_csr_view(
+            tc.d_head, tc.seq_len, uint32_t(vt_values.size()),
+            vt_row_ptr.data(),
+            vt_values.empty() ? nullptr : vt_col_idx.data(),
+            vt_values.empty() ? nullptr : vt_values.data());
+
+        // Construct Q^T (d_head x q_tokens) with signed extremes
+        const auto q_u8 = make_random_x(tc.d_head, tc.q_tokens, seed++, /*extremes=*/true);
+        const auto q_i8 = to_signed_x(q_u8);
+
+        // Dense 2-pass reference stage 1: S = K_dense * Q^T
+        const auto s_dense_i64 = naive_dense_gemm(
+            dense_k.data(), tc.seq_len, tc.d_head, q_u8.data(), tc.q_tokens);
+
+        for (bool apply_relu : {true, false}) {
+            // Dense 2-pass reference stage 2: P_i8 = requant(S), O = V_T_dense * P_i8
+            std::vector<uint8_t> p_ref_u8(s_dense_i64.size());
+            for (size_t idx = 0; idx < s_dense_i64.size(); ++idx) {
+                const int8_t p_val =
+                    reference_epilogue_requant_i8(s_dense_i64[idx], tc.shift_right, apply_relu);
+                p_ref_u8[idx] = nse::struct_detail::from_i8(p_val);
+            }
+            const auto out_ref = naive_dense_gemm(
+                dense_vt.data(), tc.d_head, tc.seq_len, p_ref_u8.data(), tc.q_tokens);
+
+            nse::FusedCompressedKvAttentionConfig cfg{};
+            cfg.seq_len = tc.seq_len;
+            cfg.d_head = tc.d_head;
+            cfg.q_tokens = tc.q_tokens;
+            cfg.shift_right = tc.shift_right;
+            cfg.apply_relu = apply_relu;
+            cfg.kv_tile_s = tc.kv_tile_s;
+
+            std::vector<int64_t> out_sim(size_t(tc.d_head) * tc.q_tokens, -777777);
+            nse::FusedCompressedKvAttentionStats stats{};
+            nse::fused_compressed_kv_attention_cta_cpu_sim(
+                k_view, vt_view, q_i8.data(), cfg, out_sim.data(), &stats);
+
+            const uint64_t expected_written =
+                uint64_t(tc.d_head) * uint64_t(tc.q_tokens) * sizeof(int64_t);
+            const uint64_t expected_avoided_score =
+                uint64_t(tc.seq_len) * uint64_t(tc.q_tokens) * sizeof(int64_t);
+            const uint64_t expected_naive_read =
+                (uint64_t(tc.seq_len) * uint64_t(tc.d_head) * 2u +
+                 uint64_t(tc.d_head) * uint64_t(tc.q_tokens)) * sizeof(int8_t) +
+                expected_avoided_score;
+
+            NSE_REQUIRE(stats.zero_global_kv_decompression == true);
+            NSE_REQUIRE(stats.zero_global_score_matrix_writeback == true);
+            NSE_REQUIRE(stats.global_bytes_written == expected_written);
+            NSE_REQUIRE(stats.avoided_score_matrix_bytes == expected_avoided_score);
+            NSE_REQUIRE(stats.naive_dense_kv_bytes_read == expected_naive_read);
+            NSE_REQUIRE(stats.smem_bytes_used > 0 && stats.smem_bytes_used <= 49152);
+            NSE_REQUIRE(stats.global_bytes_read < stats.naive_dense_kv_bytes_read);
+
+            NSE_REQUIRE(out_sim.size() == out_ref.size());
+            for (size_t idx = 0; idx < out_sim.size(); ++idx) {
+                if (out_sim[idx] != out_ref[idx]) {
+                    std::cerr << "H13b KV ATTENTION MISMATCH at idx=" << idx
+                              << " seq_len=" << tc.seq_len << " d_head=" << tc.d_head
+                              << " q_tokens=" << tc.q_tokens << " relu=" << apply_relu
+                              << " sim=" << out_sim[idx] << " ref=" << out_ref[idx] << "\n";
+                    std::abort();
+                }
+            }
+
+            if (apply_relu && tc.denom == 1 && tc.kv_tile_s == 64 &&
+                ((tc.seq_len == 137 && tc.d_head == 73 && tc.q_tokens == 19) ||
+                 (tc.seq_len == 256 && tc.d_head == 64 && tc.q_tokens == 16))) {
+                std::cout << "  [H13b CTA stats L=" << tc.seq_len
+                          << ", d_head=" << tc.d_head
+                          << ", q_tokens=" << tc.q_tokens
+                          << "] global_bytes_read=" << stats.global_bytes_read
+                          << ", naive_dense_kv_bytes_read=" << stats.naive_dense_kv_bytes_read
+                          << ", global_bytes_written=" << stats.global_bytes_written
+                          << ", avoided_score_matrix_bytes=" << stats.avoided_score_matrix_bytes
+                          << ", smem_bytes_used=" << stats.smem_bytes_used
+                          << ", zero_kv_decomp=" << stats.zero_global_kv_decompression
+                          << ", zero_score_wb=" << stats.zero_global_score_matrix_writeback
+                          << "\n";
+            }
+        }
+    }
+
+    // Negative / invalid input rejection
+    std::vector<int32_t> u4(16 * 2, 1);
+    std::vector<int16_t> v4(8 * 2, 1);
+    const auto k_ok = nse::make_exact_lowrank_view(16, 8, 2, 1, u4.data(), v4.data());
+    std::vector<uint32_t> rp_ok(9, 0);
+    const auto vt_ok = nse::make_sparse_csr_view(8, 16, 0, rp_ok.data(), nullptr, nullptr);
+    std::vector<int8_t> q_ok(8 * 4, 1);
+    std::vector<int64_t> out_ok(8 * 4, 0);
+    nse::FusedCompressedKvAttentionConfig cfg_ok{16, 8, 4, 8, true, 64};
+
+    expect_throws([&]() {
+        nse::FusedCompressedKvAttentionConfig bad = cfg_ok;
+        bad.kv_tile_s = 0;
+        nse::fused_compressed_kv_attention_cta_cpu_sim(k_ok, vt_ok, q_ok.data(), bad, out_ok.data());
+    }, "h13b kv_tile_s == 0");
+    expect_throws([&]() {
+        nse::fused_compressed_kv_attention_cta_cpu_sim(k_ok, vt_ok, nullptr, cfg_ok, out_ok.data());
+    }, "h13b null q");
+    expect_throws([&]() {
+        nse::fused_compressed_kv_attention_cta_cpu_sim(k_ok, vt_ok, q_ok.data(), cfg_ok, nullptr);
+    }, "h13b null out");
+    expect_throws([&]() {
+        nse::FusedCompressedKvAttentionConfig bad = cfg_ok;
+        bad.seq_len = 32; // mismatch with k_ok.rows == 16
+        nse::fused_compressed_kv_attention_cta_cpu_sim(k_ok, vt_ok, q_ok.data(), bad, out_ok.data());
+    }, "h13b seq_len mismatch");
+    expect_throws([&]() {
+        nse::FusedCompressedKvAttentionConfig bad = cfg_ok;
+        bad.kv_tile_s = 20000; // exceeds 48 KiB SMEM budget
+        nse::fused_compressed_kv_attention_cta_cpu_sim(k_ok, vt_ok, q_ok.data(), bad, out_ok.data());
+    }, "h13b smem overflow > 48 KiB");
+
+    std::cout << "[PASS] test_h13b_fused_compressed_kv_attention_cta_parity_and_stats (137x73x19, 256x64x16, 192x64x70; relu=T/F; D=1,3)\n";
+}
+
 } // namespace
 
 int main() {
@@ -1660,6 +1875,7 @@ int main() {
     test_select_fused_sparse_csr_m_tiles_per_cta_and_errors();
     test_fused_epilogue_requant_i8_parity();
     test_fused_mlp_2layer_cta_parity_and_stats();
-    std::cout << "ALL H8a/H9b/H10b/H11b/H12b FUSED STRUCTURED CTA TESTS PASSED!\n";
+    test_h13b_fused_compressed_kv_attention_cta_parity_and_stats();
+    std::cout << "ALL H8a/H9b/H10b/H11b/H12b/H13b FUSED STRUCTURED CTA TESTS PASSED!\n";
     return 0;
 }
