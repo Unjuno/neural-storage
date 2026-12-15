@@ -308,3 +308,33 @@ At 100 steps, multi-entry LRU already breaks even with Dense-only (**118.78 ms**
 ### 11.3 Remaining Counter-Hypotheses & Uncertainties (C12 / U12)
 - **C12**: Shared-basis `V*X` caching triggers only when multiple `ExactLowRank` handles in an `execute_multi_gemm` call share the exact same `V` matrix (verified by hash + exact element equality); independent matrices with distinct `V` bases pay only a negligible O(1) hash check and compute their own `V*X` normally.
 - **U12**: Physical CUDA compilation (`nvcc`), warp-level occupancy, shared-memory bank-conflict profiling, and hardware timing parity for all experimental kernels in `src/structured_cuda.cu` (`ExactLowRank` 1K, persistent 1K, epilogue `int8` 1K, `BytePlane` 1K, and `SparseCSR` 1K) remain unverified until physical GPU hardware/CI access is available (Issue #1).
+## 12. Falsifiable Research Record — H13 (Zero-Decompression Streaming Compressed KV-Cache, Direct Integer Attention, 1-Kernel Flash-Compressed KV CTA & Long-Context `L=1K..32K` Decode Roofline)
+
+### 12.1 Bottlenecks Targeted
+1. **Dynamic KV-Cache memory & bandwidth wall in autoregressive LLM decoding**: Unlike static weight matrices, KV-Cache grows token-by-token (`append`) during generation, forcing dense `K`/`V` storage or expensive full-cache re-compression on every token.
+2. **Two-pass $O(L \cdot Q)$ attention score matrix HBM round-trip**: Standard attention materializes `int64_t` logits `S = K * Q^T` (`8 B/elem`) in global HBM before reading them back for `V^T * P`.
+3. **Long-context (`L = 1K..32K`) decode latency**: At `L = 32,768`, dense INT8 KV-Cache traffic exceeds the 7-GEMM weight traffic on both edge and datacenter GPUs.
+
+### 12.2 Hypotheses & Decisions (H13a / H13b)
+- **H13a (Zero-Decompression Streaming `CompressedKvCache` & Direct Integer Attention — `include/nse/compressed_kv_cache.h`, `tests/test_storage_structured.cpp`, `tools/storage_structured_bench.cpp`)**:
+  - *Method*:
+    - Layered header-only `nse::CompressedKvCache` directly on `StorageService`, storing `K` as `(max_seq_len x d_head)` and `V^T` as `(d_head x max_seq_len)` so both Phase 1 (`S = K * Q^T`) and Phase 3 (`C = V^T * P_i8`) execute as direct compressed GEMMs with zero transposition and zero dense KV decompression.
+    - Online `append_tokens(...)` updates `K` and `V^T` via compact `StorageService::write(...)` calls, triggering H9a incremental sparse-delta patching so both compressed plans stay hot in cache across every appended token, plus `compact(...)` (H12a) and `"NSES"` sidecar checkpointing (`save_checkpoint` / `load_checkpoint`, H11a).
+  - *Decision (D13a)*: **PASS** — Release (`27/27` CTest, 0 warnings in H13 files) and Debug+ASan/UBSan (`6/6` targeted CTest, 0 sanitizer findings), including `test_h13a_compressed_kv_prefill_and_direct_attention`, `test_h13a_streaming_token_append_hot_cache_and_compaction`, and `test_h13a_kv_sidecar_checkpoint_restart` (all 100% bit-exact `int64_t` parity on both `scores_i64` and `context_i64`).
+  - *Measured CPU Results (`docs/storage-structured-eval.json`, `CPU_MEASURED_SERVICE_END_TO_END`, Release, `max_seq_len=256`, `prefill=128 + 8 streamed tokens`, `d_head=64`, `Q=16`, 100 hot iters, 0 bit-exact mismatches)*:
+    - Routes: `exact_lowrank` (`K`) + `sparse_csr` (`V^T`); incremental patches **`8/8` (`K`)** and **`8/8` (`V^T`)**; streaming hot cache hits **`16/16` (100%)**; hot attend **`0.0278 ms`** vs Dense KV attend **`0.1478 ms`** (**`5.32×`** faster on CPU).
+- **H13b (Fused 1-Kernel Flash-Compressed KV Attention CTA Simulator, Experimental CUDA Kernel & Long-Context `L=1K..32K` Decode Roofline — `include/nse/fused_structured_cta.h`, `include/nse/structured_cuda.h`, `src/structured_cuda.cu`, `tests/test_fused_structured_cta.cpp`, `tools/gpu_roofline_sensitivity.py`)**:
+  - *Method*:
+    - Added `fused_compressed_kv_attention_cta_cpu_sim` computing `Z_K = V_K^T * Q^T` once per CTA Q-tile in SMEM, streaming `K` in `kv_tile_s` tiles with register-fused `ReLU` + right-shift + `int8_t` clamp into SMEM `p_i8` (0 global score-matrix writeback), and accumulating `V^T * p_i8` directly from `SparseCsrDeviceView` (0 global KV decompression, `smem <= 48 KiB`).
+    - Added experimental CUDA prototype `fused_compressed_kv_qk_kernel` / `launch_fused_compressed_kv_qk_cuda` (gated under `NSE_ENABLE_CUDA`, **not yet compiled or run on physical GPU hardware per Issue #1**).
+    - Added **Section 8** to `tools/gpu_roofline_sensitivity.py`: Long-Context End-to-End LLM Decode Roofline (`L in {1024, 4096, 16384, 32768}`, `d_model = 4096`, `K in {1, 16}`).
+  - *Decision (D13b)*: **PASS (CPU bit-exact CTA verification & analytical roofline; CUDA kernel uncompiled/unverified on physical GPU)**:
+    - `nse_fused_structured_cta_tests` passes `test_h13b_fused_compressed_kv_attention_cta_parity_and_stats` across non-divisible (`137x73x19`) and tiled (`256x64x16`, `192x64x70`) shapes with 100% bit-exact `int64_t` parity, `zero_global_kv_decompression = true`, `zero_global_score_matrix_writeback = true`, `smem_bytes_used <= 1,824 B`, and **`5.56×–6.08×`** global read reduction (`7,596 B vs 42,213 B`; `10,950 B vs 66,560 B`).
+    - In the **`HYPOTHETICAL_GPU_SIMULATION`** Section 8 long-context sweep (`L = 1K..32K`, `K in {1, 16}`, 3 GPU classes): **24/24 (100.0%) KV-only wins** (`2.29×–4.65×`, median `3.23×`) and **24/24 (100.0%) End-to-End Layer wins** (`2.33×–4.52×`, median `3.21×`):
+      - `edge_orin_class` (`L=32768, K=16`): KV **`4.65×`** (`444.16 us` vs `2064.38 us`), End-to-End **`4.52×`** (`608.77 us` vs `2753.43 us`).
+      - `datacenter_a100_class` (`L=16384, K=1`): KV **`3.50×`** (`24.03 us` vs `84.06 us`), End-to-End **`3.18×`** (`51.26 us` vs `163.02 us`); (`L=32768, K=1`): End-to-End **`3.07×`**.
+      - `datacenter_h100_class` (`L=32768, K=16`): KV **`4.48×`** (`30.24 us` vs `135.44 us`), End-to-End **`3.63×`** (`51.37 us` vs `186.40 us`).
+
+### 12.3 Remaining Counter-Hypotheses & Uncertainties (C13 / U13)
+- **C13**: Streaming `append_tokens` triggers H9a incremental patching only while accumulated sparse residuals remain below the patch budget; periodic `compact(...)` calls are required on very long streams to re-factor drifted KV blocks back into compact `ExactLowRank`/`SparseCSR` form.
+- **U13**: Physical CUDA compilation (`nvcc`) and hardware verification of all experimental kernels in `src/structured_cuda.cu` (including `fused_compressed_kv_qk_kernel`) remain tracked in Issue #1.
